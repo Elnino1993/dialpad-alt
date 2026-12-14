@@ -1,0 +1,8 @@
+[Unit]
+Description=Switchyard backup test
+After=postgresql.service network-online.target
+[Service]
+Type=oneshot
+ExecStart=/opt/switchyard/bin/backup.sh verify
+Nice=10
+IOSchedulingClass=idle

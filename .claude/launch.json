@@ -1,0 +1,24 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "web",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": [
+        "--prefix",
+        "web",
+        "run",
+        "dev"
+      ],
+      "port": 5178
+    },
+    {
+      "name": "core-demo",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "core/test/dev.ts"
+      ],
+      "port": 8080
+    }
+  ]
+}

@@ -1,0 +1,15 @@
+[Unit]
+Description=Switchyard health check and alerts
+[Service]
+Type=oneshot
+User=switchyard_app
+Group=switchyard
+EnvironmentFile=/etc/switchyard/env
+WorkingDirectory=/opt/switchyard/core
+ExecStart=/opt/node/bin/node src/watch.ts
+TimeoutStartSec=50
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/switchyard/watch
+ProtectHome=true
+PrivateTmp=true

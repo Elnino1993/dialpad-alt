@@ -1,0 +1,38 @@
+/* Read from across a room: large figures, colour only where somebody has to act. Sizes follow the screen, so 720p and 4K look the same. */
+:root { color-scheme: dark; --ink: #f2f5fa; --dim: #a9b6cc; --line: #2b3850; --bg: #0c1320; --panel: #141e31; --warm: #f2b544; --hot: #ff7b70; --free: #4fd39a; --talk: #8fb0ff; font-size: clamp(10px, min(1.05vw, 1.87vh), 44px); }
+* { box-sizing: border-box; }
+html, body, #root { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--ink); font: 500 2rem/1.25 'Hanken Grotesk Variable', system-ui, sans-serif; font-variant-numeric: tabular-nums; cursor: none; }
+body:hover { cursor: default; }
+h1, p { margin: 0; }
+.tv { min-height: 100%; display: grid; grid-template-rows: auto auto auto 1fr; gap: 1.3rem; padding: 1.6rem 2.4rem; }
+.tv.empty { place-content: center; grid-template-rows: auto; text-align: center; }
+.tv header { display: flex; align-items: baseline; gap: 2rem; }
+.tv h1 { font-size: 2.8rem; font-weight: 680; letter-spacing: -.015em; }
+.tv header time { margin-left: auto; font-size: 2.8rem; font-weight: 600; }
+.alarm { color: var(--hot); font-size: 1.8rem; }
+.now { display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.6rem; }
+.now div { background: var(--panel); border-radius: 1.2rem; padding: 1.1rem 2rem 1.3rem; display: grid; }
+.now b { font-size: 8rem; line-height: 1; font-weight: 700; letter-spacing: -.03em; }
+.now span { font-size: 2.4rem; font-weight: 600; }
+.now em { font-style: normal; color: var(--dim); min-height: 1.25em; }
+.now .warm { background: var(--warm); color: #241700; }
+.now .hot { background: var(--hot); color: #2a0603; }
+.now .warm em, .now .hot em { color: inherit; }
+.day { display: flex; justify-content: space-between; gap: .6rem 2rem; padding: 0 2rem; white-space: nowrap; }
+.day b { font-size: 3rem; font-weight: 680; margin-right: .6rem; }
+.day span { color: var(--dim); font-size: 1.7rem; }
+.team { display: grid; grid-template-columns: repeat(auto-fill, minmax(26rem, 1fr)); gap: 0 3rem; align-content: start; border-top: 1px solid var(--line); padding: .5rem 2rem 0; }
+/* A large team has to fit without scrolling: nobody stands at the TV with a mouse. */
+.team.many { grid-template-columns: repeat(auto-fill, minmax(19rem, 1fr)); gap: 0 2rem; font-size: 1.7rem; }
+.team.many div { grid-template-columns: 1.1rem minmax(0, 1fr) 6rem; padding: .45rem 0; }
+.team.many i { width: 1.1rem; height: 1.1rem; }
+.team.many span { display: none; }
+.team div { display: grid; grid-template-columns: 1.3rem minmax(0, 1fr) auto 6.6rem; align-items: center; gap: 1.1rem; padding: .6rem 0; border-bottom: 1px solid var(--line); }
+.team b { font-weight: 620; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.team i { width: 1.3rem; height: 1.3rem; border-radius: 50%; background: var(--warm); }
+.team .available i { background: var(--free); }
+.team .on-call i { background: var(--talk); }
+.team span, .team time, .team p { color: var(--dim); font-size: 1.7rem; }
+.team time { text-align: right; }
+@media (max-width: 700px) { :root { font-size: 9px; } .now { grid-template-columns: 1fr; } .now b { font-size: 6rem; } .day { flex-wrap: wrap; } .team { grid-template-columns: 1fr; } }

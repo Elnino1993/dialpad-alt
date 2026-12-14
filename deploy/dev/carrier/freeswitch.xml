@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<!-- Pretend BulkVS for tests. The "customer" answers with a 440 Hz tone and records what it hears. -->
+<document type="freeswitch/xml">
+  <X-PRE-PROCESS cmd="include" data="vars.xml"/>
+  <section name="configuration">
+    <configuration name="modules.conf"><modules><load module="mod_logfile"/><load module="mod_event_socket"/><load module="mod_commands"/><load module="mod_dptools"/><load module="mod_dialplan_xml"/><load module="mod_sndfile"/><load module="mod_tone_stream"/><load module="mod_sofia"/></modules></configuration>
+    <configuration name="switch.conf"><settings><param name="max-sessions" value="200"/><param name="sessions-per-second" value="50"/><param name="rtp-start-port" value="30000"/><param name="rtp-end-port" value="31000"/><param name="loglevel" value="warning"/></settings></configuration>
+    <configuration name="logfile.conf"><settings/><profiles><profile name="default"><settings/><mappings><map name="all" value="warning,err,crit,alert"/></mappings></profile></profiles></configuration>
+    <configuration name="event_socket.conf"><settings><param name="listen-ip" value="127.0.0.1"/><param name="listen-port" value="8022"/><param name="password" value="carrier-test"/><param name="apply-inbound-acl" value="loopback.auto"/></settings></configuration>
+    <configuration name="acl.conf"><network-lists/></configuration>
+    <configuration name="sofia.conf"><profiles><profile name="carrier"><settings>
+      <param name="sip-ip" value="$${public_ip}"/><param name="sip-port" value="5090"/><param name="rtp-ip" value="$${public_ip}"/><param name="context" value="customer"/><param name="dialplan" value="XML"/><param name="auth-calls" value="false"/><param name="enable-chat" value="false"/><param name="inbound-codec-prefs" value="PCMU"/><param name="outbound-codec-prefs" value="PCMU"/>
+    </settings></profile></profiles></configuration>
+  </section>
+  <section name="dialplan"><context name="customer">
+    <extension name="busy"><condition field="destination_number" expression="^13055550199$"><action application="hangup" data="USER_BUSY"/></condition></extension>
+    <extension name="silent"><condition field="destination_number" expression="^13055550198$"><action application="ring_ready"/><action application="sleep" data="60000"/></condition></extension>
+    <!-- An employee's mobile: listens for three seconds, presses 1, then speaks with a 660 Hz tone. -->
+    <extension name="mobile"><condition field="destination_number" expression="^13055550175$"><action application="ring_ready"/><action application="sleep" data="800"/><action application="answer"/><action application="record_session" data="$${rec}/${destination_number}-${caller_id_number}-${uuid}.wav"/><action application="sleep" data="3000"/><action application="send_dtmf" data="1"/><action application="playback" data="tone_stream://%(1000,0,660);loops=-1"/></condition></extension>
+    <extension name="person"><condition field="destination_number" expression="^1\d{10}$">
+      <action application="ring_ready"/><action application="sleep" data="800"/><action application="answer"/>
+      <action application="record_session" data="$${rec}/${destination_number}-${caller_id_number}-${uuid}.wav"/><action application="playback" data="tone_stream://%(1000,0,440);loops=-1"/>
+    </condition></extension>
+  </context></section>
+</document>

@@ -1,0 +1,75 @@
+import { EventEmitter } from 'node:events'
+import { readdir, readFile } from 'node:fs/promises'
+import { PGlite } from '@electric-sql/pglite'
+import type { Db, Row } from '../src/db.ts'
+import type { Esl } from '../src/esl.ts'
+import { hashPassword } from '../src/auth.ts'
+import { DEFAULT_TEXT, type Speak } from '../src/voice.ts'
+
+export const wait = (ms = 5) => new Promise<void>(r => setTimeout(r, ms))
+export async function until(fn: () => unknown, what = 'condition') { for (let i = 0; i < 400; i++) { if (await fn()) return; await wait() } throw new Error('timed out: ' + what) }
+
+export async function testDb() {
+  const pg = new PGlite()
+  const dir = new URL('../db/', import.meta.url)
+  for (const f of (await readdir(dir)).filter(x => x.endsWith('.sql')).sort()) await pg.exec(await readFile(new URL(f, dir), 'utf8'))
+  const db: Db = {
+    tenant: (t, fn) => pg.transaction(async tx => { await tx.exec('set local role switchyard_app'); await tx.query("select set_config('app.tenant_id', $1, true)", [t]); return fn(async (s, p) => (await tx.query<Row>(s, p as any[])).rows) }),
+    system: (s, p) => pg.transaction(async tx => { await tx.exec('set local role switchyard_app'); return (await tx.query<Row>(s, p as any[])).rows }),
+  }
+  const admin = async (s: string, p: unknown[] = []) => (await pg.query<Row>(s, p as any[])).rows
+  const hash = await hashPassword('correct horse battery')
+  async function company(name: string, main: string, people: string[]) {
+    const id = (await admin('insert into tenants (name) values ($1) returning id', [name]))[0].id as string
+    const dept = (await admin("insert into departments (tenant_id, name) values ($1,'Sales') returning id", [id]))[0].id as string
+    const users: string[] = []
+    for (const p of people) {
+      const u = (await admin('insert into users (tenant_id, email, name, password_hash) values ($1,$2,$3,$4) returning id', [id, p + '@example.com', p, hash]))[0].id as string
+      await admin('insert into department_members values ($1,$2,$3)', [id, dept, u]); users.push(u)
+    }
+    await admin("insert into numbers (e164, tenant_id, carrier, department_id) values ($1,$2,'bulkvs',$3)", [main, id, dept])
+    return { id, dept, users }
+  }
+  return { db, admin, company, close: () => pg.close() }
+}
+
+/** Behaves like FreeSWITCH for the commands we use. Tests decide when each leg answers. */
+export class FakeEsl extends EventEmitter implements Esl {
+  ready = true
+  sent: string[] = []
+  up = new Set<string>()
+  pending = new Map<string, { dest: string; ok(r: string): void }>()
+  holdNotice = false
+  failBridge = false
+  pairs = new Map<string, string>()
+  /** What each leg was last moved to. */
+  apps = new Map<string, string>()
+  fire(name: string, uuid: string, extra: Record<string, string> = {}) { this.emit('event', { 'Event-Name': name, 'Unique-ID': uuid, ...extra }) }
+  async api(cmd: string): Promise<string> {
+    this.sent.push(cmd); const [name, uuid, a, b] = cmd.split(' ')
+    if (name === 'uuid_exists') return String(this.up.has(uuid))
+    if (name === 'sched_hangup') return '+OK'
+    if (name === 'uuid_kill') { const p = this.pending.get(uuid); if (p) { this.pending.delete(uuid); p.ok('-ERR ' + a) } if (this.up.delete(uuid)) setImmediate(() => this.fire('CHANNEL_HANGUP_COMPLETE', uuid, { 'Hangup-Cause': a })); return '+OK' }
+    if (!this.up.has(uuid)) return '-ERR No such channel!'
+    if (name === 'uuid_bridge' && this.up.has(a) && !this.failBridge) this.pairs.set(uuid, a)
+    if (name === 'uuid_park') { const other = this.pairs.get(uuid); this.pairs.delete(uuid); if (other && this.up.delete(other)) this.fire('CHANNEL_HANGUP_COMPLETE', other, { 'Hangup-Cause': 'NORMAL_CLEARING' }) } // at once, like the real thing
+    if (name === 'uuid_transfer') { const other = this.pairs.get(uuid) ?? [...this.pairs].find(x => x[1] === uuid)?.[0]; this.pairs.delete(uuid); if (other) this.pairs.delete(other); this.apps.set(uuid, cmd.split(' ').at(-2)!); if (a === '-both' && other) { this.apps.delete(other); this.apps.set(other, b) } }
+    // The real thing reports these a moment after it has said +OK.
+    if (name === 'uuid_transfer' && cmd.includes('park')) { const second = a === '-both' ? [...this.apps.keys()].at(-1) : undefined; for (const u of new Set([uuid, ...(second && second !== uuid ? [second] : [])])) setTimeout(() => this.fire('CHANNEL_PARK', u), 2) }
+    if (name === 'uuid_bridge' && !this.failBridge && this.up.has(a)) setTimeout(() => this.fire('CHANNEL_BRIDGE', uuid), 2)
+    if (name === 'uuid_bridge') return this.failBridge || !this.up.has(a) ? '-ERR' : '+OK ' + a
+    if (name === 'uuid_broadcast' && !a.startsWith('tone_stream') && !this.holdNotice) setTimeout(() => this.fire('PLAYBACK_STOP', uuid, { 'Playback-File-Path': a }), 2)
+    return '+OK'
+  }
+  bgapi(cmd: string): Promise<string> {
+    this.sent.push(cmd); const uuid = /origination_uuid=([^,}]+)/.exec(cmd)![1], dest = /}(\S+)/.exec(cmd)![1]
+    return new Promise(ok => this.pending.set(uuid, { dest, ok }))
+  }
+  leg(match: string) { for (const [uuid, p] of this.pending) if (p.dest.includes(match)) return uuid; return undefined }
+  async answer(match: string) { await until(() => this.leg(match), 'leg ' + match); const u = this.leg(match)!, p = this.pending.get(u)!; this.pending.delete(u); this.up.add(u); p.ok('+OK ' + u); return u }
+  async reject(match: string, cause: string) { await until(() => this.leg(match), 'leg ' + match); const u = this.leg(match)!, p = this.pending.get(u)!; this.pending.delete(u); this.fire('CHANNEL_HANGUP_COMPLETE', u, { 'Hangup-Cause': cause }); await wait(); p.ok('-ERR ' + cause); return u }
+  drop(uuid: string, cause = 'NORMAL_CLEARING') { this.up.delete(uuid); this.fire('CHANNEL_HANGUP_COMPLETE', uuid, { 'Hangup-Cause': cause }) }
+}
+
+/** Names files after their text, so tests can see what the caller heard. */
+export const fakeSpeak: Speak = async text => `/s/${Object.entries(DEFAULT_TEXT).find(x => x[1] === text)?.[0] ?? text.replace(/\W+/g, '_')}.wav`

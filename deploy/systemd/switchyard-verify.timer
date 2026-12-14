@@ -1,0 +1,7 @@
+[Unit]
+Description=Every Sunday: restore the Switchyard backup for a test
+[Timer]
+OnCalendar=Sun *-*-* 09:30:00 UTC
+Persistent=true
+[Install]
+WantedBy=timers.target

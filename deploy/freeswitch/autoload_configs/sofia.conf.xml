@@ -1,0 +1,32 @@
+<configuration name="sofia.conf">
+  <global_settings><param name="log-level" value="0"/><param name="debug-presence" value="0"/></global_settings>
+  <profiles>
+    <!-- Browsers. Reached only through Caddy, which adds TLS. Nothing here listens on the public address. -->
+    <profile name="browser"><settings>
+      <param name="sip-ip" value="127.0.0.1"/><param name="sip-port" value="5070"/><param name="ws-binding" value="127.0.0.1:5066"/>
+      <param name="rtp-ip" value="$${public_ip}"/><param name="ext-rtp-ip" value="$${public_ip}"/>
+      <param name="context" value="browser"/><param name="dialplan" value="XML"/>
+      <param name="auth-calls" value="true"/><param name="auth-messages" value="true"/><param name="auth-subscriptions" value="true"/><param name="accept-blind-reg" value="false"/><param name="accept-blind-auth" value="false"/><param name="log-auth-failures" value="true"/>
+      <param name="force-register-domain" value="$${domain_name}"/><param name="force-register-db-domain" value="$${domain_name}"/><param name="multiple-registrations" value="false"/>
+      <!-- CVE-2026-116779: one SIP MESSAGE could run commands. We do not use SIP chat at all. -->
+      <param name="enable-chat" value="false"/><param name="manage-presence" value="false"/>
+      <param name="apply-candidate-acl" value="any_v4.auto"/><param name="inbound-codec-prefs" value="OPUS,PCMU"/><param name="outbound-codec-prefs" value="OPUS,PCMU"/><param name="rtp-timer-name" value="soft"/>
+    </settings></profile>
+    <!-- Carriers. The firewall and this list both allow only carrier addresses. -->
+    <profile name="carrier">
+      <gateways>
+        <gateway name="bulkvs">
+          <param name="proxy" value="$${bulkvs_proxy}"/><param name="realm" value="$${bulkvs_proxy}"/><param name="username" value="$${bulkvs_user}"/><param name="password" value="$${bulkvs_password}"/>
+          <param name="register" value="false"/><param name="caller-id-in-from" value="true"/><param name="extension-in-contact" value="true"/><!-- No "ping": if the carrier ignores OPTIONS, FreeSWITCH would mark the line as down. -->
+        </gateway>
+      </gateways>
+      <settings>
+        <param name="sip-ip" value="$${public_ip}"/><param name="sip-port" value="5060"/><param name="rtp-ip" value="$${public_ip}"/><param name="ext-rtp-ip" value="$${public_ip}"/><param name="ext-sip-ip" value="$${public_ip}"/>
+        <param name="context" value="from-carrier"/><param name="dialplan" value="XML"/>
+        <param name="auth-calls" value="false"/><param name="apply-inbound-acl" value="carriers"/><param name="disable-register" value="true"/><param name="accept-blind-reg" value="false"/><param name="log-auth-failures" value="true"/>
+        <param name="enable-chat" value="false"/><param name="manage-presence" value="false"/>
+        <param name="inbound-codec-prefs" value="PCMU"/><param name="outbound-codec-prefs" value="PCMU"/><param name="rtp-timer-name" value="soft"/>
+      </settings>
+    </profile>
+  </profiles>
+</configuration>

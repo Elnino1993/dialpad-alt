@@ -1,0 +1,29 @@
+import { useEffect, useState } from 'react'
+import { Btn, Empty, Field } from '../components/ui'
+import { fmtPhone } from '../lib'
+import { toast, useStore } from '../store'
+import { api } from './api'
+import { WeekHours, WORKWEEK, type Week } from './DeptEditor'
+import { VoiceText } from './Sounds'
+
+interface Line { ringSecs: number; hours: Week | null; greeting: string; missedTo: string | null; mobile: string; mobileMode: 'off' | 'missed' | 'both'; numbers: string[]; tz: string; defaultGreeting: string }
+/** A person's own number: when it rings, where, and what happens when nobody answers. */
+export function MyLine() {
+  const [d, setD] = useState<Line>(), [err, setErr] = useState(''), [busy, setBusy] = useState(false), depts = useStore(s => s.depts), changed = useStore(s => s.reloads), [dirty, setDirty] = useState(false)
+  const take = (x: Line) => setD({ ...x, mobile: x.mobile && fmtPhone(x.mobile) }), load = () => void api<Line>('/me/line').then(x => { take(x); setErr('') }).catch(e => setErr(e.message))
+  useEffect(() => { if (!dirty) load() }, [changed]) // eslint-disable-line react-hooks/exhaustive-deps -- unsaved input must survive a change made by someone else
+  if (!d) return err ? <Empty title="Settings did not load">{err} <Btn onClick={load}>Try again</Btn></Empty> : <p className="dim">Loading</p>
+  const set = (p: Partial<Line>) => { setD({ ...d, ...p }); setDirty(true) }
+  const save = async () => {
+    setBusy(true); setErr('')
+    try { take(await api<Line>('/me/line', { ringSecs: d.ringSecs, hours: d.hours, greeting: d.greeting, missedTo: d.missedTo, mobile: d.mobile, mobileMode: d.mobileMode }, 'PATCH')); setDirty(false); toast('Saved.') } catch (e) { setErr((e as Error).message) } finally { setBusy(false) }
+  }
+  return <><p>{d.numbers.length ? <>Customers reach you directly at <b>{d.numbers.map(fmtPhone).join(', ')}</b>.</> : 'You have no number of your own yet. An admin can give you one. These settings already apply when a colleague transfers a call to you.'}</p>
+    <section className="panel pad stack"><h2>When it rings</h2><div className="seg" role="group" aria-label="Hours"><button type="button" aria-pressed={!d.hours} onClick={() => set({ hours: null })}>Always</button><button type="button" aria-pressed={!!d.hours} onClick={() => set({ hours: WORKWEEK })}>On a schedule</button></div>{d.hours && <WeekHours value={d.hours} tz={d.tz} onChange={hours => set({ hours })} />}
+      <Field label={`Ring me for ${d.ringSecs} seconds`}><input type="range" min={10} max={45} step={5} value={d.ringSecs} onChange={e => set({ ringSecs: +e.target.value })} /></Field></section>
+    <section className="panel pad stack"><h2>My mobile</h2><Field label="Forward calls"><select value={d.mobileMode} onChange={e => set({ mobileMode: e.target.value as Line['mobileMode'] })}><option value="off">Never</option><option value="missed">When I do not answer here or the app is closed</option><option value="both">Always ring my mobile as well</option></select></Field>
+      {d.mobileMode !== 'off' && <><Field label="Mobile number" hint="You will hear a short message. Press 1 to take the call."><input inputMode="tel" autoComplete="tel" value={d.mobile} onChange={e => set({ mobile: e.target.value })} /></Field><small>Your mobile shows the company number, not the customer’s. These calls are recorded too and count toward the company’s daily limit.</small></>}</section>
+    <section className="panel pad stack"><h2>When I do not answer</h2><Field label="Send the customer to"><select value={d.missedTo ?? ''} onChange={e => set({ missedTo: e.target.value || null })}><option value="">My voicemail</option>{depts.map(x => <option key={x.id} value={x.id}>{x.name}</option>)}</select></Field>
+      {!d.missedTo && <><VoiceText label="Voicemail greeting" placeholder={d.defaultGreeting} value={d.greeting} onChange={greeting => set({ greeting })} onError={setErr} /></>}</section>
+    {err && <p role="alert" style={{ color: 'var(--bad)' }}>{err}</p>}<div><Btn kind="primary" disabled={busy || !dirty} onClick={() => void save()}>Save</Btn></div></>
+}

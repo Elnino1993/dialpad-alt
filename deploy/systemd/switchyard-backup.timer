@@ -1,0 +1,7 @@
+[Unit]
+Description=Every night: Switchyard backup
+[Timer]
+OnCalendar=*-*-* 08:30:00 UTC
+Persistent=true
+[Install]
+WantedBy=timers.target

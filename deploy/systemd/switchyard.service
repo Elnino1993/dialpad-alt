@@ -1,0 +1,20 @@
+[Unit]
+Description=Switchyard call service
+After=postgresql.service freeswitch.service
+Requires=postgresql.service
+[Service]
+User=switchyard_app
+Group=switchyard
+EnvironmentFile=/etc/switchyard/env
+WorkingDirectory=/opt/switchyard/core
+ExecStart=/opt/node/bin/node src/main.ts
+Restart=always
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/switchyard/voices
+UMask=0027
+ProtectHome=true
+PrivateTmp=true
+[Install]
+WantedBy=multi-user.target

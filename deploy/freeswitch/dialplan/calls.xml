@@ -1,0 +1,18 @@
+<include>
+  <!-- Browsers never dial. The call service places every call after checking the rules. -->
+  <context name="browser"><extension name="refuse"><condition><action application="hangup" data="CALL_REJECTED"/></condition></extension></context>
+  <context name="from-carrier">
+    <extension name="incoming"><condition field="destination_number" expression="^\+?1?([2-9]\d{2}[2-9]\d{6})$">
+      <action application="set" data="media_timeout=120000"/><action application="set" data="hangup_after_bridge=true"/><action application="set" data="continue_on_fail=true"/>
+      <action application="set" data="socket_resume=true"/>
+      <action application="socket" data="127.0.0.1:8084 async full"/>
+      <!-- Everything below runs only if the call service is down. -->
+      <action application="log" data="ERR Call service is not answering, using the fallback route"/>
+      <action application="answer"/><action application="sleep" data="300"/><action application="playback" data="$${sounds}/greeting.wav"/>
+      <action application="set" data="effective_caller_id_number=1$1"/><action application="set" data="call_timeout=25"/>
+      <action application="bridge" data="sofia/gateway/bulkvs/$${fallback_number}"/>
+      <action application="playback" data="$${sounds}/voicemail.wav"/><action application="playback" data="$${sounds}/beep.wav"/><action application="record" data="$${recordings}/unassigned/${strftime(%Y%m%d-%H%M%S)}-${uuid}.wav 120 200 5"/><action application="hangup"/>
+    </condition></extension>
+    <extension name="refuse"><condition><action application="hangup" data="UNALLOCATED_NUMBER"/></condition></extension>
+  </context>
+</include>

@@ -1,0 +1,202 @@
+import { createReadStream } from 'node:fs'
+import { stat } from 'node:fs/promises'
+import path from 'node:path'
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify'
+import cookie from '@fastify/cookie'
+import { adminRoutes, inviteRoutes } from './admin.ts'
+import { boardRoutes } from './board.ts'
+import { checkPassword, same, sha256, SipLogins, token, turn } from './auth.ts'
+import { CallError, sipUser, type Calls, type CallView, type MonitorMode, type MonitorView } from './calls.ts'
+import { coachRoutes } from './coach.ts'
+import type { Db } from './db.ts'
+import { linkRoutes, publicApi } from './links.ts'
+import { lineRoutes } from './line.ts'
+import { soundRoutes } from './sounds.ts'
+import { maySeeTask, taskRoutes, taskRows } from './tasks.ts'
+import { textRoutes } from './text.ts'
+import type { Speak } from './voice.ts'
+import { Tickets, totpRoutes, Vault, verifySecond } from './totp.ts'
+import { checks, watchEnv, type Status } from './watch.ts'
+import { callPatch, contactRows, crmRoutes, mayHear, type Patch, type Person } from './crm.ts'
+
+export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** For tests. */ get?: typeof fetch }
+declare module 'fastify' { interface FastifyRequest { user?: Person; totp?: boolean; mustEnroll?: boolean; session?: string } }
+
+const SESSION = 12 * 3600, COOKIE = '__Host-sy'
+const WRAP_UP = 180_000
+/** What a person can reach while the company requires a second step they have not set up yet. */
+const ENROLL = new Set(['/api/me', '/api/logout', '/api/phone-release', '/api/totp/begin', '/api/totp/confirm',
+  // A call that is already running must still be possible to finish when the rule is switched on.
+  '/api/events', '/api/wrap-up/done', '/api/calls/:id/hangup', '/api/calls/:id/recording', '/api/calls/:id/outcome', '/api/calls/:id/third/:what'])
+/** The only addresses that work without signing in. */
+const OPEN = new Set(['/api/login', '/api/login/code', '/api/health', '/api/invite/check', '/api/invite/accept', '/api/crm/zoho/callback', '/api/board'])
+/** Other programs. They bring a key instead of a session and have no web page of ours as their origin. */
+const isV1 = (url?: string) => !!url?.startsWith('/api/v1/')
+const str = (maxLength: number) => ({ type: 'string', maxLength })
+const body = (required: string[], properties: object) => ({ type: 'object', additionalProperties: false, required, properties })
+const idParams = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } }
+
+export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
+  const app = Fastify({ bodyLimit: 16_384, trustProxy: '127.0.0.1', ajv: { customOptions: { removeAdditional: false, coerceTypes: false } } })
+  // away: break or end of shift. wrap: finishing the previous call, so no new calls until the outcome is saved.
+  const streams = new Map<string, Set<FastifyReply>>(), who = new Map<string, Person>(), away = new Map<string, 'break' | 'offline'>(), wrap = new Map<string, number>(), shown = new Map<string, { presence: string; since: number }>(), tries = new Map<string, { n: number; until: number }>()
+  const write = (id: string, event: string, data: unknown) => streams.get(id)?.forEach(r => r.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`))
+  // One tab or computer per person carries the sound. Otherwise a call could be answered where there is no audio.
+  const holder = new Map<string, string>(), tabs = new WeakMap<FastifyReply, string>()
+  const hasTab = (id: string, tab?: string) => [...streams.get(id) ?? []].some(r => tabs.get(r) === tab)
+  const hold = (id: string, tab: string) => { holder.set(id, tab); write(id, 'phone', { tab }); showPresence(who.get(id)) }
+  /** The tab with the phone was closed: another open one takes over. A short pause, because reloading also looks like closing. */
+  const handOver = (id: string, tab: string) => setTimeout(() => {
+    if (holder.get(id) !== tab || hasTab(id, tab)) return
+    holder.delete(id); showPresence(who.get(id)); const next = [...streams.get(id) ?? []].map(r => tabs.get(r)).find(Boolean); if (next) write(id, 'phone', { tab: null, next })
+  }, 3000).unref()
+  const wrapping = (id: string) => (wrap.get(id) ?? 0) > Date.now()
+  const presenceOf = (id: string) => {
+    const now = calls.current(id), presence = now?.mine || (now?.guest && now.state === 'active') || calls.monitorOf(id) ? 'on-call' : !streams.get(id)?.size || !holder.has(id) ? 'offline' : away.get(id) ?? (wrapping(id) ? 'wrap-up' : 'available'), old = shown.get(id)
+    if (old?.presence !== presence) shown.set(id, { presence, since: Date.now() })
+    return shown.get(id)!
+  }
+  const send = (tenantId: string, patch: Patch) => { for (const [id, u] of who) if (u.tenantId === tenantId && streams.get(id)?.size) write(id, 'patch', patch.activities || patch.tasks ? { ...patch, ...(patch.activities ? { activities: patch.activities.filter(a => mayHear(u, a)) } : {}), ...(patch.tasks ? { tasks: patch.tasks.map(t => maySeeTask(u, t) ? t : { id: t.id, gone: true }) } : {}) } : patch) }
+  const showPresence = (u?: Person) => { if (u) send(u.tenantId, { users: [{ id: u.id, ...presenceOf(u.id) }] }) }
+  calls.setOnline(id => !!streams.get(id)?.size && holder.has(id) && !away.has(id) && !wrapping(id))
+  calls.setPresent(id => !!streams.get(id)?.size && holder.has(id) && !away.has(id))
+  calls.on('queue', (tenantId: string) => send(tenantId, { queue: calls.waiting(tenantId) }))
+  calls.on('parked', (tenantId: string) => send(tenantId, { parked: calls.parkedOf(tenantId) }))
+  // Whoever parks a call is not finished with a customer, so there is nothing to write down yet.
+  calls.on('call', (id: string, c: CallView) => { if (c.state === 'ended' && c.mine && c.status !== 'parked') wrap.set(id, Date.now() + WRAP_UP); write(id, 'call', c); showPresence(who.get(id)) })
+  calls.on('monitor', (id: string, m: MonitorView | null) => { write(id, 'monitor', m); showPresence(who.get(id)) })
+  calls.on('saved', (tenantId: string, callId: string) => void db.tenant(tenantId, q => callPatch(q, callId)).then(p => send(tenantId, p)).catch(e => console.error('call update:', e.message)))
+  app.register(cookie)
+  app.setErrorHandler((e: Error & { statusCode?: number; validation?: unknown }, _req, reply) => {
+    if (e instanceof CallError) return reply.code(409).send(e.refusal)
+    if (e.statusCode && e.statusCode < 500) return reply.code(e.statusCode).send({ code: 'request', message: e.validation ? 'Check the form and try again.' : e.message })
+    console.error('request failed:', e.message)
+    return reply.code(500).send({ code: 'server', message: 'Something broke on our side. Try again.' })
+  })
+  app.addHook('onRequest', async (req, reply) => {
+    reply.header('cache-control', 'no-store')
+    if (req.method !== 'GET' && !isV1(req.routeOptions.url) && req.headers.origin !== cfg.origin) return reply.code(403).send({ code: 'origin', message: 'Open the app from its own address.' })
+  })
+  app.addHook('preHandler', async (req: FastifyRequest, reply) => {
+    if (OPEN.has(req.routeOptions.url ?? '') || isV1(req.routeOptions.url)) return
+    const t = req.cookies[COOKIE], u = t && (await db.system('select * from session_lookup($1)', [sha256(t)]))[0]
+    if (!u) return reply.code(401).send({ code: 'signin', message: 'Sign in again.' })
+    req.session = t; req.totp = u.totp; req.mustEnroll = u.must_enroll
+    req.user = { id: u.user_id, tenantId: u.tenant_id, name: u.name, email: u.email, role: u.role }
+    if (u.must_enroll && !ENROLL.has(req.routeOptions.url ?? '')) return reply.code(403).send({ code: 'enroll', message: 'Your company requires a second sign-in step. Reload the page to set it up.' })
+  })
+
+  app.get('/api/health', async () => { await db.system('select 1'); return { ok: true } })
+  app.post<{ Body: { email: string; password: string } }>('/api/login', { schema: { body: body(['email', 'password'], { email: str(200), password: str(200) }) } }, async (req, reply) => {
+    const now = Date.now(), keys = ['ip:' + req.ip, 'mail:' + req.body.email.toLowerCase()]
+    if (tries.size > 10_000) for (const [k, v] of tries) if (v.until < now) tries.delete(k)
+    if (keys.some(k => { const t = tries.get(k); return t && t.until > now && t.n >= 8 })) return reply.code(429).send({ code: 'wait', message: 'Too many attempts. Try again in 15 minutes.' })
+    // Counted before the slow check, so a burst of parallel guesses is limited too.
+    for (const k of keys) { const t = tries.get(k); tries.set(k, { n: t && t.until > now ? t.n + 1 : 1, until: now + 900_000 }) }
+    const u = (await db.system('select * from login_lookup($1)', [req.body.email]))[0]
+    if (!await checkPassword(req.body.password, u?.password_hash)) return reply.code(401).send({ code: 'login', message: 'Email or password is wrong.' })
+    // Wrong passwords stay counted until the whole sign-in succeeds.
+    if (u.totp) return { second: tickets.issue(u.user_id, keys[1]) }
+    keys.forEach(k => tries.delete(k)); return signIn(reply, u.user_id)
+  })
+  const tickets = new Tickets(), signIn = async (reply: FastifyReply, userId: string) => {
+    const t = token()
+    await db.system('select session_create($1,$2,$3)', [sha256(t), userId, new Date(Date.now() + SESSION * 1000)])
+    return reply.setCookie(COOKIE, t, { path: '/', httpOnly: true, secure: true, sameSite: 'strict', maxAge: SESSION }).send({ ok: true })
+  }
+  app.post<{ Body: { second: string; code: string } }>('/api/login/code', { schema: { body: body(['second', 'code'], { second: str(100), code: str(20) }) } }, async (req, reply) => {
+    const t = tickets.attempt(req.body.second); if (!t) return reply.code(401).send({ code: 'restart', message: 'Too many attempts or too much time. Start again with your password.' })
+    const how = await verifySecond(db, cfg.vault, t.userId, req.body.code); if (!how) return reply.code(401).send({ code: 'login', message: 'This code is not right. Use the newest one from your app, or a recovery code.' })
+    tickets.done(req.body.second); tries.delete('ip:' + req.ip); tries.delete(t.key); return signIn(reply, t.userId)
+  })
+  app.post('/api/logout', async (req, reply) => {
+    await db.system('select session_delete($1)', [sha256(req.session!)])
+    logins.revoke(sipUser(req.user!.id)); streams.get(req.user!.id)?.forEach(r => r.raw.end())
+    return reply.clearCookie(COOKIE, { path: '/', secure: true }).send({ ok: true })
+  })
+  app.get('/api/me', async req => ({
+    user: req.user, away: away.has(req.user!.id), totp: req.totp, mustEnroll: req.mustEnroll,
+    numbers: await db.tenant(req.user!.tenantId, q => q('select n.e164, n.local_pool, d.name department from numbers n left join departments d on d.id = n.department_id where n.active and (n.user_id is null or n.user_id = $1) order by n.local_pool, n.e164', [req.user!.id])),
+  }))
+  const tabBody = { body: body(['tab'], { tab: { type: 'string', pattern: '^[0-9a-f-]{36}$' } }) }
+  app.get('/api/logo', async (req, reply) => { const l = (await db.tenant(req.user!.tenantId, q => q('select logo from tenants')))[0].logo; return l ? reply.headers({ 'content-type': 'image/png', 'cache-control': 'private, max-age=86400', 'content-security-policy': "default-src 'none'" }).send(Buffer.from(l)) : reply.code(404).send({ code: 'logo', message: 'There is no logo.' }) })
+  app.post<{ Body: { tab: string } }>('/api/phone-login', { schema: tabBody }, async (req, reply) => {
+    const id = req.user!.id, u = sipUser(id), now = holder.get(id)
+    if (now && now !== req.body.tab && hasTab(id, now) && calls.busy(id)) return reply.code(409).send({ code: 'elsewhere', message: 'You have a call in another tab or on another computer.' })
+    hold(id, req.body.tab)
+    return { uri: `sip:${u}@${cfg.sipDomain}`, password: logins.issue(u), server: `${cfg.origin.replace(/^http/, 'ws')}/sip`, ice: [{ urls: [`turn:${cfg.turnHost}:3478?transport=udp`, `turn:${cfg.turnHost}:3478?transport=tcp`], ...turn(cfg.turnSecret, u) }] }
+  })
+  // After the service restarted: the tab that still has a working phone says so.
+  app.post<{ Body: { tab: string } }>('/api/phone-claim', { schema: tabBody }, async req => { if (!holder.has(req.user!.id)) hold(req.user!.id, req.body.tab); return { ok: true } })
+  // Sent by a tab that is being closed. Without it the server would notice only after several lost heartbeats.
+  app.post<{ Body: { tab: string } }>('/api/phone-release', { schema: tabBody }, async req => { for (const r of streams.get(req.user!.id) ?? []) if (tabs.get(r) === req.body.tab) r.raw.end(); return { ok: true } })
+  app.get<{ Querystring: { tab?: string } }>('/api/events', { schema: { querystring: { type: 'object', properties: { tab: { type: 'string', pattern: '^[0-9a-f-]{36}$' } } } } }, (req, reply) => {
+    const id = req.user!.id, set = streams.get(id) ?? new Set<FastifyReply>()
+    if (set.size >= 5) return reply.code(429).send({ code: 'tabs', message: 'Close other tabs first.' })
+    reply.hijack()
+    reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' })
+    if (req.query.tab) tabs.set(reply, req.query.tab)
+    set.add(reply); streams.set(id, set); who.set(id, req.user!); showPresence(req.user)
+    reply.raw.write(`event: phone\ndata: ${JSON.stringify({ tab: holder.get(id) ?? null })}\n\n`)
+    reply.raw.write(`event: call\ndata: ${JSON.stringify(calls.current(id))}\n\n`)
+    reply.raw.write(`event: monitor\ndata: ${JSON.stringify(calls.monitorOf(id))}\n\n`)
+    const beat = setInterval(() => reply.raw.write(': ok\n\n'), 10_000)
+    reply.raw.on('close', () => { clearInterval(beat); set.delete(reply); showPresence(who.get(id)); if (req.query.tab && holder.get(id) === req.query.tab) handOver(id, req.query.tab) })
+  })
+  app.post<{ Body: { status: 'available' | 'break' | 'offline' } }>('/api/presence', { schema: { body: body(['status'], { status: { enum: ['available', 'break', 'offline'] } }) } }, async req => {
+    if (req.body.status === 'available') away.delete(req.user!.id); else away.set(req.user!.id, req.body.status)
+    showPresence(req.user); return { ok: true }
+  })
+  // Tells the person's other tabs as well, so a finished call does not stay on their screens.
+  app.post('/api/wrap-up/done', async req => { wrap.delete(req.user!.id); write(req.user!.id, 'done', {}); showPresence(req.user); return { ok: true } })
+  const links = { origin: cfg.origin, vault: cfg.vault, recordingsDir: cfg.recordingsDir, reload: (t: string) => send(t, { reload: true }), get: cfg.get }, contactsChanged = (t: string, ids: string[]) => void db.tenant(t, q => contactRows(q, ids)).then(contacts => send(t, { contacts })).catch(e => console.error('contacts:', e.message))
+  linkRoutes(app, db, links); publicApi(app, db, links, contactsChanged); calls.on('contact', (t: string, id: string) => contactsChanged(t, [id]))
+  taskRoutes(app, db, { send: (t, tasks) => send(t, { tasks }), reload: t => send(t, { reload: true }) }); calls.on('tasks', (t: string, ids: string[]) => void db.tenant(t, q => taskRows(q, 'where t.id = any($1)', [ids])).then(tasks => send(t, { tasks })).catch(e => console.error('tasks:', e.message)))
+  coachRoutes(app, db, { reload: t => send(t, { reload: true }), saved: (t, id) => calls.emit('saved', t, id) })
+  soundRoutes(app, db); textRoutes(app, db, t => send(t, { reload: true })); lineRoutes(app, db, cfg.speak); inviteRoutes(app, db); totpRoutes(app, db, cfg.vault, 'Switchyard')
+  const drop = (id: string) => { streams.get(id)?.forEach(r => r.raw.end()) }
+  adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload: t => send(t, { reload: true }), reconnect: drop, kick: id => { logins.revoke(sipUser(id)); drop(id) } })
+  crmRoutes(app, db, { send, waiting: t => calls.waiting(t), parked: t => calls.parkedOf(t), presence: t => db.tenant(t, async q => (await q(`select u.id, u.name, u.email, u.office_id "officeId", coalesce(u.extension, '') extension, coalesce((select min(e164) from numbers n where n.user_id = u.id and n.active), '') number, initcap(u.role) as role, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u where u.active order by u.name`)).map(u => ({ ...u, ...presenceOf(u.id) }))) })
+  app.post<{ Body: { to: string; from?: string; overrideReason?: string } }>('/api/calls', { schema: { body: body(['to'], { to: str(30), from: str(16), overrideReason: str(200) }) } }, async req => calls.dial(req.user!, req.body.to, req.body))
+  app.post<{ Params: { id: string } }>('/api/calls/:id/hangup', { schema: { params: idParams } }, async req => { await calls.hangup(req.user!.id, req.params.id); return { ok: true } })
+  app.post<{ Params: { id: string }; Body: { paused: boolean } }>('/api/calls/:id/recording', { schema: { params: idParams, body: body(['paused'], { paused: { type: 'boolean' } }) } }, async req => { await calls.pauseRecording(req.user!.id, req.params.id, req.body.paused); return { ok: true } })
+  app.post<{ Params: { id: string }; Body: { userId?: string; deptId?: string } }>('/api/calls/:id/transfer', { schema: { params: idParams, body: { ...body([], { userId: { type: 'string', format: 'uuid' }, deptId: { type: 'string', format: 'uuid' } }), minProperties: 1, maxProperties: 1 } } }, async req => { await calls.transfer(req.user!.id, req.params.id, req.body); return { ok: true } })
+  app.post<{ Params: { id: string }; Body: { userId?: string; phone?: string } }>('/api/calls/:id/third', { schema: { params: idParams, body: { ...body([], { userId: { type: 'string', format: 'uuid' }, phone: str(30) }), minProperties: 1, maxProperties: 1 } } }, async req => { await calls.consult(req.user!.id, req.params.id, req.body); return { ok: true } })
+  app.post<{ Params: { id: string; what: 'back' | 'together' | 'hand-over' } }>('/api/calls/:id/third/:what', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' }, what: { enum: ['back', 'together', 'hand-over'] } } } } }, async req => { const u = req.user!.id, { id, what } = req.params; await (what === 'back' ? calls.consultBack(u, id) : what === 'together' ? calls.consultJoin(u, id) : calls.consultHandOver(u, id)); return { ok: true } })
+  app.post<{ Params: { id: string } }>('/api/calls/:id/park', { schema: { params: idParams } }, async req => ({ slot: await calls.parkCall(req.user!.id, req.params.id) }))
+  app.post<{ Params: { id: string } }>('/api/calls/:id/pick-up', { schema: { params: idParams } }, async req => { await calls.pickUp(req.user!, req.params.id); return { ok: true } })
+  app.post<{ Body: { userId: string } }>('/api/colleague', { schema: { body: body(['userId'], { userId: { type: 'string', format: 'uuid' } }) } }, async req => calls.callColleague(req.user!, req.body.userId))
+  boardRoutes(app, db, { presence: id => presenceOf(id), waiting: t => calls.waiting(t), parked: t => calls.parkedOf(t).length })
+  app.post<{ Params: { id: string } }>('/api/calls/:id/voicemail-drop', { schema: { params: idParams } }, async req => { await calls.dropVoicemail(req.user!.id, req.params.id); return { ok: true } })
+  app.post<{ Body: { agentId: string; mode: MonitorMode } }>('/api/monitor', { schema: { body: body(['agentId', 'mode'], { agentId: { type: 'string', format: 'uuid' }, mode: { enum: ['listen', 'whisper', 'join'] } }) } }, async (req, reply) => {
+    if (req.user!.role === 'agent') return reply.code(403).send({ code: 'role', message: 'Only supervisors can listen to calls.' })
+    await calls.monitor(req.user!, req.body.agentId, req.body.mode); return { ok: true }
+  })
+  app.delete('/api/monitor', async req => { calls.stopMonitor(req.user!.id); return { ok: true } })
+  app.get('/api/calls', async req => db.tenant(req.user!.tenantId, q => q(`select c.id, c.direction, c.customer, c.line, c.status, c.started_at, c.answered_at, c.ended_at, c.hangup_cause, c.outcome, c.note, c.cost_estimate::float, u.name as person, r.kind as recording
+    from calls c left join users u on u.id = c.user_id left join recordings r on r.call_id = c.id where ($1::text <> 'agent' or coalesce(c.user_id, c.direct_user_id) = $2 or (c.user_id is null and c.direct_user_id is null)) order by c.started_at desc limit 100`, [req.user!.role, req.user!.id])))
+  app.get<{ Params: { id: string } }>('/api/recordings/:id', { schema: { params: idParams } }, async (req, reply) => {
+    const u = req.user!, root = path.resolve(cfg.recordingsDir)
+    const r = (await db.tenant(u.tenantId, q => q("select r.path from recordings r join calls c on c.id = r.call_id where r.call_id = $1 and ($2::text <> 'agent' or coalesce(c.user_id, c.direct_user_id) = $3 or (c.user_id is null and c.direct_user_id is null))", [req.params.id, u.role, u.id])))[0]
+    const file = r && path.resolve(root, r.path), size = file?.startsWith(root + path.sep) ? (await stat(file).catch(() => null))?.size : 0
+    if (!size) return reply.code(404).send({ code: 'recording', message: 'This recording is not available.' })
+    const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? ''), a = m ? +m[1] : 0, b = m?.[2] ? Math.min(+m[2], size - 1) : size - 1
+    if (a > b) return reply.code(416).header('content-range', `bytes */${size}`).send()
+    if (a === 0) await db.tenant(u.tenantId, q => q("insert into audit_log (tenant_id, user_id, action, detail) values ($1,$2,'recording_opened',$3)", [u.tenantId, u.id, JSON.stringify({ call: req.params.id })]))
+    reply.headers({ 'content-type': 'audio/wav', 'accept-ranges': 'bytes', 'content-length': b - a + 1 })
+    if (m) reply.code(206).header('content-range', `bytes ${a}-${b}/${size}`)
+    return reply.send(createReadStream(file, { start: a, end: b }))
+  })
+  return app
+}
+
+/** Answers FreeSWITCH and the watcher only. Listens on loopback and is never routed by the public web server. */
+export function buildDirectory(logins: SipLogins, secret: string, status?: () => Promise<Status>, transcribed?: (tenantId: string, callId: string) => void, contact?: (tenantId: string, contactId: string) => void) {
+  const app = Fastify({ bodyLimit: 65_536 }), want = 'Basic ' + Buffer.from('freeswitch:' + secret).toString('base64')
+  app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, b, done) => done(null, Object.fromEntries(new URLSearchParams(b as string))))
+  app.post<{ Body: Record<string, string> }>('/directory', async (req, reply) => same(req.headers.authorization ?? '', want) ? reply.type('text/xml').send(logins.directory(req.body.user ?? '', req.body.domain ?? '')) : reply.code(401).send())
+  app.post<{ Body: { tenantId: string; callId: string } }>('/transcribed', async (req, reply) => { if (!same(req.headers.authorization ?? '', want)) return reply.code(401).send(); transcribed?.(req.body.tenantId, req.body.callId); return { ok: true } })
+  app.post<{ Body: { tenantId: string; contactId: string } }>('/contact', async (req, reply) => { if (!same(req.headers.authorization ?? '', want)) return reply.code(401).send(); contact?.(req.body.tenantId, req.body.contactId); return { ok: true } })
+  app.get('/status', async () => status ? status() : {})
+  return app
+}

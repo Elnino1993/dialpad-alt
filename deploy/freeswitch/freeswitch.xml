@@ -1,0 +1,13 @@
+<?xml version="1.0"?>
+<!-- Written from scratch. Do not merge the stock "vanilla" config: it has demo users and open defaults. -->
+<document type="freeswitch/xml">
+  <X-PRE-PROCESS cmd="include" data="secrets.xml"/>
+  <X-PRE-PROCESS cmd="include" data="vars.xml"/>
+  <!-- Each X-PRE-PROCESS must be alone on its line: FreeSWITCH drops everything else on that line. -->
+  <section name="configuration">
+    <X-PRE-PROCESS cmd="include" data="autoload_configs/*.xml"/>
+  </section>
+  <section name="dialplan">
+    <X-PRE-PROCESS cmd="include" data="dialplan/*.xml"/>
+  </section>
+</document>

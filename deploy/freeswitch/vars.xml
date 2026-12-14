@@ -1,0 +1,10 @@
+<include>
+  <!-- These protections ship switched off in 1.11.5. Names checked against the v1.11.5 source. -->
+  <!-- CVE-2026-119293: nobody may take over a call's audio while it is being set up. -->
+  <X-PRE-PROCESS cmd="set" data="rtp_auto_adjustment_wait_for_advertised_ms=1000"/>
+  <X-PRE-PROCESS cmd="set" data="rtp_packet_not_advertised_reject_threshold=10"/>
+  <!-- CVE-2026-116790 and CVE-2026-116789: check the browser's ICE messages and DTLS certificate. -->
+  <X-PRE-PROCESS cmd="set" data="ice_verify_message_integrity=true"/>
+  <X-PRE-PROCESS cmd="set" data="rtp_dtls_client_cert_verify_mode=fingerprint"/>
+  <X-PRE-PROCESS cmd="set" data="hold_music=silence"/>
+</include>

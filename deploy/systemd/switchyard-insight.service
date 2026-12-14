@@ -1,0 +1,22 @@
+[Unit]
+Description=Switchyard call summaries
+After=switchyard.service postgresql.service network-online.target
+[Service]
+User=switchyard_app
+Group=switchyard
+EnvironmentFile=/etc/switchyard/env
+WorkingDirectory=/opt/switchyard/core
+ExecStart=/opt/node/bin/node src/insight.ts
+# Without a key the program ends by itself and stays off.
+Restart=on-failure
+RestartSec=10
+Nice=10
+MemoryMax=500M
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# This is the only program that talks to an outside service, so it cannot see the recordings at all.
+InaccessiblePaths=/var/lib/switchyard/recordings
+[Install]
+WantedBy=multi-user.target

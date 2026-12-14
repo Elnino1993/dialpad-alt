@@ -1,0 +1,21 @@
+[Unit]
+Description=FreeSWITCH
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=freeswitch
+Group=switchyard
+UMask=0027
+ExecStart=/opt/freeswitch/bin/freeswitch -nc -nf -nonat -conf /etc/freeswitch -log /var/log/freeswitch -db /var/lib/freeswitch/db -run /run/freeswitch -certs /var/lib/freeswitch/certs
+RuntimeDirectory=freeswitch
+Restart=always
+RestartSec=2
+LimitNOFILE=65536
+LimitRTPRIO=99
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/freeswitch /var/log/freeswitch /var/lib/switchyard/recordings
+[Install]
+WantedBy=multi-user.target

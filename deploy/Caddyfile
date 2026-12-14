@@ -1,0 +1,28 @@
+{
+	email {$ACME_EMAIL}
+}
+{$DOMAIN} {
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy no-referrer
+		Permissions-Policy "microphone=(self), camera=(), geolocation=()"
+		Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self' wss://{$DOMAIN}; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+		-Server
+	}
+	handle /api/* {
+		reverse_proxy 127.0.0.1:8080 {
+			flush_interval -1
+		}
+	}
+	handle /sip {
+		@foreign not header Origin https://{$DOMAIN}
+		respond @foreign 403
+		reverse_proxy 127.0.0.1:5066
+	}
+	redir / /app.html
+	handle {
+		root * /opt/switchyard/web/dist
+		file_server
+	}
+}

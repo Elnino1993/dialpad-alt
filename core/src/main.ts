@@ -1,0 +1,40 @@
+import { SipLogins } from './auth.ts'
+import { Calls } from './calls.ts'
+import { connect } from './db.ts'
+import { EslClient, inboundServer } from './esl.ts'
+import { build, buildDirectory } from './server.ts'
+import { housekeeping } from './housekeeping.ts'
+import { withSounds } from './sounds.ts'
+import { lateTasks } from './tasks.ts'
+import { Vault } from './totp.ts'
+import { DEFAULT_TEXT, speaker } from './voice.ts'
+
+const env = (k: string): string => { const v = process.env[k]; if (!v) { console.error(`Missing ${k} in the environment`); process.exit(1) } return v }
+const domain = env('DOMAIN'), recordingsDir = env('RECORDINGS_DIR')
+const db = connect(env('DATABASE_URL')), esl = new EslClient('127.0.0.1', 8021, env('ESL_PASSWORD')), logins = new SipLogins(domain)
+const speak = withSounds(db, env('VOICES_DIR'), speaker(env('VOICES_DIR')))
+for (const text of Object.values(DEFAULT_TEXT)) await speak(text) // ready before the first call, and proof that speech works
+const calls = new Calls(db, esl, { sipDomain: domain, soundsDir: env('SOUNDS_DIR'), recordingsDir, maxCallSeconds: 7200, speak })
+const stale = (await db.system('select close_stale_calls() n'))[0].n
+if (stale) console.log(`${stale} unfinished calls closed after a restart`)
+const web = build(db, calls, logins, { origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault: new Vault(env('APP_SECRET')) })
+const dir = buildDirectory(logins, env('DIRECTORY_SECRET'), () => calls.status(), (tenantId, callId) => calls.emit('saved', tenantId, callId), (tenantId, contactId) => calls.emit('contact', tenantId, contactId))
+const inbound = inboundServer(c => void calls.incoming(c).catch(e => console.error('incoming call:', e.message)))
+await dir.listen({ host: '127.0.0.1', port: 8081 })
+await web.listen({ host: '127.0.0.1', port: 8080 })
+// Accept incoming calls only while we control FreeSWITCH. Otherwise its dialplan uses the fallback route.
+esl.on('up', () => { if (!inbound.listening) inbound.listen(8084, '127.0.0.1') })
+esl.on('down', () => inbound.close())
+esl.start()
+console.log('Call service is running')
+const tidy = () => housekeeping(db, recordingsDir).then(r => { if (r.removed || r.recovered) console.log(`recordings: ${r.removed} expired, ${r.recovered} recovered`) }).catch(e => console.error('housekeeping:', e.message))
+setTimeout(tidy, 60_000).unref(); setInterval(tidy, 3600_000).unref()
+const late = () => lateTasks(db, (t, ids) => calls.emit('tasks', t, ids)).catch(e => console.error('tasks:', e.message))
+setInterval(late, 60_000).unref()
+const stop = () => {
+  inbound.close(); esl.stop()
+  setTimeout(() => process.exit(0), 4000).unref()
+  void Promise.allSettled([web.close(), dir.close(), db.close()]).then(() => process.exit(0))
+}
+process.on('SIGTERM', stop)
+process.on('SIGINT', stop)

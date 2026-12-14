@@ -1,0 +1,3 @@
+# Scripts run on Linux, so line endings are always LF.
+* text=auto eol=lf
+*.png binary

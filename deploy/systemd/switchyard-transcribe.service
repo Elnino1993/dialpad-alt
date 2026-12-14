@@ -1,0 +1,25 @@
+[Unit]
+Description=Switchyard speech to text
+After=switchyard.service postgresql.service
+[Service]
+User=switchyard_app
+Group=switchyard
+EnvironmentFile=/etc/switchyard/env
+WorkingDirectory=/opt/switchyard/core
+ExecStart=/opt/node/bin/node src/transcribe.ts
+Restart=always
+RestartSec=5
+# Calls always come first.
+Nice=19
+CPUWeight=5
+IOSchedulingClass=idle
+MemoryMax=3G
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# Recordings never leave this server.
+IPAddressDeny=any
+IPAddressAllow=localhost
+[Install]
+WantedBy=multi-user.target

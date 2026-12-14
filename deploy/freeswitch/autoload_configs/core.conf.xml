@@ -1,0 +1,16 @@
+<include>
+<configuration name="switch.conf"><settings>
+  <!-- One incoming call rings every agent at once, each on its own session. Spending is limited in the call service. -->
+  <param name="max-sessions" value="400"/><param name="sessions-per-second" value="100"/><param name="loglevel" value="notice"/>
+  <param name="rtp-start-port" value="16384"/><param name="rtp-end-port" value="20000"/>
+</settings></configuration>
+<configuration name="console.conf"><mappings><map name="all" value="notice,warning,err,crit,alert"/></mappings><settings><param name="colorize" value="false"/><param name="loglevel" value="notice"/></settings></configuration>
+<configuration name="logfile.conf"><settings><param name="rotate-on-hup" value="true"/></settings><profiles><profile name="default"><settings><param name="rollover" value="20971520"/><param name="maximum-rotate" value="20"/></settings><mappings><map name="all" value="notice,warning,err,crit,alert"/></mappings></profile></profiles></configuration>
+<configuration name="event_socket.conf"><settings>
+  <param name="nat-map" value="false"/><param name="listen-ip" value="127.0.0.1"/><param name="listen-port" value="8021"/><param name="password" value="$${esl_password}"/><param name="apply-inbound-acl" value="loopback.auto"/>
+</settings></configuration>
+<configuration name="xml_curl.conf"><bindings><binding name="phone logins">
+  <param name="gateway-url" value="http://127.0.0.1:8081/directory" bindings="directory"/><param name="gateway-credentials" value="freeswitch:$${directory_secret}"/><param name="auth-scheme" value="basic"/><param name="timeout" value="3"/>
+</binding></bindings></configuration>
+<configuration name="opus.conf"><settings><param name="use-vbr" value="1"/><param name="keep-fec-enabled" value="1"/><param name="maxaveragebitrate" value="32000"/></settings></configuration>
+</include>
