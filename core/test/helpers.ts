@@ -91,7 +91,13 @@ export class FakePayments implements Payments {
   async setQuantities(subscription: string, seats: number, numbers: number) { this.note('setQuantities', subscription, seats, numbers) }
   async moveToPrices(subscription: string, plan: PlanRow) { this.note('moveToPrices', subscription, plan) }
   async addLine(o: Parameters<Payments['addLine']>[0]) { this.note('addLine', o) }
-  async refund(charge: string, cents?: number) { this.note('refund', charge, cents) }
+  async refund(charge: string, cents?: number, key?: string) { this.note('refund', charge, cents, key) }
+  async cancelNow(subscription: string) { this.note('cancelNow', subscription) }
+  /** Invoice → what paid it, and charge → customer, as tests set them. */
+  payments: Record<string, string> = {}
+  charges: Record<string, string> = {}
+  async paymentOf(invoice: string) { this.note('paymentOf', invoice); return this.payments[invoice] ?? null }
+  async chargeCustomer(charge: string) { this.note('chargeCustomer', charge); return this.charges[charge] ?? null }
   async coupon(subscription: string, percentOff: number, months: number) { this.note('coupon', subscription, percentOff, months) }
   event(raw: Buffer, signature: string): StripeEvent { this.note('event', raw, signature); return stripePayments('sk_test_offline', this.webhookSecret).event(raw, signature) }
 }

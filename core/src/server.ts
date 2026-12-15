@@ -8,6 +8,7 @@ import { PlanLimit } from './billing/caps.ts'
 import type { Payments } from './billing/payments.ts'
 import { planRoutes } from './billing/plans.ts'
 import { signupRoutes } from './billing/signup.ts'
+import { webhookRoutes } from './billing/webhook.ts'
 import { boardRoutes } from './board.ts'
 import { checkPassword, NOT_FOUND, same, sha256, SipLogins, token, turn } from './auth.ts'
 import { deviceRoutes } from './devices.ts'
@@ -29,7 +30,7 @@ import { usageRoutes } from './usage.ts'
 import { reportRoutes } from './report.ts'
 import { isOpen, type Hours } from './rules.ts'
 
-export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** Null when Stripe is not set up. */ pay?: Payments | null; mail?: Mailer; /** For tests. */ get?: typeof fetch }
+export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** Null when Stripe is not set up. */ pay?: Payments | null; mail?: Mailer; /** Where disputes are reported. */ operatorMail?: string; /** For tests. */ get?: typeof fetch }
 declare module 'fastify' { interface FastifyRequest { user?: Person; totp?: boolean; mustEnroll?: boolean; session?: string } }
 
 const SESSION = 12 * 3600, COOKIE = '__Host-sy'
@@ -37,8 +38,10 @@ const SESSION = 12 * 3600, COOKIE = '__Host-sy'
 const ENROLL = new Set(['/api/me', '/api/logout', '/api/phone-release', '/api/totp/begin', '/api/totp/confirm',
   // A call that is already running must still be possible to finish when the rule is switched on.
   '/api/events', '/api/wrap-up/done', '/api/calls/:id/hangup', '/api/calls/:id/recording', '/api/calls/:id/outcome', '/api/calls/:id/third/:what'])
+/** Stripe signs its events instead of sending a session or our origin. */
+const STRIPE = '/stripe/webhook'
 /** The only addresses that work without signing in. */
-const OPEN = new Set(['/api/login', '/api/login/code', '/api/health', '/api/invite/check', '/api/invite/accept', '/api/crm/zoho/callback', '/api/board', '/prov/:key/:file', '/api/plans', '/api/signup/start', '/api/signup/confirm', '/api/signup/checkout'])
+const OPEN = new Set(['/api/login', '/api/login/code', '/api/health', '/api/invite/check', '/api/invite/accept', '/api/crm/zoho/callback', '/api/board', '/prov/:key/:file', '/api/plans', '/api/signup/start', '/api/signup/confirm', '/api/signup/checkout', STRIPE])
 /** Other programs. They bring a key instead of a session and have no web page of ours as their origin. */
 const isV1 = (url?: string) => !!url?.startsWith('/api/v1/')
 const str = (maxLength: number) => ({ type: 'string', maxLength })
@@ -99,7 +102,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   })
   app.addHook('onRequest', async (req, reply) => {
     reply.header('cache-control', 'no-store')
-    if (req.method !== 'GET' && !isV1(req.routeOptions.url) && req.headers.origin !== cfg.origin) return reply.code(403).send({ code: 'origin', message: 'Open the app from its own address.' })
+    if (req.method !== 'GET' && !isV1(req.routeOptions.url) && req.routeOptions.url !== STRIPE && req.headers.origin !== cfg.origin) return reply.code(403).send({ code: 'origin', message: 'Open the app from its own address.' })
   })
   app.addHook('preHandler', async (req: FastifyRequest, reply) => {
     if (OPEN.has(req.routeOptions.url ?? '') || isV1(req.routeOptions.url)) return
@@ -183,6 +186,8 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick: id => { logins.revoke(sipUser(id)); drop(id) } })
   usageRoutes(app, db); reportRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: t => { for (const [id, u] of who) if (u.tenantId === t) { logins.revoke(sipUser(id)); drop(id) } } })
   const mail = cfg.mail ?? mailer('log', ''); planRoutes(app, db, cfg.pay ?? null, mail); signupRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail })
+  // Its own scope: the signature is checked over the exact bytes Stripe sent, so JSON stays unparsed here.
+  app.register(async scope => { scope.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, raw, done) => done(null, raw)); webhookRoutes(scope, db, cfg.pay ?? null, mail, cfg.operatorMail) })
   crmRoutes(app, db, { send, waiting: t => calls.waiting(t), parked: t => calls.parkedOf(t), presence: t => db.tenant(t, async q => (await q(`select u.id, u.name, u.email, u.office_id "officeId", coalesce(u.extension, '') extension, coalesce((select min(e164) from numbers n where n.user_id = u.id and n.active), '') number, initcap(u.role) as role, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u where u.active order by u.name`)).map(u => ({ ...u, ...presenceOf(u.id) }))) })
   app.post<{ Body: { to: string; from?: string; overrideReason?: string } }>('/api/calls', { schema: { body: body(['to'], { to: str(30), from: str(16), overrideReason: str(200) }) } }, async req => calls.dial(req.user!, req.body.to, req.body))
   app.post<{ Params: { id: string } }>('/api/calls/:id/hangup', { schema: { params: idParams } }, async req => { await calls.hangup(req.user!.id, req.params.id); return { ok: true } })

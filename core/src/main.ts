@@ -26,7 +26,7 @@ const mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Swi
 // Billing runs only where Stripe is set up. STRIPE_HOST is host:port:protocol, for the fake Stripe of the stand.
 const stripeHost = /^([^:]+):(\d+):(https?)$/.exec(process.env.STRIPE_HOST ?? ''); if (process.env.STRIPE_HOST && !stripeHost) { console.error('STRIPE_HOST must be host:port:protocol'); process.exit(1) }
 const pay = process.env.STRIPE_SECRET ? stripePayments(process.env.STRIPE_SECRET, env('STRIPE_WEBHOOK_SECRET'), stripeHost ? { host: stripeHost[1], port: Number(stripeHost[2]), protocol: stripeHost[3] as 'http' | 'https' } : undefined) : null
-const web = build(db, calls, logins, { origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, mail })
+const web = build(db, calls, logins, { origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, mail, operatorMail: process.env.OPERATOR_MAIL || undefined })
 const dir = buildDirectory(logins, env('DIRECTORY_SECRET'), () => calls.status(), (tenantId, callId) => calls.emit('saved', tenantId, callId), (tenantId, contactId) => calls.emit('contact', tenantId, contactId), (user, asked) => deskDirectory(db, vault, domain, user, asked))
 const inbound = inboundServer(c => void calls.incoming(c).catch(e => console.error('incoming call:', e.message)))
 await dir.listen({ host: '127.0.0.1', port: 8081 })

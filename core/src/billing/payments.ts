@@ -20,7 +20,14 @@ export interface Payments {
   /** Without proration, so the new prices count from the next period. */
   moveToPrices(subscription: string, plan: PlanRow): Promise<void>
   addLine(o: { customer: string; invoice: string; cents: number; description: string; key: string }): Promise<void>
-  refund(charge: string, cents?: number): Promise<void>
+  /** `charge` may also be a PaymentIntent id (pi_…). `key` makes a retried refund a no-op. */
+  refund(charge: string, cents?: number, key?: string): Promise<void>
+  /** Ends the subscription at once, without proration. */
+  cancelNow(subscription: string): Promise<void>
+  /** What paid the invoice, for a refund: a PaymentIntent or charge id; null when nothing was charged (a trial). */
+  paymentOf(invoice: string): Promise<string | null>
+  /** Disputes name only the charge. */
+  chargeCustomer(charge: string): Promise<string | null>
   coupon(subscription: string, percentOff: number, months: number): Promise<void>
   /** Throws on a bad signature. */
   event(raw: Buffer, signature: string): StripeEvent
@@ -66,7 +73,13 @@ export function stripePayments(secret: string, webhookSecret: string, host?: { h
       await stripe.subscriptions.update(subscription, { items: change, proration_behavior: 'none' })
     },
     async addLine(o) { await stripe.invoiceItems.create({ customer: o.customer, invoice: o.invoice, amount: Math.round(o.cents), currency: 'usd', description: o.description }, { idempotencyKey: o.key }) },
-    async refund(charge, cents) { await stripe.refunds.create({ charge, ...(cents === undefined ? {} : { amount: cents }) }) },
+    async refund(charge, cents, key) { await stripe.refunds.create({ ...(charge.startsWith('pi_') ? { payment_intent: charge } : { charge }), ...(cents === undefined ? {} : { amount: cents }) }, key ? { idempotencyKey: key } : undefined) },
+    async cancelNow(subscription) { await stripe.subscriptions.cancel(subscription, {}, { idempotencyKey: 'cancel:' + subscription }) },
+    async paymentOf(invoice) {
+      const p = (await stripe.invoices.retrieve(invoice, { expand: ['payments'] })).payments?.data.find(x => x.status === 'paid' && x.amount_paid && x.amount_paid > 0)?.payment
+      const id = p?.payment_intent ?? p?.charge; return id ? (typeof id === 'string' ? id : id.id) : null
+    },
+    async chargeCustomer(charge) { const c = (await stripe.charges.retrieve(charge)).customer; return c ? (typeof c === 'string' ? c : c.id) : null },
     async coupon(subscription, percentOff, months) {
       const c = await stripe.coupons.create({ percent_off: percentOff, duration: 'repeating', duration_in_months: months })
       await stripe.subscriptions.update(subscription, { discounts: [{ coupon: c.id }] })
