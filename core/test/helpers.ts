@@ -81,7 +81,9 @@ export const fakeSpeak: Speak = async text => `/s/${Object.entries(DEFAULT_TEXT)
 export class FakePayments implements Payments {
   calls: [string, unknown[]][] = []
   webhookSecret = 'whsec_test'
-  private note(method: string, ...args: unknown[]) { this.calls.push([method, args]) }
+  /** Methods whose next call fails, as when Stripe is down. */
+  failing = new Set<string>()
+  private note(method: string, ...args: unknown[]) { this.calls.push([method, args]); if (this.failing.delete(method)) throw new Error('Stripe is down.') }
   of(method: string) { return this.calls.filter(c => c[0] === method).map(c => c[1]) }
   async syncPlan(p: PlanRow) { this.note('syncPlan', p); return { product: p.stripe_product ?? 'prod_' + p.id, seatPrice: `price_seat_${p.id}_${p.seat_cents}`, numberPrice: `price_number_${p.id}_${p.number_cents}` } }
   async checkout(o: Parameters<Payments['checkout']>[0]) { this.note('checkout', o); return 'https://checkout.test/' + o.ref }

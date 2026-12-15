@@ -36,20 +36,27 @@ export function planRoutes(root: FastifyInstance, db: Db, pay: Payments | null, 
     async function sync(by: string, p: PlanRow): Promise<PlanRow | Error> {
       try { const ids = await pay!.syncPlan(p); await db.system('select desk_plan_stripe($1,$2,$3,$4,$5)', [by, p.id, ids.product, ids.seatPrice, ids.numberPrice]); return { ...p, stripe_product: ids.product, stripe_seat_price: ids.seatPrice, stripe_number_price: ids.numberPrice } } catch (e) { console.error('plan to Stripe:', (e as Error).message); return e as Error }
     }
-    const stripeSays = (e: Error) => ({ code: 'stripe', message: `Saved, but Stripe did not take it: ${e.message} Save again to retry.` })
+    /** The plan comes back too, so the retry edits it instead of making another one. */
+    const stripeSays = (e: Error, p: PlanRow) => ({ code: 'stripe', message: `Saved, but Stripe did not take it: ${e.message} Save again to retry.`, plan: view(p) })
     app.get('/api/owner/plans', async req => (await all(me(req))).map(view))
     app.post<{ Body: Partial<Record<Field, unknown>> }>('/api/owner/plans', { schema: { body: create } }, async (req, reply) => {
-      const p = await sync(me(req), (await put(me(req), null, toDb({ ...DEFAULTS, ...req.body })))!); return p instanceof Error ? reply.code(502).send(stripeSays(p)) : view(p)
+      const saved = (await put(me(req), null, toDb({ ...DEFAULTS, ...req.body })))!, p = await sync(me(req), saved); return p instanceof Error ? reply.code(502).send(stripeSays(p, saved)) : view(p)
     })
     app.patch<{ Params: { id: string }; Body: Partial<Record<Field, unknown>> }>('/api/owner/plans/:id', { schema: { params: idParams, body: change } }, async (req, reply) => {
       const by = me(req), was = (await all(by)).find(p => p.id === req.params.id && !p.archived_at)
       if (!was) return reply.code(404).send({ code: 'request', message: 'Plan not found.' })
       const saved = await put(by, was.id, { ...was, ...toDb(req.body) }); if (!saved) return reply.code(404).send({ code: 'request', message: 'Plan not found.' })
-      const now = await sync(by, saved); if (now instanceof Error) return reply.code(502).send(stripeSays(now))
-      // New prices reach subscribers from their next billing month, and the owner hears of it first.
-      const repriced = (was.stripe_seat_price && was.stripe_seat_price !== now.stripe_seat_price) || (was.stripe_number_price && was.stripe_number_price !== now.stripe_number_price), failed: string[] = []
-      if (repriced) for (const t of await db.system('select * from desk_plan_tenants($1,$2)', [by, now.id])) {
-        try { await pay!.moveToPrices(t.subscription, now) } catch (e) { console.error('plan price for', t.id, (e as Error).message); failed.push(t.id); continue }
+      const now = await sync(by, saved); if (now instanceof Error) return reply.code(502).send(stripeSays(now, saved))
+      // New prices reach subscribers from their next billing month, and the owner hears of it first. A subscriber Stripe refused is moved on the next save.
+      const failed: string[] = []
+      if (now.stripe_seat_price && now.stripe_number_price) for (const t of await db.system('select * from desk_plan_tenants($1,$2)', [by, now.id])) {
+        const seat = t.seat_price ?? was.stripe_seat_price, number = t.number_price ?? was.stripe_number_price
+        if (seat === now.stripe_seat_price && number === now.stripe_number_price) continue
+        try { await pay!.moveToPrices(t.subscription, now); await db.system('select desk_tenant_prices($1,$2,$3,$4)', [by, t.id, now.stripe_seat_price, now.stripe_number_price]) } catch (e) {
+          console.error('plan price for', t.id, (e as Error).message); failed.push(t.id)
+          if (!t.seat_price) await db.system('select desk_tenant_prices($1,$2,$3,$4)', [by, t.id, seat, number]) // remember the old prices, so the next save still sees a difference
+          continue
+        }
         if (!t.email) continue
         const when = t.period_end ? day(new Date(t.period_end)) : null, extra = now.numbers_included ? ` beyond the ${now.numbers_included} included` : ''
         await mail.send(t.email, when ? `Your price changes on ${when}` : 'Your price changes next month', `The price of your ${now.name} plan changes ${when ? `on ${when}, when your next billing month starts` : 'when your next billing month starts'}.\n\nFrom then on: ${dollars(now.seat_cents)} per person a month and ${dollars(now.number_cents)} per phone number a month${extra}.\n\nNothing changes before then.`).catch(e => console.error('plan price mail:', e.message))

@@ -13,7 +13,8 @@ alter table tenants
   add column plan_id uuid references plans, add column stripe_customer text unique, add column stripe_subscription text unique,
   add column billing_state text not null default 'none' check (billing_state in ('none','trial','active','past_due','cancelled')),
   add column failed_at timestamptz, add column billing_hold boolean not null default false, add column billing_suspended boolean not null default false,
-  add column new_until timestamptz, add column max_people int, add column max_numbers int, add column period_start timestamptz, add column period_end timestamptz;
+  add column new_until timestamptz, add column max_people int, add column max_numbers int, add column period_start timestamptz, add column period_end timestamptz,
+  add column sub_seat_price text, add column sub_number_price text; -- the Stripe prices the subscription was last moved to; null = the plan's prices when it subscribed
 
 create table billing_events (id text primary key, type text not null, tenant_id uuid, received_at timestamptz not null default now());
 
@@ -24,7 +25,7 @@ create table signups (
 
 revoke all on plans, billing_events, signups from switchyard_app;
 create function public_plans() returns table (id uuid, name text, seat_cents int, minutes_per_seat int, overage_cents_per_min numeric, number_cents int, numbers_included int, trial_days int) language sql stable security definer set search_path = public, pg_temp as $$
-  select id, name, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, numbers_included, trial_days from plans where public and archived_at is null order by seat_cents, name $$;
+  select id, name, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, numbers_included, trial_days from plans where public and archived_at is null and stripe_seat_price is not null and stripe_number_price is not null order by seat_cents, name $$;
 revoke all on function public_plans from public;
 grant execute on function public_plans to switchyard_app;
 
@@ -41,7 +42,9 @@ create function desk_plan_stripe(p_by uuid, p_id uuid, p_product text, p_seat te
 create function desk_archive_plan(p_by uuid, p_id uuid) returns boolean language plpgsql security definer set search_path = public, pg_temp as $$ begin perform desk_check(p_by);
   update plans set archived_at = coalesce(archived_at, now()) where plans.id = p_id; return found; end $$;
 -- Subscribed companies on a plan and whom to tell about a new price.
-create function desk_plan_tenants(p_by uuid, p_id uuid) returns table (id uuid, subscription text, period_end timestamptz, email text) language plpgsql security definer set search_path = public, pg_temp as $$ begin perform desk_check(p_by);
-  return query select t.id, t.stripe_subscription, t.period_end, u.email from tenants t left join users u on u.tenant_id = t.id and u.owner and u.active where t.plan_id = p_id and t.stripe_subscription is not null order by t.name; end $$;
-revoke all on function desk_plans, desk_save_plan, desk_plan_stripe, desk_archive_plan, desk_plan_tenants from public;
-grant execute on function desk_plans, desk_save_plan, desk_plan_stripe, desk_archive_plan, desk_plan_tenants to switchyard_app;
+create function desk_plan_tenants(p_by uuid, p_id uuid) returns table (id uuid, subscription text, period_end timestamptz, email text, seat_price text, number_price text) language plpgsql security definer set search_path = public, pg_temp as $$ begin perform desk_check(p_by);
+  return query select t.id, t.stripe_subscription, t.period_end, u.email, t.sub_seat_price, t.sub_number_price from tenants t left join users u on u.tenant_id = t.id and u.owner and u.active where t.plan_id = p_id and t.stripe_subscription is not null order by t.name; end $$;
+create function desk_tenant_prices(p_by uuid, p_tenant uuid, p_seat text, p_number text) returns void language plpgsql security definer set search_path = public, pg_temp as $$ begin perform desk_check(p_by);
+  update tenants set sub_seat_price = p_seat, sub_number_price = p_number where tenants.id = p_tenant; end $$;
+revoke all on function desk_plans, desk_save_plan, desk_plan_stripe, desk_archive_plan, desk_plan_tenants, desk_tenant_prices from public;
+grant execute on function desk_plans, desk_save_plan, desk_plan_stripe, desk_archive_plan, desk_plan_tenants, desk_tenant_prices to switchyard_app;
