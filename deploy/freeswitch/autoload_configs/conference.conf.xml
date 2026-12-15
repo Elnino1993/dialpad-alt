@@ -1,0 +1,11 @@
+<configuration name="conference.conf" description="Group calls">
+  <!-- Nobody steers the room with keys: a customer pressing digits must not mute or remove anyone. -->
+  <caller-controls><group name="none"></group></caller-controls>
+  <profiles>
+    <profile name="sy">
+      <param name="rate" value="16000"/><param name="interval" value="20"/><param name="energy-level" value="0"/>
+      <param name="caller-controls" value="none"/><param name="comfort-noise" value="false"/><param name="max-members" value="8"/>
+      <!-- No sounds of our own: no "you are alone", no tones on joining. -->
+    </profile>
+  </profiles>
+</configuration>

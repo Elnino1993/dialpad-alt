@@ -49,6 +49,8 @@ export class FakeEsl extends EventEmitter implements Esl {
     this.sent.push(cmd); const [name, uuid, a, b] = cmd.split(' ')
     if (name === 'uuid_exists') return String(this.up.has(uuid))
     if (name === 'sched_hangup') return '+OK'
+    // Group calls: who sits in which room, as FreeSWITCH lists it.
+    if (name === 'conference') { if (a !== 'json_list') return '+OK Member muted'; const members = [...this.apps].filter(([u, app]) => app === `conference:${uuid}@sy` && this.up.has(u)).map(([u], i) => ({ id: i + 1, uuid: u })); return JSON.stringify([{ conference_name: uuid, members }]) }
     if (name === 'uuid_kill') { const p = this.pending.get(uuid); if (p) { this.pending.delete(uuid); p.ok('-ERR ' + a) } if (this.up.delete(uuid)) setImmediate(() => this.fire('CHANNEL_HANGUP_COMPLETE', uuid, { 'Hangup-Cause': a })); return '+OK' }
     if (!this.up.has(uuid)) return '-ERR No such channel!'
     if (name === 'uuid_bridge' && this.up.has(a) && !this.failBridge) this.pairs.set(uuid, a)
@@ -62,8 +64,8 @@ export class FakeEsl extends EventEmitter implements Esl {
     return '+OK'
   }
   bgapi(cmd: string): Promise<string> {
-    this.sent.push(cmd); const uuid = /origination_uuid=([^,}]+)/.exec(cmd)![1], dest = /}(\S+)/.exec(cmd)![1]
-    return new Promise(ok => this.pending.set(uuid, { dest, ok }))
+    this.sent.push(cmd); const uuid = /origination_uuid=([^,}]+)/.exec(cmd)![1], dest = /}(\S+)/.exec(cmd)![1], room = /&conference\(([^)]+)\)/.exec(cmd)?.[1]
+    return new Promise(ok => this.pending.set(uuid, { dest, ok: r => { if (room && r.startsWith('+OK')) this.apps.set(uuid, 'conference:' + room); ok(r) } }))
   }
   leg(match: string) { for (const [uuid, p] of this.pending) if (p.dest.includes(match)) return uuid; return undefined }
   async answer(match: string) { await until(() => this.leg(match), 'leg ' + match); const u = this.leg(match)!, p = this.pending.get(u)!; this.pending.delete(u); this.up.add(u); p.ok('+OK ' + u); return u }

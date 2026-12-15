@@ -22,7 +22,14 @@ interface Live {
   offer?: boolean
   /** What the person who answers should know, for example Spanish. */
   need?: string
+  /** A group call: everyone talks in a conference room. The customer and the owner of the call are not in this list. */
+  room?: { name: string; members: Member[] }
 }
+/** Someone added to a group call. key is what screens use to point at them. */
+interface Member { key: string; uuid: string; userId?: string; phone?: string; name: string; state: 'ringing' | 'in'; muted: boolean; answeredAt?: number }
+export interface MemberView { key: string; userId?: string; phone?: string; name: string; state: Member['state']; muted: boolean }
+/** The owner of the call, the customer and up to five more. More voices than that cannot be followed anyway. */
+const ROOM_MAX = 5
 interface Third { userId?: string; phone?: string; name: string; uuid: string; state: 'ringing' | 'talking' | 'together'; stopMusic: () => Promise<unknown>; answeredAt?: number }
 /** later: the customer hung up and keeps the place; we call them when it is their turn. */
 interface Waiting { c: Live; dept: string; since: number; ringing: boolean; later?: boolean; /** The waiting time is over: better anybody than voicemail. */ anyone?: boolean; /** Whether this person may take this caller right now. */ wants(userId: string): boolean }
@@ -40,7 +47,7 @@ export interface MonitorView { id: string; agentId: string; mode: MonitorMode; r
 /** Keys understood by FreeSWITCH's eavesdrop when it is attached to the agent's leg: 0 silent, 2 only the agent hears, 3 everyone hears. */
 const MODE_KEY: Record<MonitorMode, string> = { listen: '0', whisper: '2', join: '3' }
 interface Desk { id: string; later: boolean; areas: { codes: string[]; deptId: string }[]; ring: number; mode: RingMode; wait: number; waitText: string; members: string[]; lastCall: Map<string, number>; hours: Hours; closedTo: string | null; greeting: string; closedText: string; menuText: string; menu: { key: string; deptId: string | null; skill?: string }[]; open: boolean; skills: Map<string, string[]>; skillWait: number | null }
-export interface CallView { id: string; dir: 'in' | 'out'; customer: string; line: string; state: LiveState | 'ended'; startedAt: number; answeredAt?: number; recording: boolean; status?: string; mine: boolean; onMobile?: boolean; third?: { userId?: string; phone?: string; name: string; state: Third['state'] }; /** A promised call back: the customer is dialled after someone takes it. */ offer?: boolean; /** This person was only brought in by someone else. */ guest?: boolean; by?: string; news?: string; need?: string; /** A colleague on the other end, no customer. */ intercom?: boolean }
+export interface CallView { id: string; dir: 'in' | 'out'; customer: string; line: string; state: LiveState | 'ended'; startedAt: number; answeredAt?: number; recording: boolean; status?: string; mine: boolean; onMobile?: boolean; third?: { userId?: string; phone?: string; name: string; state: Third['state'] }; /** A promised call back: the customer is dialled after someone takes it. */ offer?: boolean; /** This person was only brought in by someone else. */ guest?: boolean; by?: string; news?: string; need?: string; /** A colleague on the other end, no customer. */ intercom?: boolean; /** Everyone else in a group call. */ room?: MemberView[] }
 export class CallError extends Error { refusal: Refusal; constructor(refusal: Refusal) { super(refusal.message); this.refusal = refusal } }
 
 export const sipUser = (userId: string) => 'u' + userId.replace(/-/g, '')
@@ -82,16 +89,18 @@ export class Calls extends EventEmitter {
   /** Who is at work, even if they are finishing a call. Nobody should wait for people who went home. */
   setPresent(fn: (userId: string) => boolean) { this.present = fn }
   waiting(tenantId: string): WaitingView[] { return this.queue.filter(w => w.c.tenantId === tenantId && !w.ringing).map(w => ({ id: w.c.id, deptId: w.dept, customer: w.c.customer, since: w.since, later: !!w.later })) }
-  private ofUser(userId: string) { for (const c of this.live.values()) if (c.userId === userId || c.legs.has(userId) || c.mobile?.userId === userId || c.third?.userId === userId) return c; return undefined }
+  private ofUser(userId: string) { for (const c of this.live.values()) if (c.userId === userId || c.legs.has(userId) || c.mobile?.userId === userId || c.third?.userId === userId || c.room?.members.some(m => m.userId === userId)) return c; return undefined }
   private intercomOf(userId: string) { for (const i of this.intercoms.values()) if (i.from === userId || i.to === userId) return i; return undefined }
   busy(userId: string) { return !!this.ofUser(userId) || this.monitors.has(userId) || !!this.intercomOf(userId) }
-  current(userId: string): CallView | null { const i = this.intercomOf(userId); if (i) return this.intercomView(i, userId); const c = this.ofUser(userId); return c && (c.userId === userId || c.legs.has(userId) || c.third?.userId === userId) ? this.view(c, userId) : null }
+  current(userId: string): CallView | null { const i = this.intercomOf(userId); if (i) return this.intercomView(i, userId); const c = this.ofUser(userId); return c && (c.userId === userId || c.legs.has(userId) || c.third?.userId === userId || c.room?.members.some(m => m.userId === userId)) ? this.view(c, userId) : null }
 
   private view(c: Live, userId: string, status?: string): CallView {
+    const room = c.room?.members.map(m => ({ key: m.key, userId: m.userId, phone: m.phone, name: m.name, state: m.state, muted: m.muted })), guest = c.room?.members.find(m => m.userId === userId)
+    if (guest && c.userId !== userId) return { id: c.id, dir: 'in', customer: c.customer, line: c.line, state: status ? 'ended' : guest.state === 'ringing' ? 'ringing' : 'active', startedAt: c.startedAt, answeredAt: guest.answeredAt, recording: c.recording, status, mine: false, guest: true, by: c.userId, room }
     if (c.third?.userId === userId && c.userId !== userId) return { id: c.id, dir: 'in', customer: c.customer, line: c.line, state: status ? 'ended' : c.third.state === 'ringing' ? 'ringing' : 'active', startedAt: c.startedAt, answeredAt: c.third.answeredAt, recording: c.recording, status, mine: false, guest: true, by: c.userId }
-    return { id: c.id, dir: c.offer && c.userId !== userId ? 'in' : c.dir, ...(c.offer ? { offer: true } : {}), customer: c.customer, line: c.line, state: status ? 'ended' : c.state, startedAt: c.startedAt, answeredAt: c.answeredAt, recording: c.recording, status, mine: c.userId === userId, ...(c.onMobile ? { onMobile: true } : {}), ...(c.third ? { third: { userId: c.third.userId, phone: c.third.phone, name: c.third.name, state: c.third.state } } : {}), ...(c.news ? { news: c.news } : {}), ...(c.need ? { need: c.need } : {}) }
+    return { id: c.id, dir: c.offer && c.userId !== userId ? 'in' : c.dir, ...(c.offer ? { offer: true } : {}), customer: c.customer, line: c.line, state: status ? 'ended' : c.state, startedAt: c.startedAt, answeredAt: c.answeredAt, recording: c.recording, status, mine: c.userId === userId, ...(c.onMobile ? { onMobile: true } : {}), ...(c.third ? { third: { userId: c.third.userId, phone: c.third.phone, name: c.third.name, state: c.third.state } } : {}), ...(c.news ? { news: c.news } : {}), ...(c.need ? { need: c.need } : {}), ...(room ? { room } : {}) }
   }
-  private people(c: Live) { return [...(c.userId ? [c.userId] : c.legs.keys()), ...(c.third?.userId ? [c.third.userId] : [])] }
+  private people(c: Live) { return [...(c.userId ? [c.userId] : c.legs.keys()), ...(c.third?.userId ? [c.third.userId] : []), ...(c.room?.members.flatMap(m => m.userId ? [m.userId] : []) ?? [])] }
   private tell(c: Live, users = this.people(c), status?: string) { for (const u of users) this.emit('call', u, this.view(c, u, status)) }
   private log(c: Live, event: string, detail: object = {}) {
     return this.db.tenant(c.tenantId, q => q('insert into call_events (tenant_id, call_id, event, detail) values ($1,$2,$3,$4)', [c.tenantId, c.id, event, JSON.stringify(detail)])).catch(e => console.error('call event:', e.message))
@@ -456,6 +465,8 @@ export class Calls extends EventEmitter {
       if (c.dir === 'out' && !c.answeredAt) return // the attempt failed; runOutgoing gets the exact cause
       const spoke = c.voicemailAt && Date.now() - c.voicemailAt > 2000
       void this.end(c, c.state === 'voicemail' ? (spoke ? 'voicemail' : 'missed') : c.dir === 'out' || c.state === 'active' ? 'answered' : 'abandoned', why)
+    } else if (c.room?.members.some(m => m.uuid === uuid)) {
+      this.leaveRoom(c, c.room.members.find(m => m.uuid === uuid)!)
     } else if (uuid === c.third?.uuid) {
       void this.thirdLeft(c, c.third).catch(e => console.error('third person:', e.message))
     } else if (uuid === c.agentUuid) {
@@ -465,16 +476,17 @@ export class Calls extends EventEmitter {
   }
   private mine(userId: string, callId: string) {
     const c = this.live.get(callId)
-    if (!c || (c.userId !== userId && !c.legs.has(userId) && c.third?.userId !== userId)) throw new CallError({ code: 'gone', message: 'This call has already ended.' })
+    if (!c || (c.userId !== userId && !c.legs.has(userId) && c.third?.userId !== userId && !c.room?.members.some(m => m.userId === userId))) throw new CallError({ code: 'gone', message: 'This call has already ended.' })
     return c
   }
   async hangup(userId: string, callId: string) {
+    { const c = this.live.get(callId), m = c?.room?.members.find(x => x.userId === userId); if (c && m && c.userId !== userId) return this.leaveRoom(c, m) }
     const i = this.intercoms.get(callId); if (i && (i.from === userId || i.to === userId)) return this.endIntercom(i, !i.answeredAt && i.to === userId)
     const c = this.mine(userId, callId)
     if (c.third?.userId === userId) return void await this.kill(c.third.uuid, c.third.state === 'ringing' ? 'CALL_REJECTED' : 'NORMAL_CLEARING')
     if (c.userId !== userId) return void await this.kill(c.legs.get(userId), 'CALL_REJECTED')
     if (c.third && c.third.state !== 'together') throw new CallError({ code: 'state', message: 'The customer is on hold. Go back to them or hand the call over first.' })
-    if (c.state === 'active' && c.dir === 'in' && !c.third && Date.now() - c.answeredAt! >= (this.cfg.surveyAfter ?? 20_000) && await this.survey(c, userId)) return
+    if (c.state === 'active' && c.dir === 'in' && !c.third && !c.room && Date.now() - c.answeredAt! >= (this.cfg.surveyAfter ?? 20_000) && await this.survey(c, userId)) return
     await this.end(c, c.state === 'active' ? 'answered' : 'cancelled', 'NORMAL_CLEARING')
   }
   /** The agent is done; the customer stays for one question. False: there is no question, hang up as usual. */
@@ -493,6 +505,7 @@ export class Calls extends EventEmitter {
     const c = this.mine(userId, callId)
     if (c.userId !== userId || c.state !== 'active') throw new CallError({ code: 'state', message: 'This works only during a conversation.' })
     if (c.third) throw new CallError({ code: 'state', message: 'Finish with the third person first.' })
+    if (c.room) throw new CallError({ code: 'state', message: 'In a group call you can only end the call.' })
     if (c.recordFile) await this.quiet(`uuid_record ${c.customerUuid} stop ${c.recordFile}`)
     await this.quiet(`uuid_setvar ${c.customerUuid} hangup_after_bridge false`)
     if (seconds) await this.quiet(`uuid_setvar ${c.customerUuid} park_timeout ${seconds}`)
@@ -551,7 +564,14 @@ export class Calls extends EventEmitter {
   private bill(c: Live, k: Third) { if (k.phone && k.answeredAt) { c.extraCost += cost((Date.now() - k.answeredAt) / 1000, 'out'); k.answeredAt = undefined } }
   private owner(userId: string, callId: string) { const c = this.mine(userId, callId); if (c.userId !== userId || c.state !== 'active') throw new CallError({ code: 'state', message: 'This works only during a conversation.' }); return c }
   async consult(userId: string, callId: string, to: { userId?: string; phone?: string }) {
-    const c = this.owner(userId, callId); if (c.third) throw new CallError({ code: 'state', message: 'Someone else is already in this call.' }); if (c.onMobile) throw new CallError({ code: 'state', message: 'This does not work while you talk on your mobile.' })
+    const c = this.owner(userId, callId); if (c.third || c.room) throw new CallError({ code: 'state', message: 'Someone else is already in this call.' }); if (c.onMobile) throw new CallError({ code: 'state', message: 'This does not work while you talk on your mobile.' })
+    const { phone, name } = await this.target(c, userId, to)
+    if (c.over || c.third || c.state !== 'active') throw new CallError({ code: 'gone', message: 'This call has already ended.' }) // things may have changed while the database answered
+    const k: Third = c.third = { userId: to.phone ? undefined : to.userId, phone, name, uuid: randomUUID(), state: 'ringing', stopMusic: async () => {} }; this.byLeg.set(k.uuid, c.id)
+    await this.holdForThird(c, k)
+  }
+  /** Checks a colleague or an outside number before they are brought into a call. Outside numbers obey the company's limits. */
+  private async target(c: Live, userId: string, to: { userId?: string; phone?: string }) {
     let phone: string | undefined, name = ''
     if (to.phone) {
       if (isEmergency(to.phone)) throw new CallError({ code: 'emergency', message: 'This system cannot reach 911 yet. Use a mobile phone now.' })
@@ -566,8 +586,9 @@ export class Calls extends EventEmitter {
       const u = (await this.db.tenant(c.tenantId, q => q('select name from users where id = $1 and active', [to.userId ?? null])))[0]; if (!u || to.userId === userId) throw new CallError({ code: 'target', message: 'Choose another person.' }); name = u.name
       if (!this.online(to.userId!) || this.busy(to.userId!)) throw new CallError({ code: 'target', message: `${name} cannot take a call right now.` })
     }
-    if (c.over || c.third || c.state !== 'active') throw new CallError({ code: 'gone', message: 'This call has already ended.' }) // things may have changed while the database answered
-    const k: Third = c.third = { userId: to.phone ? undefined : to.userId, phone, name, uuid: randomUUID(), state: 'ringing', stopMusic: async () => {} }; this.byLeg.set(k.uuid, c.id)
+    return { phone, name }
+  }
+  private async holdForThird(c: Live, k: Third) {
     if (c.recordFile) await this.quiet(`uuid_record ${c.customerUuid} mask ${c.recordFile}`) // what the customer says to themselves on hold is nobody's business
     await this.afterBridge(c.customerUuid, true); await this.afterBridge(c.agentUuid!, true)
     await this.quiet(`uuid_setvar ${c.customerUuid} park_timeout 900`) // if this service dies now, the customer is not left with silence for hours
@@ -576,6 +597,50 @@ export class Calls extends EventEmitter {
     void this.quiet(`uuid_broadcast ${c.agentUuid} ${RINGBACK} aleg`)
     void this.reach(c, k).catch(e => { console.error('third person:', e.message); return this.backToCustomer(c, k, `${k.name} could not be reached.`) })
   }
+  // ---------- a group call: the owner adds people straight into the conversation
+  private roomOf(userId: string, callId: string) { const c = this.owner(userId, callId); if (c.third && c.third.state !== 'together') throw new CallError({ code: 'state', message: 'Finish with the person you are asking first.' }); if (c.onMobile) throw new CallError({ code: 'state', message: 'This does not work while you talk on your mobile.' }); return c }
+  private async members(room: string): Promise<{ id: string; uuid: string }[]> { try { const r = await this.esl.api(`conference ${room} json_list`); return r.startsWith('[') ? (JSON.parse(r)[0]?.members ?? []).map((m: { id: number; uuid: string }) => ({ id: String(m.id), uuid: m.uuid })) : [] } catch { return [] } }
+  /** Moves the customer and the owner of the call, and a third person who talks with them, into a room. Their recording goes on, because it belongs to the customer's leg. */
+  private async openRoom(c: Live) {
+    const room = { name: 'sy' + c.id.replace(/-/g, ''), members: [] as Member[] }, k = c.third
+    for (const u of [c.customerUuid, c.agentUuid!]) await this.afterBridge(u, true)
+    if (!(await this.quiet(`uuid_transfer ${c.customerUuid} -both conference:${room.name}@sy inline`)).startsWith('+OK')) throw new CallError({ code: 'gone', message: 'The customer has already hung up.' })
+    if (k) { room.members.push({ key: k.uuid.slice(0, 8), uuid: k.uuid, userId: k.userId, phone: k.phone, name: k.name, state: 'in', muted: false, answeredAt: k.answeredAt }); c.third = undefined; await this.quiet(`uuid_transfer ${k.uuid} conference:${room.name}@sy inline`) }
+    c.room = room
+    for (let i = 0; i < 30 && !c.over; i++) { const m = await this.members(room.name); if ([c.customerUuid, c.agentUuid].every(u => m.some(x => x.uuid === u))) break; await new Promise(r => setTimeout(r, 100)) }
+    void this.log(c, 'group_call')
+  }
+  async addToRoom(userId: string, callId: string, to: { userId?: string; phone?: string }) {
+    const c = this.roomOf(userId, callId); if ((c.room?.members.length ?? (c.third ? 1 : 0)) >= ROOM_MAX) throw new CallError({ code: 'state', message: `A group call can have ${ROOM_MAX + 2} people at most.` })
+    if (to.userId && c.room?.members.some(m => m.userId === to.userId)) throw new CallError({ code: 'target', message: 'This person is already in the call.' })
+    const { phone, name } = await this.target(c, userId, to); if (c.over || c.state !== 'active') throw new CallError({ code: 'gone', message: 'This call has already ended.' })
+    if (!c.room) await this.openRoom(c); const room = c.room!
+    const uuid = randomUUID(), m: Member = { key: uuid.slice(0, 8), uuid, userId: to.phone ? undefined : to.userId, phone, name, state: 'ringing', muted: false }; room.members.push(m); this.byLeg.set(uuid, c.id); this.tell(c); void this.log(c, 'added_to_group', { to: m.userId ?? m.phone })
+    void (async () => {
+      const r = m.userId ? await this.agentLeg({ id: c.id, customer: c.customer, dir: 'in' }, uuid, m.userId, 25, `&conference(${room.name}@sy)`)
+        : await this.esl.bgapi(`originate {origination_uuid=${uuid},originate_timeout=40,ignore_early_media=true,origination_caller_id_number=${c.line.slice(1)},origination_caller_id_name=${c.line.slice(1)},media_timeout=120000}sofia/gateway/${c.carrier}/${m.phone!.slice(1)} &park()`)
+      if (c.over || !room.members.includes(m)) return void await this.kill(uuid)
+      if (!r.startsWith('+OK')) { room.members = room.members.filter(x => x !== m); this.byLeg.delete(uuid); c.news = `${m.name} did not answer.`; this.tell(c); c.news = undefined; return }
+      m.answeredAt = Date.now()
+      if (m.phone) { await this.say(c, DEFAULT_TEXT.notice, uuid); if (c.over || !room.members.includes(m)) return; await this.quiet(`uuid_transfer ${uuid} conference:${room.name}@sy inline`) } // everyone on a recorded call has to know
+      m.state = 'in'; this.tell(c)
+    })().catch(e => { console.error('group call:', e.message); this.leaveRoom(c, m) })
+  }
+  private leaveRoom(c: Live, m: Member) {
+    if (!c.room?.members.includes(m)) return; c.room.members = c.room.members.filter(x => x !== m); this.byLeg.delete(m.uuid); void this.kill(m.uuid)
+    if (m.phone && m.answeredAt) c.extraCost += cost((Date.now() - m.answeredAt) / 1000, 'out')
+    if (m.userId) this.emit('call', m.userId, { id: c.id, dir: 'in', customer: c.customer, line: c.line, state: 'ended', startedAt: c.startedAt, recording: false, status: 'answered-elsewhere', mine: false, guest: true } satisfies CallView)
+    if (!c.over) { c.news = m.state === 'in' ? `${m.name} left the call.` : undefined; this.tell(c); c.news = undefined }
+  }
+  /** The owner of the call takes someone out, or silences them; a colleague in the call may only leave. */
+  async roomMember(userId: string, callId: string, key: string, what: 'remove' | 'mute' | 'unmute') {
+    const c = this.owner(userId, callId), m = c.room?.members.find(x => x.key === key); if (!m) throw new CallError({ code: 'gone', message: 'This person is no longer in the call.' })
+    if (what === 'remove') return this.leaveRoom(c, m)
+    const id = (await this.members(c.room!.name)).find(x => x.uuid === m.uuid)?.id; if (!id) throw new CallError({ code: 'state', message: 'Wait until they have joined.' })
+    if (!(await this.quiet(`conference ${c.room!.name} ${what} ${id}`)).startsWith('+OK')) throw new CallError({ code: 'state', message: 'That did not work. Try again.' })
+    m.muted = what === 'mute'; this.tell(c)
+  }
+
   private async reach(c: Live, k: Third) {
     const r = k.userId ? await this.agentLeg({ id: c.id, customer: c.customer, dir: 'in' }, k.uuid, k.userId, 25)
       : await this.esl.bgapi(`originate {origination_uuid=${k.uuid},originate_timeout=40,ignore_early_media=true,origination_caller_id_number=${c.line.slice(1)},origination_caller_id_name=${c.line.slice(1)},media_timeout=120000}sofia/gateway/${c.carrier}/${k.phone!.slice(1)} &park()`)
@@ -696,7 +761,7 @@ export class Calls extends EventEmitter {
       now.mode = mode; this.emit('monitor', user.id, this.monitorOf(user.id)); return this.auditMonitor(user, now)
     }
     const c = this.ofUser(agentId)
-    if (!c || c.tenantId !== user.tenantId || c.userId !== agentId || c.state !== 'active' || c.third) throw new CallError({ code: 'gone', message: 'This person is not in a conversation.' })
+    if (!c || c.tenantId !== user.tenantId || c.userId !== agentId || c.state !== 'active' || c.third || c.room) throw new CallError({ code: 'gone', message: 'This person is not in a conversation.' })
     if (agentId === user.id || this.busy(user.id)) throw new CallError({ code: 'busy', message: 'Finish your own call first.' })
     const m: Monitor = { id: randomUUID(), tenantId: user.tenantId, userId: user.id, uuid: randomUUID(), agentId, callId: c.id, mode, ready: false }
     this.monitors.set(user.id, m); await this.auditMonitor(user, m); this.emit('monitor', user.id, this.monitorOf(user.id))
@@ -720,7 +785,7 @@ export class Calls extends EventEmitter {
   private async end(c: Live, status: string, why: string, keepCustomer = false, shown = status) {
     if (c.over) return
     c.over = true
-    const people = this.people(c), legs = [...c.legs.values()]; if (c.third) { void c.third.stopMusic(); this.bill(c, c.third); legs.push(c.third.uuid) }
+    const people = this.people(c), legs = [...c.legs.values(), ...(c.room?.members.map(m => m.uuid) ?? [])]; for (const m of c.room?.members ?? []) if (m.phone && m.answeredAt) c.extraCost += cost((Date.now() - m.answeredAt) / 1000, 'out'); if (c.third) { void c.third.stopMusic(); this.bill(c, c.third); legs.push(c.third.uuid) }
     for (const leg of [c.agentUuid, c.mobile?.uuid, keepCustomer ? undefined : c.customerUuid, ...legs]) if (leg) { void this.kill(leg); this.byLeg.delete(leg) }
     this.live.delete(c.id); if (c.userId) this.lastCall.set(c.userId, Date.now()); const p = this.parked.find(x => x.c === c); if (p) { this.unpark(p); void p.stop() }
     const from = c.dir === 'in' ? c.startedAt : c.answeredAt, secs = from ? (Date.now() - from) / 1000 : 0

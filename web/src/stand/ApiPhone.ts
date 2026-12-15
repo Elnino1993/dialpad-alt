@@ -6,7 +6,7 @@ import type { DialRequest, LiveCall, PhoneClient, TransferTarget } from '../phon
 
 type SessionEvent = Parameters<UA['newRTCSession']>[1]
 
-interface ServerCall { id: string; dir: 'in' | 'out'; customer: string; line: string; state: 'connecting' | 'ringing' | 'notice' | 'active' | 'voicemail' | 'ended'; startedAt: number; answeredAt?: number; recording: boolean; status?: string; mine: boolean; onMobile?: boolean; third?: LiveCall['third']; guest?: boolean; by?: string; news?: string; offer?: boolean; need?: string; intercom?: boolean }
+interface ServerCall { id: string; dir: 'in' | 'out'; customer: string; line: string; state: 'connecting' | 'ringing' | 'notice' | 'active' | 'voicemail' | 'ended'; startedAt: number; answeredAt?: number; recording: boolean; status?: string; mine: boolean; onMobile?: boolean; third?: LiveCall['third']; guest?: boolean; by?: string; news?: string; offer?: boolean; need?: string; intercom?: boolean; room?: LiveCall['room'] }
 export interface Link { server: boolean; phone: boolean; error?: string; /** Another tab or computer of this person has the phone. */ elsewhere?: boolean }
 interface Login { uri: string; password: string; server: string; ice: RTCIceServer[] }
 
@@ -129,7 +129,7 @@ export class ApiPhone implements PhoneClient {
     if (c.news) this.onError(c.news)
     this.phase = c.state
     if (c.state === 'ended' && ((c.dir === 'in' && !c.mine) || c.intercom || c.status === 'parked')) this.call = null // someone else answered, or the caller gave up
-    else this.call = { id: c.id, number: c.customer, name: c.intercom ? '' : c.customer === 'anonymous' ? 'Hidden number' : fmtPhone(c.customer), dir: c.dir, line: c.line, startedAt: c.startedAt, connectedAt: c.answeredAt ?? old?.connectedAt, muted: old?.muted ?? false, digits: old?.digits ?? '', recording: c.recording, phase: c.state, onMobile: c.onMobile, third: c.third, guest: c.guest, by: c.by, offer: c.offer, need: c.need, intercom: c.intercom,
+    else this.call = { id: c.id, number: c.customer, name: c.intercom ? '' : c.customer === 'anonymous' ? 'Hidden number' : fmtPhone(c.customer), dir: c.dir, line: c.line, startedAt: c.startedAt, connectedAt: c.answeredAt ?? old?.connectedAt, muted: old?.muted ?? false, digits: old?.digits ?? '', recording: c.recording, phase: c.state, onMobile: c.onMobile, third: c.third, guest: c.guest, by: c.by, offer: c.offer, need: c.need, intercom: c.intercom, room: c.room,
       state: c.state === 'ended' ? 'ended' : c.state === 'active' ? (old?.state === 'held' ? 'held' : 'active') : c.dir === 'in' && !c.mine ? 'ringing-in' : 'dialing', endedAt: c.state === 'ended' ? Date.now() : undefined, endedBy: c.status }
     this.emit(); this.ring(c)
   }
@@ -150,6 +150,8 @@ export class ApiPhone implements PhoneClient {
     this.placing = true; this.call = null; this.emit()
     try { this.onServer(await api<ServerCall>('/calls', { to: r.number, ...(r.line ? { from: r.line } : {}), ...(r.overrideReason ? { overrideReason: r.overrideReason } : {}) })) } finally { this.placing = false; this.emit() }
   }
+  async addToCall(to: TransferTarget) { if (this.call) await api(`/calls/${this.call.id}/room`, to.userId ? { userId: to.userId } : { phone: to.phone }) }
+  async roomMember(key: string, what: 'remove' | 'mute' | 'unmute') { if (this.call) await api(`/calls/${this.call.id}/room/${key}/${what}`, {}) }
   async park() { const { slot } = await api<{ slot: number }>(`/calls/${this.call!.id}/park`, {}); return slot }
   async pickUp(id: string) { if (this.busy) return; await api(`/calls/${id}/pick-up`, {}) }
   async callColleague(userId: string) {

@@ -68,11 +68,13 @@ install -d /opt/freeswitch
 JOBS=$(nproc)
 if ! built sofia "$SOFIA_REV"; then say "Building sofia-sip"; fetch sofia https://github.com/freeswitch/sofia-sip.git "$SOFIA_REV"; ./bootstrap.sh; ./configure --quiet; make -j"$JOBS" -s; make -s install; ldconfig; echo "$SOFIA_REV" > /opt/freeswitch/.built-sofia; fi
 if ! built spandsp "$SPANDSP_REV"; then say "Building spandsp"; fetch spandsp https://github.com/freeswitch/spandsp.git "$SPANDSP_REV"; ./bootstrap.sh; ./configure --quiet; make -j"$JOBS" -s; make -s install; ldconfig; echo "$SPANDSP_REV" > /opt/freeswitch/.built-spandsp; fi
-if ! built fs "$FS_REV"; then
+# The list of modules is part of the mark, so a server built with fewer modules is built again.
+FS_MARK="$FS_REV conference"
+if ! built fs "$FS_MARK"; then
   say "Building FreeSWITCH, 10 to 30 minutes"; fetch freeswitch https://github.com/signalwire/freeswitch.git "$FS_REV"
   printf '%s\n' applications/mod_commands applications/mod_dptools codecs/mod_opus dialplans/mod_dialplan_xml endpoints/mod_sofia event_handlers/mod_event_socket \
-    formats/mod_sndfile formats/mod_tone_stream loggers/mod_console loggers/mod_logfile xml_int/mod_xml_curl > modules.conf
-  ./bootstrap.sh -j; ./configure --quiet --prefix=/opt/freeswitch; make -j"$JOBS" -s; make -s install; echo "$FS_REV" > /opt/freeswitch/.built-fs
+    formats/mod_sndfile formats/mod_tone_stream loggers/mod_console loggers/mod_logfile xml_int/mod_xml_curl applications/mod_conference > modules.conf
+  ./bootstrap.sh -j; ./configure --quiet --prefix=/opt/freeswitch; make -j"$JOBS" -s; make -s install; echo "$FS_MARK" > /opt/freeswitch/.built-fs
 fi
 
 say "Node.js $NODE_VERSION"

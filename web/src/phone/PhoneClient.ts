@@ -17,6 +17,8 @@ export interface LiveCall {
   need?: string
   /** A colleague on the other end, no customer. */
   intercom?: boolean
+  /** Everyone else in a group call, besides the customer and the owner of the call. */
+  room?: { key: string; userId?: string; phone?: string; name: string; state: 'ringing' | 'in'; muted: boolean }[]
   id: string; number: string; name: string; contactId?: string; dir: 'in' | 'out'; line: string; deptId?: string; state: CallState; startedAt: number; connectedAt?: number; endedAt?: number; muted: boolean; recording: boolean; digits: string; endedBy?: string; phase?: string }
 export interface DialRequest { number: string; name: string; contactId?: string; line: string; deptId?: string; overrideReason?: string }
 export interface TransferTarget { name: string; userId?: string; deptId?: string; phone?: string }
@@ -38,6 +40,9 @@ export interface PhoneClient {
   third?(what: 'back' | 'together' | 'hand-over'): Promise<void>
   /** Leaves the customer on hold where any colleague can pick the call up. Returns the place. Only in live mode. */
   park?(): Promise<number>
+  /** Brings someone straight into the conversation. Only in live mode. */
+  addToCall?(target: TransferTarget): Promise<void>
+  roomMember?(key: string, what: 'remove' | 'mute' | 'unmute'): Promise<void>
   pickUp?(id: string): Promise<void>
   callColleague?(userId: string): Promise<void>
   clear(): void

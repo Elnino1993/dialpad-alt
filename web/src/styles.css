@@ -65,3 +65,8 @@ mark { background: #ffe08a; color: #1b2333; border-radius: 3px; padding: 0 2px; 
 .strip:not(.done) .btn.plain:hover { background: #e6f0ea; }
 /* Customers on hold that anyone can pick up. */
 .parked { display: flex; flex-wrap: wrap; gap: 6px 28px; padding: 8px 20px; background: var(--surface); border-bottom: 1px solid var(--line); }
+/* Everyone else in a group call, under the call strip. */
+.roomlist { display: flex; flex-wrap: wrap; gap: 6px 24px; padding: 6px 20px; background: #0c4a32; color: #fff; }
+.roomlist small { color: #cfe3d8; }
+.roomlist .iconbtn { color: #fff; width: 30px; height: 30px; }
+.roomlist .iconbtn:hover, .roomlist .iconbtn.on { background: rgb(255 255 255 / .2); color: #fff; }
