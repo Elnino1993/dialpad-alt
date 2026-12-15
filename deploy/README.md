@@ -150,7 +150,7 @@ sy operator you@example.com       # забрать право: sy operator you@e
 - То же самое, когда подписка закончилась или её отменили.
 - Компании без тарифа, например ваш первый клиент, не получают счетов и никаких ограничений. Эти правила их не касаются.
 
-Проверку часов сервис запускает сам, раз в час, поэтому вручную её запускать не нужно: только если хотите что-то проверить. Один запуск (одной строкой; переменные из файла передаются явно, иначе `sudo` их сбросит): `sudo -u postgres env $(grep -v '^#' /etc/switchyard/env | xargs) ADMIN_DATABASE_URL='postgres://postgres@/switchyard?host=/var/run/postgresql' /opt/node/bin/node /opt/switchyard/core/src/cli.ts billing-clock`. Без Stripe часы всё равно ставят и снимают ограничения, но не пересчитывают число людей и номеров для счёта.
+Проверку часов сервис запускает сам, раз в час, поэтому вручную её запускать не нужно: только если хотите что-то проверить. Один запуск (одной строкой; root читает файл настроек, затем переходит на пользователя postgres с теми же переменными): `sudo bash -c 'set -a; . /etc/switchyard/env; set +a; export ADMIN_DATABASE_URL="postgres://postgres@/switchyard?host=/var/run/postgresql"; exec runuser -u postgres -- /opt/node/bin/node /opt/switchyard/core/src/cli.ts billing-clock'`. Если в `MAIL_FROM` есть пробелы, значение в `/etc/switchyard/env` должно быть в кавычках, например `MAIL_FROM="Switchyard <no-reply@ваш-домен>"`. Без Stripe часы всё равно ставят и снимают ограничения, но не пересчитывают число людей и номеров для счёта.
 
 ### Как проверить на стенде
 
