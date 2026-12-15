@@ -364,6 +364,7 @@ test('forwarding to a mobile: only after pressing 1, costs are counted, limits a
   dtmf(m, '1'); await x.done; assert.ok(esl.sent.includes(`uuid_bridge ${x.uuid} ${m}`)); assert.equal(calls.current(co.users[0])?.onMobile, true); esl.drop(m); await until(() => !esl.up.size); await until(async () => (await lastIn()).ended_at); const r = await lastIn(); assert.equal(r.status, 'answered'); assert.equal(r.user_id, co.users[0]); assert.equal(Number(r.cost_estimate), .0052)
   const y = ringMine(), v = await esl.answer(to); await y.done; assert.ok(!esl.up.has(v), 'the mobile’s own voicemail is hung up'); assert.ok(heard(y.uuid).includes('beep')); await closeAll()
   await t.admin('update tenants set max_spend_per_day = 0 where id = $1', [co.id]); const z = ringMine(); await z.done; assert.ok(!esl.leg(to)); assert.ok(heard(z.uuid).includes('beep')); await closeAll(); await t.admin('update tenants set max_spend_per_day = 10')
+  await t.admin('update tenants set billing_hold = true where id = $1', [co.id]); const h = ringMine(), hv = await esl.answer(to); await h.done; assert.ok(!esl.up.has(hv), 'a billing hold stops outgoing calls, not the forwarding of incoming ones'); await closeAll(); await t.admin('update tenants set billing_hold = false')
   online.add(co.users[0]); await person("mobile_mode = 'both'"); const w = ringMine(); await until(() => esl.pending.size === 2); const b = await esl.answer(sipUser(co.users[0])); await w.done; assert.ok(esl.sent.includes(`uuid_bridge ${w.uuid} ${b}`)); assert.equal(esl.pending.size, 0, 'the mobile stops ringing'); assert.equal(calls.current(co.users[0])?.onMobile, undefined); await closeAll()
   const g = ringMine(); await until(() => esl.pending.size === 2); esl.drop(g.uuid); await g.done; await until(() => !esl.pending.size && !calls.busy(co.users[0]), 'nothing keeps ringing'); await closeAll(); await person("mobile = null, mobile_mode = 'off'")
 })
@@ -938,14 +939,16 @@ test('stripe webhook: verified, taken once, in order; overage, tax, failures, di
   assert.ok((await t.admin("select handled_at from billing_events where id = 'evt_busy'"))[0].handled_at); assert.equal((await deliver(app, busy)).statusCode, 200); assert.equal(lines('in_busy').length, 1)
   // 0.331¢ a minute over (99.3¢ for 300), AI minutes and tax: overage rounds up, tax comes last on everything.
   await t.admin("insert into recordings (call_id, tenant_id, kind, path) values ($1,$2,'call','x.wav')", [ids[5], co.id]); await t.admin("insert into transcripts (call_id, tenant_id, status) values ($1,$2,'done') on conflict (call_id) do update set status = 'done'", [ids[5], co.id])
-  await t.admin('update plans set overage_cents_per_min = 0.331, ai_cents_per_min = 1.5, tax_percent = 10 where id = $1', [plan.id]); await send('invoice.created', invoice('in_2', { subtotal: 2000 }))
+  await t.admin('update plans set overage_cents_per_min = 0.331, ai_cents_per_min = 1.5, tax_percent = 10 where id = $1', [plan.id]); await t.admin('update tenants set terms = null where id = $1', [co.id]) // on the plan's terms as they are now
+  await send('invoice.created', invoice('in_2', { subtotal: 2000 }))
   assert.deepEqual(lines('in_2').map(l => [l.key, l.cents]), [['in_2:overage', 100], ['in_2:ai', 150], ['in_2:tax', 225]])
   await send('invoice.created', invoice('in_3', { subtotal: 4000, lines: { object: 'list', has_more: false, data: [seat(2)] } })); assert.deepEqual(lines('in_3').map(l => [l.key, l.cents]), [['in_3:ai', 150], ['in_3:tax', 415]], 'two seats hold 2000 minutes: no overage line')
   pay.trials.sub_a = sec(to); await send('invoice.created', invoice('in_t', { subtotal: 2000 })); assert.deepEqual(lines('in_t').map(l => [l.key, l.cents]), [['in_t:tax', 200]], 'minutes of a free trial are free')
   pay.trials.sub_a = sec(from); await send('invoice.created', invoice('in_t2', { subtotal: 2000 })); assert.deepEqual(lines('in_t2').map(l => l.key), ['in_t2:overage', 'in_t2:ai', 'in_t2:tax'], 'after the trial they count'); delete pay.trials.sub_a
 
   // Subscription changes are applied in the order Stripe made them.
-  const sub = (status: string, id = 'sub_a') => ({ id, object: 'subscription', customer: 'cus_a', status, items: { object: 'list', data: [{ id: 'si_1', current_period_start: sec('2024-04-01T00:00:00Z'), current_period_end: sec('2024-05-01T00:00:00Z') }] } })
+  const sub = (status: string, id = 'sub_a', from = '2024-04-01') => { const end = new Date(from + 'T00:00:00Z'); end.setUTCMonth(end.getUTCMonth() + 1)
+    return { id, object: 'subscription', customer: 'cus_a', status, items: { object: 'list', data: [{ id: 'si_1', price: { id: 'price_seat_c' }, quantity: 1, current_period_start: sec(from + 'T00:00:00Z'), current_period_end: end.getTime() / 1000 }] } } }
   const T = Math.floor(Date.now() / 1000)
   await send('customer.subscription.updated', sub('past_due'), { created: T - 100 }); let a = await tenant(); assert.equal(a.billing_state, 'past_due'); assert.equal(new Date(a.period_end).toISOString(), '2024-05-01T00:00:00.000Z')
   await send('customer.subscription.updated', sub('active'), { created: T - 200 }); assert.equal((await tenant()).billing_state, 'past_due', 'an older event changes nothing')
@@ -968,21 +971,44 @@ test('stripe webhook: verified, taken once, in order; overage, tax, failures, di
   await t.admin('update tenants set billing_suspended = true, billing_state = \'past_due\' where id = $1', [co.id]); await send('invoice.paid', invoice('in_4', { status: 'paid', amount_paid: 2600 }), { created: T - 60 }); a = await tenant()
   assert.deepEqual([a.billing_state, a.billing_suspended, a.suspended_at], ['active', false, null], 'a pause for not paying ends')
   await send('invoice.payment_failed', invoice('in_0', { status: 'open' }), { created: T - 65 }); assert.equal((await tenant()).billing_state, 'active', 'a failure older than the payment changes nothing')
+  // Payment events and subscription events are ordered each among their own kind, so neither drops the other.
+  const unpaid = () => t.admin("update tenants set billing_state = 'past_due', billing_hold = true, failed_at = now() where id = $1", [co.id])
+  await unpaid(); await send('customer.subscription.updated', sub('active', 'sub_a', '2024-05-01'), { created: T - 40 }); assert.equal((await tenant()).billing_hold, true, 'a subscription event lifts no hold')
+  await send('invoice.paid', invoice('in_5', { status: 'paid', amount_paid: 2600 }), { created: T - 45 }); a = await tenant()
+  assert.deepEqual([a.billing_state, a.billing_hold, a.failed_at, new Date(a.period_end).toISOString()], ['active', false, null, '2024-06-01T00:00:00.000Z'], 'a payment delivered after a later subscription event still lifts the hold')
+  await unpaid(); await send('invoice.paid', invoice('in_6', { status: 'paid', amount_paid: 2600 }), { created: T - 30 }); await send('customer.subscription.updated', sub('active', 'sub_a', '2024-06-01'), { created: T - 35 }); a = await tenant()
+  assert.deepEqual([a.billing_state, a.billing_hold, new Date(a.period_end).toISOString()], ['active', false, '2024-07-01T00:00:00.000Z'], 'a subscription event delivered after a later payment keeps its period')
+  // A company without a plan is never held for a dispute: it is only journaled.
+  await t.admin("update tenants set stripe_customer = 'cus_np' where id = $1", [other.id]); pay.charges.ch_np = 'cus_np'; mail.sent.length = 0
+  await send('charge.dispute.created', { id: 'dp_np', object: 'dispute', charge: 'ch_np', amount: 900, reason: 'fraudulent' }); assert.equal((await tenant(other.id)).billing_hold, false)
+  assert.equal((await t.admin("select count(*)::int n from audit_log where tenant_id = $1 and action = 'dispute'", [other.id]))[0].n, 1); assert.match(mail.sent[0].text, /no plan/)
+  await t.admin("delete from audit_log where tenant_id = $1 and action = 'dispute'", [other.id])
 
   // Sign-up: the company is made once; a second payment is cancelled and refunded.
   const [su] = await t.admin("insert into signups (email, company, name, token_hash, confirmed_at, password_hash) values ('lee@pier.test', 'Pier Nine', 'Lee', 'pier', now(), 'scrypt$x$y') returning id")
   const session = (id: string, o: object) => ({ id, object: 'checkout.session', mode: 'subscription', status: 'complete', payment_status: 'paid', customer_details: { email: 'lee@pier.test' }, ...o })
   await send('checkout.session.completed', session('cs_0', { payment_status: 'unpaid', client_reference_id: su.id, metadata: { signup: su.id, plan: plan.id }, customer: 'cus_p0', subscription: 'sub_p0', invoice: 'in_p0' }))
   assert.equal((await t.admin("select count(*)::int n from tenants where name = 'Pier Nine'"))[0].n, 0, 'no company before the money is there')
+  // With real Stripe the subscription's events and its first invoice come before Checkout's, when the company is not there yet: they are read again once it is.
+  pay.subscriptions.sub_p = { status: 'active', start: new Date('2024-04-01T00:00:00Z'), end: new Date('2024-05-01T00:00:00Z'), invoice: { id: 'in_p', paidCents: 2000 } }
+  assert.equal((await send('customer.subscription.created', { ...sub('active', 'sub_p'), customer: 'cus_p' })).statusCode, 200)
+  assert.equal((await send('invoice.paid', invoice('in_p', { status: 'paid', amount_paid: 2000, customer: 'cus_p', parent: { type: 'subscription_details', subscription_details: { subscription: 'sub_p' } } }))).statusCode, 200)
   const paid = event('checkout.session.completed', session('cs_1', { client_reference_id: su.id, metadata: { signup: su.id, plan: plan.id }, customer: 'cus_p', subscription: 'sub_p', invoice: 'in_p' }))
   assert.equal((await deliver(app, paid)).statusCode, 200); assert.equal((await deliver(app, paid)).statusCode, 200); await send('checkout.session.completed', session('cs_1', { client_reference_id: su.id, metadata: { signup: su.id, plan: plan.id }, customer: 'cus_p', subscription: 'sub_p', invoice: 'in_p' }))
   const pier = await t.admin("select * from tenants where name = 'Pier Nine'"); assert.equal(pier.length, 1); assert.deepEqual([pier[0].plan_id, pier[0].stripe_subscription], [plan.id, 'sub_p']); assert.equal(pay.of('cancelNow').length, 0)
+  assert.deepEqual([pier[0].billing_state, new Date(pier[0].period_end).toISOString(), pier[0].paid_invoice, pier[0].paid_cents], ['active', '2024-05-01T00:00:00.000Z', 'in_p', 2000], 'what the early events said')
+  assert.deepEqual(mail.sent.filter(m => /company is ready/.test(m.subject)).map(m => m.to), ['lee@pier.test'], 'the new owner hears once that the company is ready'); assert.ok(mail.sent.find(m => /company is ready/.test(m.subject))!.text.includes(ORIGIN + '/app.html'))
   mail.sent.length = 0; pay.payments.in_p2 = 'pi_2'
   await send('checkout.session.completed', session('cs_2', { client_reference_id: su.id, metadata: { signup: su.id, plan: plan.id }, customer: 'cus_p2', subscription: 'sub_p2', invoice: 'in_p2' }))
   assert.deepEqual(pay.of('cancelNow'), [['sub_p2']]); assert.deepEqual(pay.of('refund'), [['pi_2', undefined, 'refund:in_p2']]); assert.deepEqual(mail.sent.map(m => m.to), ['lee@pier.test']); assert.match(mail.sent[0].text, /refund/i)
   assert.equal((await t.admin("select count(*)::int n from audit_log where tenant_id = $1 and action = 'payment_refunded'", [pier[0].id]))[0].n, 1); assert.equal((await t.admin("select count(*)::int n from tenants where name = 'Pier Nine'"))[0].n, 1)
   await send('checkout.session.completed', session('cs_3', { client_reference_id: su.id, metadata: { signup: su.id, plan: plan.id }, customer: 'cus_p3', subscription: 'sub_p3', invoice: 'in_p3' }))
   assert.deepEqual(pay.of('cancelNow').at(-1), ['sub_p3']); assert.equal(pay.of('refund').length, 1, 'a trial charged nothing to refund'); assert.doesNotMatch(mail.sent.at(-1)!.text, /refunded/)
+  pay.subscriptions.sub_p4 = { status: 'active', start: null, end: null, invoice: { id: 'in_p4', paidCents: 2000 } }; pay.payments.in_p4 = 'pi_4'
+  await send('checkout.session.completed', session('cs_4', { client_reference_id: su.id, metadata: { signup: su.id, plan: plan.id }, customer: 'cus_p4', subscription: 'sub_p4', invoice: null }))
+  assert.deepEqual(pay.of('refund').at(-1), ['pi_4', undefined, 'refund:in_p4'], 'without an invoice on the session, the subscription’s latest one is refunded'); assert.match(mail.sent.at(-1)!.text, /refunded/)
+  await send('checkout.session.completed', session('cs_5', { client_reference_id: su.id, metadata: { signup: su.id, plan: plan.id }, customer: 'cus_p5', subscription: 'sub_p5', invoice: null }))
+  assert.equal(pay.of('refund').length, 2); assert.doesNotMatch(mail.sent.at(-1)!.text, /Nothing was charged/, 'without an invoice nothing is claimed')
 
   // An operator-made company on a plan adds its card.
   await t.admin('update tenants set plan_id = $2 where id = $1', [other.id, plan.id]); await t.admin("update plans set stripe_seat_price = 'price_seat_c2' where id = $1", [plan.id])
@@ -991,7 +1017,15 @@ test('stripe webhook: verified, taken once, in order; overage, tax, failures, di
   pay.payments.in_b2 = 'pi_b2'; await send('checkout.session.completed', session('cs_b2', { client_reference_id: 'tenant:' + other.id, customer: 'cus_b', subscription: 'sub_b2', invoice: 'in_b2' }))
   assert.deepEqual(pay.of('cancelNow').at(-1), ['sub_b2'], 'a second card subscription is cancelled'); assert.equal((await tenant(other.id)).stripe_subscription, 'sub_b')
 
-  await t.admin('delete from recordings where call_id = any($1)', [ids]); await t.admin('delete from calls where id = any($1)', [ids]); await t.admin('delete from signups'); await t.admin("update tenants set plan_id = null, stripe_customer = null, stripe_subscription = null, sub_seat_price = null, sub_number_price = null, billing_state = 'none', failed_at = null, billing_hold = false, billing_suspended = false, suspended_at = null, period_start = null, period_end = null")
+  // The subscription ends with the month of March: no cycle invoice follows, so its minutes go on an invoice of their own. The owner hears that outgoing calls stop.
+  mail.sent.length = 0; assert.equal((await send('customer.subscription.deleted', { ...sub('canceled', 'sub_a', '2024-03-01'), ended_at: sec(to) })).statusCode, 200)
+  const [fin] = pay.of('finalInvoice').map(c => c[0] as any); assert.equal(pay.of('finalInvoice').length, 1); assert.deepEqual([fin.customer, fin.key], ['cus_a', 'sub_a:final'])
+  assert.deepEqual(fin.lines.map((l: any) => [l.what, l.cents]), [['overage', 100], ['ai', 150], ['tax', 25]], '300 minutes over at 0.331¢, 100 AI minutes at 1.5¢, 10% on both')
+  a = await tenant(); assert.deepEqual([a.billing_state, a.billing_hold], ['cancelled', true]); assert.deepEqual(mail.sent.map(m => m.to), ['ann@example.com']); assert.match(mail.sent[0].text, /[Oo]utgoing calls are stopped/); assert.match(mail.sent[0].text, /paused on/)
+  await t.admin("update tenants set stripe_subscription = 'sub_np', plan_id = null where id = $1", [other.id]); await send('customer.subscription.deleted', { ...sub('canceled', 'sub_np', '2024-03-01'), ended_at: sec(to) })
+  assert.equal(pay.of('finalInvoice').length, 1, 'a company without a plan is never billed'); assert.equal(mail.sent.length, 1)
+
+  await t.admin('delete from recordings where call_id = any($1)', [ids]); await t.admin('delete from calls where id = any($1)', [ids]); await t.admin('delete from signups'); await t.admin("update tenants set plan_id = null, stripe_customer = null, stripe_subscription = null, sub_seat_price = null, sub_number_price = null, billing_state = 'none', failed_at = null, billing_hold = false, billing_suspended = false, suspended_at = null, period_start = null, period_end = null, paid_invoice = null, paid_cents = null, paid_at = null, terms = null")
   await t.admin('delete from plans'); await t.admin('delete from user_totp'); await t.admin('update users set operator = false, owner = false'); await role('ann', 'agent'); await app.close(); await off.close()
 })
 test('billing clock: warns about newcomers, graduates paying ones, holds after 7 days, pauses after 30 letting only admins in to pay, keeps seats in step', async () => {
@@ -1012,7 +1046,9 @@ test('billing clock: warns about newcomers, graduates paying ones, holds after 7
   await t.admin("update tenants set billing_state = 'trial', new_until = $2 where id = $1", [co.id, ago(1)]); r = await clock(); let a = await tenant()
   assert.equal(r.graduated, 0); assert.deepEqual([a.calls_ceiling, a.max_people, a.max_numbers], [2, 3, 1])
   await t.admin('delete from audit_log where tenant_id = $1 and action = $2', [co.id, 'dispute']) // left by the webhook test
-  await t.admin("insert into audit_log (tenant_id, action, detail) values ($1, 'dispute', '{\"by\":\"stripe\"}')", [co.id]); await t.admin("update tenants set billing_state = 'active' where id = $1", [co.id])
+  await t.admin("update tenants set billing_state = 'active' where id = $1", [co.id]); assert.equal((await clock()).graduated, 0, 'not before a payment went through: a trial that just ended is active before its first charge')
+  await t.admin("update tenants set paid_invoice = 'in_1', paid_cents = 2000, paid_at = now() where id = $1", [co.id])
+  await t.admin("insert into audit_log (tenant_id, action, detail) values ($1, 'dispute', '{\"by\":\"stripe\"}')", [co.id])
   assert.equal((await clock()).graduated, 0, 'not after a dispute'); await t.admin('delete from audit_log where tenant_id = $1 and action = $2', [co.id, 'dispute']); r = await clock(); a = await tenant()
   assert.equal(r.graduated, 1); assert.deepEqual([a.calls_ceiling, a.max_calls, Number(a.spend_ceiling), Number(a.max_spend_per_day), Number(a.ai_ceiling), a.max_people, a.max_numbers, a.new_until], [5, 5, 10, 10, 10, null, null, null]); assert.equal(await journal('graduated'), 1)
 
@@ -1041,7 +1077,7 @@ test('billing clock: warns about newcomers, graduates paying ones, holds after 7
   await t.admin('update tenants set billing_suspended = false where id = $1', [co.id]); assert.equal((await ann.get('/api/me')).statusCode, 401); x = await login('ann@example.com'); assert.equal(x.statusCode, 403); assert.equal(x.json().code, 'paused')
   delete process.env.OPERATOR_MAIL
   await t.admin('delete from calls where id = any($1)', [ids]); await t.admin('update users set owner = false'); await role('ann', 'agent'); await role('bob', 'agent')
-  await t.admin("update tenants set plan_id = null, stripe_customer = null, stripe_subscription = null, billing_state = 'none', failed_at = null, billing_hold = false, billing_suspended = false, suspended_at = null, new_until = null, max_people = null, max_numbers = null, sent_seats = null, sent_numbers = null, warned_on = null")
+  await t.admin("update tenants set plan_id = null, stripe_customer = null, stripe_subscription = null, billing_state = 'none', failed_at = null, billing_hold = false, billing_suspended = false, suspended_at = null, new_until = null, max_people = null, max_numbers = null, sent_seats = null, sent_numbers = null, warned_on = null, paid_invoice = null, paid_cents = null, paid_at = null")
   await t.admin('delete from plans'); await app.close()
 })
 test('billing clock: a company without a plan is never held, paused, graduated, warned about or counted', async () => {
@@ -1093,6 +1129,7 @@ test('billing routes: admins see the bill, only the owner changes the plan; the 
 
   // A longer trial before the card; the card goes through Checkout of the company.
   assert.equal((await op.post(`${url}/trial`, { days: 0 })).statusCode, 400); assert.equal((await op.post(`${url}/trial`, { days: 30 })).statusCode, 200); assert.equal(pay.calls.length, 0, 'without a subscription it waits for the card')
+  assert.equal((await bob.get('/api/billing')).json().trialDays, 30, 'the trial the card would get')
   r = await bob.post('/api/billing/portal'); assert.equal(r.statusCode, 409, 'no card yet')
   r = await bob.post('/api/billing/card'); assert.equal(r.statusCode, 200, r.body); assert.equal(r.json().url, 'https://checkout.test/tenant:' + co.id)
   const want = (await t.admin('select (select count(*)::int from users where tenant_id = $1 and active) seats, greatest(0, (select count(*)::int from numbers where tenant_id = $1 and active) - 5) numbers', [co.id]))[0], [o] = pay.of('checkout')[0] as any[]
@@ -1155,10 +1192,11 @@ test('billing routes: admins see the bill, only the owner changes the plan; the 
   await assert.rejects(calls.dial(me(), CUSTOMER, why), refused('disabled'))
   await send('invoice.paid', invoice('in_last', { status: 'paid', amount_paid: 900 })); assert.equal((await tenant()).billing_hold, true, 'the last invoice of the ended subscription lifts nothing')
   assert.equal((await billingClock(t.db, null, mail, new Date(Date.now() + 29 * 86400_000))).suspended, 0); assert.equal((await billingClock(t.db, null, mail, new Date(Date.now() + 31 * 86400_000))).suspended, 1); assert.equal((await tenant()).billing_suspended, true)
-  r = await bob.get('/api/billing'); assert.equal(r.statusCode, 200, 'an admin gets in to pay'); assert.equal(r.json().hasCard, false)
+  r = await bob.get('/api/billing'); assert.equal(r.statusCode, 200, 'an admin gets in to pay'); assert.deepEqual([r.json().hasCard, r.json().trialDays], [false, 0])
+  await t.admin('update tenants set sent_seats = 3, sent_numbers = 0 where id = $1', [co.id])
   r = await bob.post('/api/billing/card'); assert.equal(r.statusCode, 200, r.body); assert.equal((pay.of('checkout').at(-1)![0] as any).trialDays, 0, 'the free trial is given once')
   await send('checkout.session.completed', session('cs_a2', { payment_status: 'paid', subscription: 'sub_a2' })); a = await tenant()
-  assert.deepEqual([a.stripe_subscription, a.billing_state, a.billing_hold, a.billing_suspended, a.suspended_at, a.failed_at], ['sub_a2', 'active', false, false, null, null]); await calls.dial({ id: co.users[1], tenantId: co.id }, '+13055550124', why)
+  assert.deepEqual([a.stripe_subscription, a.billing_state, a.billing_hold, a.billing_suspended, a.suspended_at, a.failed_at, a.sent_seats, a.sent_numbers], ['sub_a2', 'active', false, false, null, null, null, null], 'Stripe is told the counts of the new subscription'); await calls.dial({ id: co.users[1], tenantId: co.id }, '+13055550124', why)
 
   // Back to free: the subscription ends at once, nothing holds or limits the company any more.
   await t.admin("update tenants set billing_state = 'past_due', failed_at = now() - interval '31 days', billing_hold = true, billing_suspended = true, suspended_at = now(), new_until = now() + interval '5 days', calls_ceiling = 2, max_calls = 2, max_people = 3, max_numbers = 1 where id = $1", [co.id])
@@ -1171,6 +1209,36 @@ test('billing routes: admins see the bill, only the owner changes the plan; the 
   await t.admin('delete from calls where id = any($1)', [ids]); await t.admin('delete from users where id = $1', [cal]); await t.admin('update users set active = true where id = any($1)', [extra]); await t.admin('delete from billing_requests'); await t.admin("delete from audit_log where tenant_id = $1 and action in ('dispute', 'subscription_ended')", [co.id])
   await t.admin("update tenants set plan_id = null, stripe_customer = null, stripe_subscription = null, sub_seat_price = null, sub_number_price = null, billing_state = 'none', suspended_at = null, period_start = null, period_end = null, trial_days = null, paid_invoice = null, paid_cents = null, paid_at = null, pending_plan_id = null, had_subscription = false, failed_at = null, billing_hold = false, billing_suspended = false where id = $1", [co.id])
   await t.admin('delete from plans'); await t.admin('delete from user_totp'); await t.admin('update users set operator = false, owner = false'); for (const w of ['ann', 'bob', 'eve']) await role(w, 'agent'); await app.close(); await off.close()
+})
+test('plan terms: an edit bills the month that runs on the old terms and the next on the new, with one mail; a plan lists the companies whose next month is on it', async () => {
+  const pay = new FakePayments(), mail = new MemoryMailer(), app = build(t.db, calls, new SipLogins('phone.test'), { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k'), pay, mail })
+  const stripe = new Stripe('sk_test_offline'), sec = (iso: string) => Math.floor(Date.parse(iso) / 1000)
+  const send = (type: string, object: object) => { const b = JSON.stringify({ id: 'evt_' + randomUUID(), object: 'event', type, created: Math.floor(Date.now() / 1000), data: { object } }); return app.inject({ method: 'POST', url: '/stripe/webhook', payload: b, headers: { 'content-type': 'application/json', 'stripe-signature': stripe.webhooks.generateTestHeaderString({ payload: b, secret: pay.webhookSecret }) } }) }
+  await role('ann', 'admin'); await t.admin('update users set owner = false'); await t.admin('update users set owner = true where id = $1', [co.users[0]]); await t.admin('update users set operator = true where id = $1', [other.users[0]]); const op = await client(app, 'eve@example.com')
+  await t.admin("insert into user_totp (user_id, secret, confirmed) values ($1,'x',true) on conflict (user_id) do update set confirmed = true", [other.users[0]]) // signed in before, so no code is asked
+  let r = await op.post('/api/owner/plans', { name: 'Crew', public: true, seatCents: 2000, minutesPerSeat: 1000, overageCentsPerMin: 2, numberCents: 500 }); assert.equal(r.statusCode, 200, r.body); const id = r.json().id
+  const [p] = await t.admin('select * from plans where id = $1', [id]), [old] = await t.admin("insert into plans (name, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents) values ('Old', 1000, 100, 1, 500) returning id")
+  await t.admin("update tenants set plan_id = $2, stripe_customer = 'cus_t', stripe_subscription = 'sub_t', sub_seat_price = $3, sub_number_price = $4, billing_state = 'active', period_start = '2032-01-01T00:00:00Z', period_end = '2032-02-01T00:00:00Z' where id = $1", [co.id, id, p.stripe_seat_price, p.stripe_number_price])
+
+  // Whom a change of the plan reaches: the next month on it, a live subscription.
+  const listed = async (plan: string) => (await t.db.system('select id from desk_plan_tenants($1,$2)', [other.users[0], plan])).map(x => x.id)
+  await t.admin("update tenants set plan_id = $2, pending_plan_id = $3, stripe_subscription = 'sub_o', billing_state = 'active' where id = $1", [other.id, old.id, id])
+  assert.deepEqual((await listed(id)).sort(), [co.id, other.id].sort(), 'a plan chosen for the next month counts'); assert.deepEqual(await listed(old.id), [], 'the plan being left does not')
+  await t.admin("update tenants set billing_state = 'cancelled' where id = $1", [other.id]); assert.deepEqual(await listed(id), [co.id], 'an ended subscription is not told')
+  await t.admin("update tenants set plan_id = null, pending_plan_id = null, stripe_subscription = null, billing_state = 'none' where id = $1", [other.id])
+
+  // 1100 minutes in January and in February on one seat with 1000 included. The overage price goes from 2¢ to 5¢ during January.
+  const ids = (await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, status, started_at, answered_at, ended_at) select $1, 'in', $2, $3, 'bulkvs', 'answered', m, m, m + interval '220 minutes' from generate_series(1, 5) g, unnest(array[timestamptz '2032-01-10T12:00:00Z', timestamptz '2032-02-10T12:00:00Z']) m returning id", [co.id, CUSTOMER, LINE])).map(x => x.id)
+  r = await op.patch('/api/owner/plans/' + id, { overageCentsPerMin: 5 }); assert.equal(r.statusCode, 200, r.body); assert.equal(pay.of('moveToPrices').length, 0, 'the Stripe prices stay')
+  assert.deepEqual(mail.sent.map(m => [m.to, m.subject]), [['ann@example.com', 'Your terms change on February 1, 2032']]); assert.match(mail.sent[0].text, /5¢ a minute/)
+  await op.patch('/api/owner/plans/' + id, { name: 'Crew' }); assert.equal(mail.sent.length, 1, 'the name is not a term')
+  const cycle = (inv: string, from: string, to: string) => ({ id: inv, object: 'invoice', status: 'draft', billing_reason: 'subscription_cycle', customer: 'cus_t', parent: { type: 'subscription_details', subscription_details: { subscription: 'sub_t' } }, period_start: sec(from), period_end: sec(to), subtotal: 2000,
+    lines: { object: 'list', has_more: false, data: [{ id: 'il_' + inv, object: 'line_item', quantity: 1, pricing: { type: 'price_details', price_details: { price: p.stripe_seat_price } }, parent: { type: 'subscription_item_details', subscription_item_details: { proration: false, subscription_item: 'si_1' } } }] } })
+  assert.equal((await send('invoice.created', cycle('in_jan', '2032-01-01T00:00:00Z', '2032-02-01T00:00:00Z'))).statusCode, 200); assert.equal((await send('invoice.created', cycle('in_feb', '2032-02-01T00:00:00Z', '2032-03-01T00:00:00Z'))).statusCode, 200)
+  assert.deepEqual(pay.of('addLine').map(c => [(c[0] as any).key, (c[0] as any).cents]), [['in_jan:overage', 200], ['in_feb:overage', 500]]); assert.equal(mail.sent.length, 1)
+
+  await t.admin('delete from calls where id = any($1)', [ids]); await t.admin("update tenants set plan_id = null, pending_plan_id = null, stripe_customer = null, stripe_subscription = null, sub_seat_price = null, sub_number_price = null, billing_state = 'none', period_start = null, period_end = null, terms = null")
+  await t.admin('delete from plans'); await t.admin('delete from user_totp'); await t.admin('update users set operator = false, owner = false'); await role('ann', 'agent'); await app.close()
 })
 test('Stripe adapter: the portal only offers the card and invoices, made once and found again; only a certain refusal counts as nothing done', async () => {
   const seen: { method: string; path: string; body: string }[] = [], configs: any[] = []
@@ -1229,6 +1297,8 @@ test('fake Stripe of the stand: the real adapter makes a plan, a sign-up pays on
     assert.deepEqual((await sdk.subscriptions.retrieve(sub)).items.data.map(i => [i.price.id, i.quantity]), [[dearer.seatPrice, 2], [row.stripe_number_price, 1]], 'next month at the new seat price')
     await pay.coupon(sub, 10, 2, 'k'); await pay.trialUntil(sub, new Date(Date.now() + 86400_000)); assert.ok(await pay.trialEnd(sub)); await pay.cancelAtEnd(sub)
     await pay.refund(charge, 100, 'r1'); await pay.refund(charge, 100, 'r1'); await assert.rejects(pay.refund(charge, 2500), /more than/, 'only 2400 is left after one refund, the retry was the same one')
+    // The last month's minutes after the end: items, then an invoice of them, finalized. A retry with the same key repeats nothing (finalizing twice would be refused).
+    const fin = { customer: c.stripe_customer, key: sub + ':final', lines: [{ what: 'overage', cents: 120, description: '60 minutes over the 500 included' }] }; await pay.finalInvoice(fin); await pay.finalInvoice(fin)
     assert.match(await pay.portal(c.stripe_customer, ORIGIN, await pay.portalConfiguration()), /\/portal\?back=/); await pay.cancelNow(sub); await pay.cancelNow(sub)
     assert.equal((await (await fetch(o.webhook, { method: 'POST', headers: { 'content-type': 'application/json', 'stripe-signature': 't=1,v1=00' }, body: '{}' })).status), 400)
   } finally {

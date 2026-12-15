@@ -11,9 +11,9 @@ const body = (properties: object) => ({ type: 'object', additionalProperties: fa
 const off = { code: 'billing-off', message: 'Payments are not set up on this server.' }
 const dollars = (cents: number) => '$' + (cents / 100).toFixed(2)
 /** As on the invoice: minutes at a price in thousandths of a cent, rounded up to whole cents. */
-const centsUp = (minutes: number, centsPerMin: number) => Math.ceil(minutes * Math.round(centsPerMin * 1000) / 1000)
+const centsUp = (minutes: number, milli: number) => Math.ceil(minutes * milli / 1000)
 
-interface Mine { plan: PlanRow | null; next_plan: { id: string; name: string } | null; state: string; period_start: Date | null; period_end: Date | null; new_until: Date | null; failed_at: Date | null; customer: string | null; subscription: string | null; live: boolean; trial_days: number | null; people: number; numbers: number; owner_email: string | null }
+interface Mine { plan: PlanRow | null; next_plan: { id: string; name: string } | null; state: string; period_start: Date | null; period_end: Date | null; new_until: Date | null; failed_at: Date | null; customer: string | null; subscription: string | null; live: boolean; trial_days: number | null; people: number; numbers: number; owner_email: string | null; terms: { package: number; over_milli: number; ai_milli: number | null; tax_bp: number } }
 
 /** The bill a company sees, and the operator's billing controls. Stripe is the only thing that charges; we never hold money. */
 export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string; pay: Payments | null; mail: Mailer; reload(tenantId: string): void }) {
@@ -32,17 +32,18 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
       const b = await mine(q), p = b.plan, now = new Date()
       // Before a subscription there is no billing month yet: the calendar month stands in.
       const from = b.period_start ?? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)), to = b.period_end ?? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1))
-      const used = await billableMinutes(q, from, to), included = p ? p.minutes_per_seat * b.people : 0, me = (await q('select owner from users where id = $1', [req.user!.id]))[0]?.owner === true
+      // Minutes count on the terms of the month that runs, which a plan edited since does not change.
+      const tm = b.terms, used = await billableMinutes(q, from, to), included = p ? tm.package * b.people : 0, me = (await q('select owner from users where id = $1', [req.user!.id]))[0]?.owner === true
       let expected = 0
       if (p) {
         // Seats and numbers for the next month, minutes of this one; minutes of a trial are free. Tax last, on all of it.
-        const free = b.state === 'trial', subtotal = p.seat_cents * b.people + p.number_cents * b.numbers + (free ? 0 : centsUp(Math.max(0, used.talk - included), Number(p.overage_cents_per_min)) + (p.ai_cents_per_min === null ? 0 : centsUp(used.ai, Number(p.ai_cents_per_min))))
-        expected = subtotal + Math.floor((subtotal * Math.round(Number(p.tax_percent) * 100) + 5000) / 10000)
+        const free = b.state === 'trial', subtotal = p.seat_cents * b.people + p.number_cents * b.numbers + (free ? 0 : centsUp(Math.max(0, used.talk - included), tm.over_milli) + (tm.ai_milli === null ? 0 : centsUp(used.ai, tm.ai_milli)))
+        expected = subtotal + Math.floor((subtotal * tm.tax_bp + 5000) / 10000)
       }
       return {
         plan: p && { id: p.id, name: p.name, seatCents: p.seat_cents, minutesPerSeat: p.minutes_per_seat, overageCentsPerMin: Number(p.overage_cents_per_min), numberCents: p.number_cents, numbersIncluded: p.numbers_included, aiCentsPerMin: p.ai_cents_per_min === null ? null : Number(p.ai_cents_per_min), trialDays: p.trial_days },
         state: b.state, periodStart: b.period_start, periodEnd: b.period_end, people: b.people, seatCents: p?.seat_cents ?? 0, minutes: { used: used.talk, included }, expectedCents: expected,
-        newUntil: b.new_until, failedAt: b.failed_at, hasCard: b.live, owner: me, nextPlan: b.next_plan,
+        newUntil: b.new_until, failedAt: b.failed_at, hasCard: b.live, owner: me, nextPlan: b.next_plan, trialDays: b.trial_days ?? 0,
       }
     }))
     app.post('/api/billing/portal', async (req, reply) => {

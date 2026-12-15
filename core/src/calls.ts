@@ -472,7 +472,8 @@ export class Calls extends EventEmitter {
   private async ringMobile(c: Live, p: Line): Promise<boolean> {
     const to = p.mobile!, busy = this.ofUser(p.id)
     if (this.monitors.has(p.id) || (busy && busy !== c) || !GATEWAYS.has(c.carrier) || destination(to) !== 'ok') return false
-    const ok = await this.db.tenant(c.tenantId, async q => (await q(`select ${CAN_CALL} and (select coalesce(sum(cost_estimate), 0) from calls where started_at > now() - interval '24 hours') < max_spend_per_day and (select count(*) from calls where ended_at is null) <= max_calls ok from tenants`))[0].ok)
+    // An incoming call keeps reaching the person during a billing hold, as on the browser.
+    const ok = await this.db.tenant(c.tenantId, async q => (await q(`select calling_enabled and suspended_at is null and (select coalesce(sum(cost_estimate), 0) from calls where started_at > now() - interval '24 hours') < max_spend_per_day and (select count(*) from calls where ended_at is null) <= max_calls ok from tenants`))[0].ok)
     if (!ok || c.over || c.userId) { if (!ok) void this.log(c, 'mobile_refused'); return false }
     const uuid = randomUUID(), m = c.mobile = { userId: p.id, uuid }, done = () => { void this.kill(uuid); if (c.mobile === m) c.mobile = undefined; return false }
     c.state = 'ringing'; if (!c.legs.size) void this.quiet(`uuid_broadcast ${c.customerUuid} ${RINGBACK} aleg`)

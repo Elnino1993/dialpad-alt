@@ -5,7 +5,7 @@ import type { Db, Row } from '../src/db.ts'
 import type { Esl } from '../src/esl.ts'
 import { hashPassword } from '../src/auth.ts'
 import { DEFAULT_TEXT, type Speak } from '../src/voice.ts'
-import { stripePayments, type Payments, type PlanRow, type StripeEvent } from '../src/billing/payments.ts'
+import { stripePayments, type Payments, type PlanRow, type StripeEvent, type SubscriptionNow } from '../src/billing/payments.ts'
 
 export const wait = (ms = 5) => new Promise<void>(r => setTimeout(r, ms))
 export async function until(fn: () => unknown, what = 'condition') { for (let i = 0; i < 400; i++) { if (await fn()) return; await wait() } throw new Error('timed out: ' + what) }
@@ -97,6 +97,10 @@ export class FakePayments implements Payments {
   async setQuantities(subscription: string, seats: number, numbers: number) { this.note('setQuantities', subscription, seats, numbers) }
   async moveToPrices(subscription: string, plan: PlanRow) { this.note('moveToPrices', subscription, plan) }
   async addLine(o: Parameters<Payments['addLine']>[0]) { this.note('addLine', o) }
+  async finalInvoice(o: Parameters<Payments['finalInvoice']>[0]) { this.note('finalInvoice', o) }
+  /** Subscription → what Stripe says of it now, as tests set it; unknown ones read as null. */
+  subscriptions: Record<string, SubscriptionNow> = {}
+  async subscriptionNow(subscription: string) { this.note('subscriptionNow', subscription); return this.subscriptions[subscription] ?? null }
   async refund(charge: string, cents?: number, key?: string) { this.note('refund', charge, cents, key) }
   async cancelNow(subscription: string) { this.note('cancelNow', subscription) }
   /** Invoice → what paid it, and charge → customer, as tests set them. */

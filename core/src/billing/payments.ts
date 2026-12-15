@@ -7,6 +7,8 @@ export interface PlanRow {
   stripe_product: string | null; stripe_seat_price: string | null; stripe_number_price: string | null; archived_at: Date | null; created_at: Date
 }
 export type StripeEvent = Stripe.Event
+/** A subscription as it is now, with what its latest invoice paid. */
+export interface SubscriptionNow { status: string; start: Date | null; end: Date | null; invoice: { id: string; paidCents: number } | null }
 
 /** Everything we ask of Stripe. Minutes over the package and AI minutes are not Stripe prices: they go onto the invoice as lines. */
 export interface Payments {
@@ -22,6 +24,10 @@ export interface Payments {
   /** Without proration, so the new prices count from the next period. */
   moveToPrices(subscription: string, plan: PlanRow): Promise<void>
   addLine(o: { customer: string; invoice: string; cents: number; description: string; key: string }): Promise<void>
+  /** A one-off invoice of these lines, charged to the customer's card. `key` makes a retry a no-op. */
+  finalInvoice(o: { customer: string; key: string; lines: { what: string; cents: number; description: string }[] }): Promise<void>
+  /** Events can reach us before the company exists; this is read once it does. */
+  subscriptionNow(subscription: string): Promise<SubscriptionNow | null>
   /** `charge` may also be a PaymentIntent id (pi_…). `key` makes a retried refund a no-op. */
   refund(charge: string, cents?: number, key?: string): Promise<void>
   /** Ends the subscription at once, without proration. */
@@ -106,6 +112,15 @@ export function stripePayments(secret: string, webhookSecret: string, host?: { h
       await stripe.subscriptions.update(subscription, { items: change, proration_behavior: 'none' })
     },
     async addLine(o) { await stripe.invoiceItems.create({ customer: o.customer, invoice: o.invoice, amount: Math.round(o.cents), currency: 'usd', description: o.description }, { idempotencyKey: o.key }) },
+    async finalInvoice(o) {
+      for (const l of o.lines) await stripe.invoiceItems.create({ customer: o.customer, amount: Math.round(l.cents), currency: 'usd', description: l.description }, { idempotencyKey: `${o.key}:${l.what}` })
+      const i = await stripe.invoices.create({ customer: o.customer, pending_invoice_items_behavior: 'include', collection_method: 'charge_automatically', auto_advance: true }, { idempotencyKey: o.key })
+      await stripe.invoices.finalizeInvoice(i.id!, {}, { idempotencyKey: o.key + ':finalize' })
+    },
+    async subscriptionNow(subscription) {
+      const s = await stripe.subscriptions.retrieve(subscription, { expand: ['latest_invoice'] }), item: any = s.items.data[0], i = s.latest_invoice, when = (secs?: number) => secs ? new Date(secs * 1000) : null
+      return { status: s.status, start: when(item?.current_period_start), end: when(item?.current_period_end), invoice: !i ? null : typeof i === 'string' ? { id: i, paidCents: 0 } : { id: i.id!, paidCents: i.status === 'paid' ? i.amount_paid : 0 } }
+    },
     async refund(charge, cents, key) { await stripe.refunds.create({ ...(charge.startsWith('pi_') ? { payment_intent: charge } : { charge }), ...(cents === undefined ? {} : { amount: cents }) }, key ? { idempotencyKey: key } : undefined) },
     async cancelNow(subscription) { await stripe.subscriptions.cancel(subscription, {}, { idempotencyKey: 'cancel:' + subscription }) },
     async paymentOf(invoice) {
