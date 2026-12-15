@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import type { FastifyInstance } from 'fastify'
 import { hashPassword, sha256, token } from './auth.ts'
 import type { Person } from './crm.ts'
@@ -6,15 +7,19 @@ import { destination, normalize } from './rules.ts'
 
 const uuid = { type: 'string', format: 'uuid' }, idParams = { type: 'object', properties: { id: uuid } }, bool = { type: 'boolean' }, HOURS = 72
 const str = (maxLength: number) => ({ type: 'string', minLength: 1, maxLength, pattern: '\\S' }), body = (properties: object) => ({ type: 'object', additionalProperties: false, required: Object.keys(properties), properties })
+const VERSION = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version
 const no = (message: string, statusCode = 409) => Object.assign(new Error(message), { statusCode })
 
 /** The desk of whoever runs this service: companies, their ceilings and numbers. It shows figures only. The database checks the right once more. */
-export function ownerRoutes(root: FastifyInstance, db: Db, hooks: { paused(tenantId: string): void; reload(tenantId: string): void }) {
+export function ownerRoutes(root: FastifyInstance, db: Db, hooks: { paused(tenantId: string): void; reload(tenantId: string): void; system(): Promise<{ name: string; ok: boolean; text: string }[]>; live(): number }) {
   root.register(async app => {
     app.addHook('preHandler', async (req, reply) => { if (!req.user?.operator) return reply.code(403).send({ code: 'role', message: 'Only the operator of this service can do this.' }) })
     const me = (r: { user?: Person }) => r.user!.id, link = () => { const t = token(); return { t, hash: sha256(t), until: new Date(Date.now() + HOURS * 3600_000) } }
     const taken = (e: { code?: string; constraint?: string }): never => { if (e.code === '23505') throw no(e.constraint === 'numbers_pkey' ? 'This number already belongs to a company.' : 'This email is already in use.'); if (e.code === '23503') throw no('Company not found.', 404); throw e }
     app.get('/api/owner/companies', async req => (await db.system('select * from desk_companies($1)', [me(req)])).map(c => ({ id: c.id, name: c.name, since: c.created_at, pausedAt: c.suspended_at, people: c.people, numbers: c.numbers, maxCalls: c.calls_ceiling, maxSpend: c.spend_ceiling, maxAi: c.ai_ceiling, ownNumbers: c.can_add_numbers, live: c.live, calls: c.calls, minutes: c.minutes, spent: c.spent, spentToday: c.spent_today, ai: c.ai, lastCall: c.last_call, mine: c.id === req.user!.tenantId })))
+    // The health of the whole server, for whoever looks after it.
+    app.get('/api/owner/system', async () => ({ checks: await hooks.system(), server: { version: VERSION, node: process.version, startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(), liveCalls: hooks.live(), memoryMb: Math.round(process.memoryUsage().rss / 1048576) } }))
+    app.get('/api/owner/journal', async req => db.system('select * from desk_journal($1)', [me(req)]))
     app.get<{ Params: { id: string } }>('/api/owner/companies/:id', { schema: { params: idParams } }, async req => (await db.system('select * from desk_company($1,$2)', [me(req), req.params.id]))[0])
     app.post<{ Body: { name: string; admin: string; email: string } }>('/api/owner/companies', { schema: { body: body({ name: str(80), admin: str(120), email: { type: 'string', maxLength: 200, pattern: '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$' } }) } }, async req => {
       const b = req.body, l = link(), r = (await db.system('select desk_add_company($1,$2,$3,$4,$5,$6,$7) id', [me(req), b.name.trim(), b.admin.trim(), b.email.trim(), await hashPassword(token()), l.hash, l.until]).catch(taken))[0]; return { id: r.id, invite: l.t, hours: HOURS }

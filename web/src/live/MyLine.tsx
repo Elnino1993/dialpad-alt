@@ -6,7 +6,17 @@ import { api } from './api'
 import { WeekHours, WORKWEEK, type Week } from './DeptEditor'
 import { VoiceText } from './Sounds'
 
-interface Line { ringSecs: number; hours: Week | null; greeting: string; missedTo: string | null; mobile: string; mobileMode: 'off' | 'missed' | 'both'; numbers: string[]; tz: string; defaultGreeting: string }
+interface Line { shift: Week | null; ringSecs: number; hours: Week | null; greeting: string; missedTo: string | null; mobile: string; mobileMode: 'off' | 'missed' | 'both'; numbers: string[]; tz: string; defaultGreeting: string }
+/** When this person works. Outside these hours department calls skip them, the same as "Off shift". */
+export function MyShift() {
+  const [d, setD] = useState<Line>(), [w, setW] = useState<Week | null>(null), [err, setErr] = useState(''), [busy, setBusy] = useState(false)
+  useEffect(() => { void api<Line>('/me/line').then(x => { setD(x); setW(x.shift) }).catch(e => setErr(e.message)) }, [])
+  if (!d) return err ? <Empty title="Settings did not load">{err}</Empty> : <p className="dim">Loading</p>
+  const save = async () => { setBusy(true); setErr(''); try { const x = await api<Line>('/me/line', { shift: w }, 'PATCH'); setD(x); setW(x.shift); toast(w ? 'Saved. Outside these hours department calls skip you.' : 'Saved. Department calls reach you whenever you are available.') } catch (e) { setErr((e as Error).message) } finally { setBusy(false) } }
+  return <><section className="panel pad stack"><h2>When I work</h2><div className="seg" role="group" aria-label="Working hours"><button type="button" aria-pressed={!w} onClick={() => setW(null)}>Whenever I am available</button><button type="button" aria-pressed={!!w} onClick={() => setW(d.shift ?? WORKWEEK)}>On a schedule</button></div>
+    {w && <WeekHours value={w} tz={d.tz} onChange={setW} />}<small>Outside these hours you show as off shift and department calls skip you. Calls to your own number follow My number.</small></section>
+    {err && <p role="alert" style={{ color: 'var(--bad)' }}>{err}</p>}<div><Btn kind="primary" disabled={busy || JSON.stringify(w) === JSON.stringify(d.shift)} onClick={() => void save()}>Save</Btn></div></>
+}
 /** A person's own number: when it rings, where, and what happens when nobody answers. */
 export function MyLine() {
   const [d, setD] = useState<Line>(), [err, setErr] = useState(''), [busy, setBusy] = useState(false), depts = useStore(s => s.depts), changed = useStore(s => s.reloads), [dirty, setDirty] = useState(false)

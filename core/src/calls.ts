@@ -735,6 +735,7 @@ export class Calls extends EventEmitter {
     this.tell(c, people, shown)
     this.emit('saved', c.tenantId, c.id, c.userId)
   }
+  liveCount() { return this.live.size + this.intercoms.size }
   /** For the watcher. Never throws: a broken database is part of the answer. */
   async status(): Promise<Status> {
     const s: Status = { database: false, telephony: this.esl.ready, liveCalls: this.live.size, failedCalls: 0, recentCalls: 0, spending: [] }

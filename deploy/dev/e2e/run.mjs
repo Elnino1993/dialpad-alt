@@ -122,6 +122,8 @@ const tests = {
     // The person from the earlier checks must not answer here, so only these two people are online.
     const start = async name => { const b = await chromium.launch({ args: ['--use-fake-ui-for-media-stream', '--use-fake-device-for-media-stream', `--use-file-for-fake-audio-capture=${RUN}/mic.wav`, '--autoplay-policy=no-user-gesture-required', '--no-sandbox'] }), p = await (await b.newContext({ ignoreHTTPSErrors: true })).newPage(), log = []; p.on('pageerror', e => log.push(e.message)); await p.goto(URL); await p.fill('input[type=email]', name + '@e2e.test'); await p.fill('input[type=password]', 'e2e local password'); await p.click('button[type=submit]'); await p.waitForFunction(() => { const b = [...document.querySelectorAll('header .btn.call')][0]; return b && !b.disabled }, null, { timeout: 20000 }); return { b, p, log } }
     const from = '1305555' + String(1000 + Math.floor(Math.random() * 8999)), shown = `(${from.slice(1, 4)}) ${from.slice(4, 7)}-${from.slice(7)}`
+    // Callbacks left by earlier runs push this one past the first page of the list, which shows the longest waits first.
+    sql("update callbacks set done_at = now() where done_at is null and tenant_id = (select id from tenants where name = 'E2E')")
     const a = await start('ann'), z = await start('bob'), go = (x, to) => x.p.evaluate(h => { location.hash = h }, '#/' + to)
     try {
       for (const x of [a, z]) await x.p.getByLabel('My status').selectOption('break')
@@ -319,6 +321,7 @@ const tests = {
   },
   'rules: a missed call becomes a task on the right screen at once, and a late call back after a minute': async () => {
     const b = await chromium.launch({ args: ['--no-sandbox'] }), p = await (await b.newContext({ ignoreHTTPSErrors: true, permissions: [] })).newPage(), mail = n => sql(`select id from users where email = '${n}@e2e.test'`), tid = sql("select id from tenants where name = 'E2E'"); if (bob) { await bob.b.close(); bob = undefined }
+    sql(`update callbacks set done_at = now() where done_at is null and tenant_id = '${tid}'`); sql(`update tasks set done_at = now() where done_at is null and tenant_id = '${tid}'`)
     sql(`insert into automations (tenant_id, event, title, assign, user_id, due_hours) values ('${tid}', 'missed', 'E2E missed task', 'person', '${mail('bob')}', 1)`); sql(`insert into automations (tenant_id, event, minutes, title, assign, user_id, due_hours, created_at) values ('${tid}', 'not_returned', 5, 'E2E late task', 'person', '${mail('bob')}', 0, now() - interval '1 day')`)
     try {
       await p.goto(URL); await p.fill('input[type=email]', 'bob@e2e.test'); await p.fill('input[type=password]', 'e2e local password'); await p.click('button[type=submit]'); await p.waitForSelector('text=No access to the microphone'); await p.evaluate(() => { location.hash = '#/tasks' }); await sleep(1000)
@@ -375,6 +378,13 @@ const tests = {
       await p.locator('tbody tr', { hasText: name }).locator('.rowlink').click(); await p.screenshot({ path: RUN + '/company.png' }); await p.getByRole('button', { name: 'Pause company' }).click(); await p.locator('dialog').last().getByRole('button', { name: 'Pause company' }).click(); await p.waitForSelector(`text=${name} is paused.`); await signIn(); await q.waitForSelector('text=access is paused'); await p.getByRole('button', { name: 'Resume company' }).click(); await p.waitForSelector('text=works again'); await q.goto(URL); await q.waitForSelector(`text=${name}`); ok(!bad.length, bad.join('; '))
     } catch (e) { await p.screenshot({ path: RUN + '/failed-p.png' }).catch(() => {}); await q.screenshot({ path: RUN + '/failed-q.png' }).catch(() => {}); throw e
     } finally { await b.close(); console.log('    ' + cli('operator', 'bob@e2e.test', 'off')); sql("delete from user_totp where user_id = (select id from users where email = 'bob@e2e.test')"); sql(`update tenants set max_attempts = null where id = '${tid}'`); clean() }
+  },
+  'working hours: outside them a person shows as off shift and department calls skip them': async () => {
+    bob ??= await open('bob'); const never = JSON.stringify([null, null, null, null, null, null, ['00:00', '00:01']]), me = p => p.evaluate(async b => (await fetch('/api/me/line', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: b })).status, JSON.stringify({ shift: JSON.parse(never) }))
+    try {
+      ok(await me(bob.p) === 200, 'not saved'); const shown = () => ann.p.evaluate(async () => (await (await fetch('/api/state')).json()).users.find(u => u.email === 'bob@e2e.test').presence); await until(async () => await shown() === 'offline', 'others see bob as off shift', 10000)
+      const u = ringIn('13055550165'); await until(async () => /Answer/.test(await strip(ann.p)), 'ann rings', 25000); await sleep(1500); ok(!(await strip(bob.p)), 'bob rings outside his hours'); carrier('uuid_kill ' + u); await quiet()
+    } finally { await bob.p.evaluate(async () => (await fetch('/api/me/line', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ shift: null }) })).status); }
   },
 }
 let failed = 0

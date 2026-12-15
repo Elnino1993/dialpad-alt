@@ -31,7 +31,8 @@ async function addUser([co, email, name, role = 'agent']: string[]) {
   const t = await company(co), rl = createInterface({ input: process.stdin, output: process.stdout }), p = (await rl.question('Password, 12+ characters: ')).trim()
   rl.close()
   if (p.length < 12) die('The password is too short')
-  const u = (await c.query('insert into users (tenant_id, email, name, role, password_hash) values ($1,$2,$3,$4,$5) returning id', [t, email, name, role, await hashPassword(p)])).rows[0].id
+  // The first admin of a company owns it.
+  const u = (await c.query('insert into users (tenant_id, email, name, role, password_hash, owner) values ($1,$2,$3,$4,$5, $4 = \'admin\' and not exists (select from users where tenant_id = $1 and owner)) returning id', [t, email, name, role, await hashPassword(p)])).rows[0].id
   await c.query('insert into department_members select tenant_id, id, $2 from departments where tenant_id = $1', [t, u])
   console.log('User added to all departments')
 }

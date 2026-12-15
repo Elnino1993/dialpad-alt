@@ -16,7 +16,7 @@ const t = await testDb(), dir = await mkdtemp(path.join(tmpdir(), 'switchyard-')
 // Second of silence, so that playback can be tried.
 const wav = Buffer.alloc(44 + 16000); wav.write('RIFF'); wav.writeUInt32LE(36 + 16000, 4); wav.write('WAVEfmt ', 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22); wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(16000, 40)
 const speak = withSounds(t.db, dir.replaceAll('\\', '/'), async () => { const f = path.join(dir, 'voice.wav'); await writeFile(f, wav); return f })
-await t.admin("update users set role = 'admin' where email = 'ann@example.com'"); await t.admin('update tenants set ai_enabled = true'); await t.company('Second Moving Co', '+12125550140', ['eve'])
+await t.admin("update users set role = 'admin', owner = true where email = 'ann@example.com'"); await t.admin('update tenants set ai_enabled = true'); await t.company('Second Moving Co', '+12125550140', ['eve'])
 // Finished calls with a text and a summary, as the two background programs would leave them.
 await t.admin("insert into scorecards (tenant_id, name, items) values ($1,'Sales call',$2)", [co.id, JSON.stringify(['Asked about stairs and large items', 'Gave a price', 'Agreed the next step'])])
 for (const [i, u] of co.users.entries()) {

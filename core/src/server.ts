@@ -20,6 +20,8 @@ import { checks, watchEnv, type Status } from './watch.ts'
 import { callPatch, contactRows, crmRoutes, mayHear, maySql, sees, type Patch, type Person } from './crm.ts'
 import { ownerRoutes } from './owner.ts'
 import { usageRoutes } from './usage.ts'
+import { reportRoutes } from './report.ts'
+import { isOpen, type Hours } from './rules.ts'
 
 export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** For tests. */ get?: typeof fetch }
 declare module 'fastify' { interface FastifyRequest { user?: Person; totp?: boolean; mustEnroll?: boolean; session?: string } }
@@ -52,21 +54,26 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
     holder.delete(id); showPresence(who.get(id)); const next = [...streams.get(id) ?? []].map(r => tabs.get(r)).find(Boolean); if (next) write(id, 'phone', { tab: null, next })
   }, 3000).unref()
   /** What an admin can change while people are signed in: the pause after a call, and whom a supervisor may see. */
+  /** Working hours people set for themselves. Outside them department calls skip them, as if they were off shift. */
+  const shifts = new Map<string, { hours: Hours; tz: string }>(), offShift = (id: string) => { const s = shifts.get(id); return !!s && !isOpen(s.hours, [], s.tz) }
   const pause = new Map<string, number>(), refresh = async (tenantId: string) => {
-    const { secs, teams } = await db.tenant(tenantId, async q => ({ secs: (await q('select wrap_seconds s from tenants'))[0].s as number, teams: new Map((await q("select u.id, array(select b.user_id from department_members a join department_members b on b.department_id = a.department_id where a.user_id = u.id union select u.id) team from users u where u.role = 'supervisor' and u.team_only")).map(r => [r.id as string, r.team as string[]])) }))
+    const { secs, teams, hours } = await db.tenant(tenantId, async q => ({ hours: await q('select u.id, u.shift_hours h, coalesce(o.tz, (select tz from tenants)) tz from users u left join offices o on o.id = u.office_id where u.shift_hours is not null'), secs: (await q('select wrap_seconds s from tenants'))[0].s as number, teams: new Map((await q("select u.id, array(select b.user_id from department_members a join department_members b on b.department_id = a.department_id where a.user_id = u.id union select u.id) team from users u where u.role = 'supervisor' and u.team_only")).map(r => [r.id as string, r.team as string[]])) }))
+    for (const [id, u] of who) if (u.tenantId === tenantId) shifts.delete(id); for (const h of hours) shifts.set(h.id, { hours: h.h, tz: h.tz })
     pause.set(tenantId, secs * 1000); for (const [id, u] of who) if (u.tenantId === tenantId) who.set(id, { ...u, team: teams.get(id) ?? null })
   }
   const reload = (t: string) => void refresh(t).catch(e => console.error('settings:', e.message)).finally(() => send(t, { reload: true }))
   const wrapping = (id: string) => (wrap.get(id) ?? 0) > Date.now()
   const presenceOf = (id: string) => {
-    const now = calls.current(id), presence = now?.mine || (now?.guest && now.state === 'active') || calls.monitorOf(id) ? 'on-call' : !streams.get(id)?.size || !holder.has(id) ? 'offline' : away.get(id) ?? (wrapping(id) ? 'wrap-up' : 'available'), old = shown.get(id)
+    const now = calls.current(id), presence = now?.mine || (now?.guest && now.state === 'active') || calls.monitorOf(id) ? 'on-call' : !streams.get(id)?.size || !holder.has(id) ? 'offline' : away.get(id) ?? (offShift(id) ? 'offline' : wrapping(id) ? 'wrap-up' : 'available'), old = shown.get(id)
     if (old?.presence !== presence) shown.set(id, { presence, since: Date.now() })
     return shown.get(id)!
   }
   const send = (tenantId: string, patch: Patch) => { for (const [id, u] of who) if (u.tenantId === tenantId && streams.get(id)?.size) write(id, 'patch', patch.activities || patch.tasks ? { ...patch, ...(patch.activities ? { activities: patch.activities.filter(a => mayHear(u, a)) } : {}), ...(patch.tasks ? { tasks: patch.tasks.map(t => maySeeTask(u, t) ? t : { id: t.id, gone: true }) } : {}) } : patch) }
   const showPresence = (u?: Person) => { if (u) send(u.tenantId, { users: [{ id: u.id, ...presenceOf(u.id) }] }) }
-  calls.setOnline(id => !!streams.get(id)?.size && holder.has(id) && !away.has(id) && !wrapping(id))
-  calls.setPresent(id => !!streams.get(id)?.size && holder.has(id) && !away.has(id))
+  calls.setOnline(id => !!streams.get(id)?.size && holder.has(id) && !away.has(id) && !offShift(id) && !wrapping(id))
+  calls.setPresent(id => !!streams.get(id)?.size && holder.has(id) && !away.has(id) && !offShift(id))
+  // A shift begins and ends without anybody clicking, so the screens are told once a minute.
+  const tick = setInterval(() => { for (const u of who.values()) if (streams.get(u.id)?.size && shifts.has(u.id)) showPresence(u) }, 60_000); tick.unref()
   calls.on('queue', (tenantId: string) => send(tenantId, { queue: calls.waiting(tenantId) }))
   calls.on('parked', (tenantId: string) => send(tenantId, { parked: calls.parkedOf(tenantId) }))
   // Whoever parks a call is not finished with a customer, so there is nothing to write down yet.
@@ -161,10 +168,10 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   linkRoutes(app, db, links); publicApi(app, db, links, contactsChanged); calls.on('contact', (t: string, id: string) => contactsChanged(t, [id]))
   taskRoutes(app, db, { send: (t, tasks) => send(t, { tasks }), reload: t => send(t, { reload: true }) }); calls.on('tasks', (t: string, ids: string[]) => void db.tenant(t, q => taskRows(q, 'where t.id = any($1)', [ids])).then(tasks => send(t, { tasks })).catch(e => console.error('tasks:', e.message)))
   coachRoutes(app, db, { reload: t => send(t, { reload: true }), saved: (t, id) => calls.emit('saved', t, id) })
-  soundRoutes(app, db); textRoutes(app, db, t => send(t, { reload: true })); lineRoutes(app, db, cfg.speak); inviteRoutes(app, db); totpRoutes(app, db, cfg.vault, 'Switchyard')
+  soundRoutes(app, db); textRoutes(app, db, t => send(t, { reload: true })); lineRoutes(app, db, cfg.speak, u => void refresh(u.tenantId).then(() => showPresence(who.get(u.id))).catch(e => console.error('settings:', e.message))); inviteRoutes(app, db); totpRoutes(app, db, cfg.vault, 'Switchyard')
   const drop = (id: string) => { streams.get(id)?.forEach(r => r.raw.end()) }
   adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick: id => { logins.revoke(sipUser(id)); drop(id) } })
-  usageRoutes(app, db); ownerRoutes(app, db, { reload, paused: t => { for (const [id, u] of who) if (u.tenantId === t) { logins.revoke(sipUser(id)); drop(id) } } })
+  usageRoutes(app, db); reportRoutes(app, db); ownerRoutes(app, db, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: t => { for (const [id, u] of who) if (u.tenantId === t) { logins.revoke(sipUser(id)); drop(id) } } })
   crmRoutes(app, db, { send, waiting: t => calls.waiting(t), parked: t => calls.parkedOf(t), presence: t => db.tenant(t, async q => (await q(`select u.id, u.name, u.email, u.office_id "officeId", coalesce(u.extension, '') extension, coalesce((select min(e164) from numbers n where n.user_id = u.id and n.active), '') number, initcap(u.role) as role, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u where u.active order by u.name`)).map(u => ({ ...u, ...presenceOf(u.id) }))) })
   app.post<{ Body: { to: string; from?: string; overrideReason?: string } }>('/api/calls', { schema: { body: body(['to'], { to: str(30), from: str(16), overrideReason: str(200) }) } }, async req => calls.dial(req.user!, req.body.to, req.body))
   app.post<{ Params: { id: string } }>('/api/calls/:id/hangup', { schema: { params: idParams } }, async req => { await calls.hangup(req.user!.id, req.params.id); return { ok: true } })

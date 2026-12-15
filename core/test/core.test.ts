@@ -36,7 +36,7 @@ before(async () => { t = await testDb(); co = await t.company('A', LINE, ['ann',
 after(() => t.close())
 beforeEach(async () => {
   await t.admin('update calls set ended_at = now() where ended_at is null'); await t.admin("update calls set started_at = started_at - interval '2 days'"); await t.admin('delete from dnc_entries')
-  await t.admin('update tenants set max_calls = 5, max_spend_per_day = 10, max_calls_per_minute = 10')
+  await t.admin('update tenants set max_calls = least(5, calls_ceiling), max_spend_per_day = least(10, spend_ceiling), max_calls_per_minute = 10')
   esl = new FakeEsl(); calls = new Calls(t.db, esl, { sipDomain: 'phone.test', soundsDir: '/s', recordingsDir: '/r', maxCallSeconds: 7200, speak: fakeSpeak, menuWait: 40, queueTick: 5 }); seen = []; online = new Set(co.users)
   calls.setOnline(u => online.has(u)); calls.on('call', (u, c) => seen.push([u, c]))
 })
@@ -666,4 +666,28 @@ test('service operator: only with the second step, sees figures of all companies
   const tid = (await t.admin("select id from users where email = 'tom@third.test'"))[0].id; await assert.rejects(calls.dial({ id: tid, tenantId: made.id }, CUSTOMER, why), refused('disabled')); const uuid = randomUUID(); esl.up.add(uuid); await calls.incoming({ uuid, to: '17865550190', from: CUSTOMER }); assert.ok(heard(uuid).includes('beep'), 'callers still leave messages'); await closeAll()
   await ann.post(`${url}/${made.id}/pause`, { paused: false }); assert.equal((await tom.get('/api/me')).statusCode, 200); assert.equal((await ann.post(`${url}/${made.id}/invite`, { userId: tid })).statusCode, 200); assert.equal((await ann.post(`${url}/${made.id}/invite`, { userId: co.users[1] })).statusCode, 404); assert.equal((await ann.del(`${url}/${made.id}/numbers/+17865550190`)).statusCode, 200)
   await t.admin('delete from user_totp'); await t.admin('update users set operator = false'); await role('ann', 'agent'); await role('eve', 'agent'); await app.close()
+})
+test('owner: one per company, admins cannot remove or demote them, only the owner hands the company over', async () => {
+  const app = web(); await role('ann', 'admin'); await role('bob', 'admin'); await t.admin('update users set owner = false'); await t.admin('update users set owner = true where id = $1', [co.users[0]]); const ann = await client(app, 'ann@example.com'), b = await client(app, 'bob@example.com')
+  await assert.rejects(t.admin('update users set owner = true where id = $1', [co.users[1]]), /one_owner/); await assert.rejects(t.admin("update users set role = 'agent' where id = $1", [co.users[0]]), /owner_is_admin/)
+  for (const x of [{ active: false }, { role: 'agent' }]) assert.equal((await b.patch('/api/admin/people/' + co.users[0], x)).statusCode, 409); assert.equal((await b.patch('/api/admin/people/' + co.users[0], { name: 'Ann' })).statusCode, 200, 'other changes are fine'); assert.equal((await b.post('/api/admin/owner', { userId: co.users[1] })).statusCode, 403)
+  assert.equal((await ann.post('/api/admin/owner', { userId: other.users[0] })).statusCode, 403); assert.equal((await ann.get('/api/admin')).json().owner.id, co.users[0]); assert.equal((await ann.post('/api/admin/owner', { userId: co.users[1] })).statusCode, 200); assert.equal((await ann.get('/api/admin')).json().owner.id, co.users[1]); assert.equal((await b.patch('/api/admin/people/' + co.users[0], { role: 'agent' })).statusCode, 200, 'ann is an ordinary admin now')
+  await t.admin("update users set owner = false, name = 'ann'"); await role('ann', 'agent'); await role('bob', 'agent'); await app.close()
+})
+test('working hours: everyone sets their own, and wrong hours are refused', async () => {
+  const app = web(); await role('ann', 'agent'); const ann = await client(app, 'ann@example.com')
+  assert.equal((await ann.patch('/api/me/line', { shift: [['18:00', '09:00'], null, null, null, null, null, null] })).statusCode, 400); assert.equal((await ann.patch('/api/me/line', { shift: JSON.parse(NEVER) })).statusCode, 200); assert.deepEqual((await ann.get('/api/me/line')).json().shift, JSON.parse(NEVER))
+  await t.admin('update users set shift_hours = null'); await app.close()
+})
+test('reports: each person sees themselves, a supervisor of some departments their people, an admin everyone', async () => {
+  const app = web(); await role('ann', 'agent'); await role('bob', 'admin'); await role('eve', 'admin'); const ann = await client(app, 'ann@example.com'), b = await client(app, 'bob@example.com'), eve = await client(app, 'eve@example.com'), day = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date()), get = (c: typeof ann) => c.get(`/api/report?from=${day}&to=${day}`)
+  const a1 = await ended(co, { user: co.users[0] }), a2 = await ended(co, { user: co.users[0], dir: 'out' }); await t.admin("update calls set started_at = now(), answered_at = now() - interval '2 minutes', ended_at = now(), outcome = 'Booked', rating = 5 where id = $1", [a1]); await t.admin("update calls set started_at = now(), answered_at = now() - interval '1 minute', ended_at = now() where id = $1", [a2])
+  const mine = (await get(ann)).json(); assert.deepEqual(mine.people.map((p: any) => p.id), [co.users[0]]); const p = mine.people[0]; assert.ok(p.answered >= 1 && p.placed >= 1 && p.booked >= 1 && p.rating === 5 && p.talkSecs >= 170, JSON.stringify(p)); assert.ok(mine.days.length >= 1); const own = (await b.get(`/api/report?from=${day}&to=${day}&mine=1`)).json(); assert.ok(own.people.every((x: any) => x.id === co.users[1]))
+  const all = (await get(b)).json().people.map((x: any) => x.id); assert.ok(co.users.every(id => all.includes(id))); assert.ok(!(await get(eve)).json().people.some((x: any) => x.id === co.users[0])); assert.equal((await ann.get('/api/report?from=2026-02-30&to=2026-03-01')).statusCode, 400); await role('bob', 'agent'); await role('eve', 'agent'); await app.close()
+})
+test('server health and the journal of operators are for operators only', async () => {
+  const app = web(); await role('ann', 'admin'); await t.admin('update users set operator = true where id = $1', [co.users[0]]); const ann = await client(app, 'ann@example.com'), eve = await client(app, 'eve@example.com'); await t.admin("insert into user_totp (user_id, secret, confirmed) values ($1,'x',true) on conflict (user_id) do update set confirmed = true", [co.users[0]]) // signed in before, so no code is asked
+  assert.equal((await eve.get('/api/owner/system')).statusCode, 403); assert.notEqual((await ann.get('/api/admin/system')).statusCode, 200, 'not for company admins any more'); const s = (await ann.get('/api/owner/system')).json(); assert.ok(s.checks?.length, JSON.stringify(s)); assert.ok(s.checks.length && s.server.version && s.server.node)
+  await ann.patch('/api/owner/companies/' + other.id, { maxCalls: 4, maxSpend: 5, maxAi: 1, ownNumbers: false }); const j = (await ann.get('/api/owner/journal')).json(); assert.equal(j[0].company, 'B'); assert.equal(j[0].operator, 'ann@example.com'); assert.equal(j[0].detail.by, undefined)
+  await t.admin('delete from user_totp'); await t.admin('update users set operator = false'); await role('ann', 'agent'); await app.close()
 })
