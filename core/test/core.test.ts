@@ -27,6 +27,7 @@ import Stripe from 'stripe'
 import { claude, grade, insightNext, question, Unavailable, Unusable, type Answer, type Job } from '../src/insight.ts'
 import { dialogue, hideNumbers, transcribeNext, type Hear } from '../src/transcribe.ts'
 import { mailer, MemoryMailer } from '../src/mail.ts'
+import { billableMinutes } from '../src/billing/minutes.ts'
 import { FakeEsl, FakePayments, fakeSpeak, testDb, until, wait } from './helpers.ts'
 import { createFromCheckout, ipKey } from '../src/billing/signup.ts'
 
@@ -652,6 +653,17 @@ test('usage: days of the company clock, people, departments and money add up', a
   const add = (dir: string, user: string | null, start: string, secs: number, cost: number) => t.admin(`insert into calls (tenant_id, direction, customer, line, carrier, status, user_id, department_id, started_at, answered_at, ended_at, cost_estimate) values ($1,$2,$3,$4,'bulkvs','answered',$5,$6,$7,$7,$7::timestamptz + make_interval(secs => $8),$9)`, [co.id, dir, CUSTOMER, LINE, user, co.dept, start, secs, cost])
   await add('out', co.users[0], '2025-03-02T03:30:00Z', 61, .008); await add('in', co.users[0], '2025-03-02T15:00:00Z', 30, .0012); await add('in', null, '2025-03-03T15:00:00Z', 10, .0012); const r = (await get(ann, '2025-03-01', '2025-03-02')).json(); assert.deepEqual(r.days.map((d: any) => [d.key, d.out, d.outMinutes, d.in, d.inMinutes]).sort(), [['2025-03-01', 1, 2, 0, 0], ['2025-03-02', 0, 0, 1, 1]]); assert.equal(r.people.length, 1); assert.ok(Math.abs(r.people[0].cost - .0092) < 1e-9); assert.equal(r.departments[0].key, 'Sales'); assert.equal((await get(ann, '2025-03-03', '2025-03-03')).json().people[0].key, null)
   assert.equal((await get(eve, '2025-03-01', '2025-03-03')).json().days.length, 0); for (const [a, b] of [['2025-03-02', '2025-03-01'], ['2023-01-01', '2025-01-01'], ['2025-02-30', '2025-03-01']]) assert.equal((await get(ann, a, b)).statusCode, 400, a); await role('ann', 'agent'); assert.equal((await get(ann, '2025-03-01', '2025-03-03')).statusCode, 403); await t.admin("delete from calls where started_at < '2025-04-01'"); await role('eve', 'agent'); await app.close()
+})
+test('billable minutes: the rule of the usage screen, unanswered calls are free, only done transcripts are AI', async () => {
+  const app = web(); await role('ann', 'admin'); const ann = await client(app, 'ann@example.com'), tag = new Date('2025-02-10T15:00:00Z')
+  const add = (dir: string, answered: boolean, secs: number) => t.admin(`insert into calls (tenant_id, direction, customer, line, carrier, status, user_id, started_at, answered_at, ended_at) values ($1,$2,$3,$4,'bulkvs','answered',$5,$6, case when $7 then $6::timestamptz end, $6::timestamptz + make_interval(secs => $8)) returning id`, [co.id, dir, CUSTOMER, LINE, co.users[0], tag, answered, secs]).then(r => r[0].id as string)
+  const a = await add('out', true, 61); await add('in', true, 10); await add('out', false, 300); await t.admin("insert into recordings (call_id, tenant_id, kind, path) values ($1,$2,'call','none.wav')", [a, co.id]); await t.admin("update transcripts set status = 'done' where call_id = $1", [a])
+  const from = new Date(tag.getTime() - 864e5), to = new Date(tag.getTime() + 864e5), mins = () => t.db.tenant(co.id, q => billableMinutes(q, from, to))
+  assert.deepEqual(await mins(), { talk: 3, ai: 2 }); await t.admin("update transcripts set status = 'failed' where call_id = $1", [a]); assert.deepEqual(await mins(), { talk: 3, ai: 0 })
+  assert.deepEqual(await t.db.tenant(other.id, q => billableMinutes(q, from, to)), { talk: 0, ai: 0 }, 'only this company')
+  assert.equal((await ann.get('/api/admin/usage?period=billing')).json().code, 'no-plan'); assert.equal((await ann.get('/api/admin/usage?period=billing')).statusCode, 400)
+  await t.admin('update tenants set period_start = $2, period_end = $3 where id = $1', [co.id, from, to]); const ur = await ann.get("/api/admin/usage?period=billing"), u = ur.json(), sum = (k: string) => u.days.reduce((n: number, d: any) => n + d[k], 0); assert.equal(sum('inMinutes') + sum('outMinutes'), 3); assert.equal(u.days.reduce((n: number, d: any) => n + d.out, 0), 2)
+  await t.admin('update tenants set period_start = null, period_end = null'); await t.admin('delete from recordings where call_id = $1', [a]); await t.admin('delete from calls where started_at < \'2025-04-01\''); await role('ann', 'agent'); await app.close()
 })
 test('people from a list: good lines get a link each, bad ones a reason', async () => {
   const app = web(); await role('ann', 'admin'); const ann = await client(app, 'ann@example.com'), p = (name: string, email: string, r = '', department = '') => ({ name, email, role: r, department })
