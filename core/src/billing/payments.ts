@@ -14,7 +14,9 @@ export interface Payments {
   syncPlan(p: PlanRow): Promise<{ product: string; seatPrice: string; numberPrice: string }>
   /** Returns the Checkout URL; `ref` goes to client_reference_id. */
   checkout(o: { customerEmail: string; customer?: string; plan: PlanRow; seats: number; numbers: number; trialDays: number; ref: string; successUrl: string; cancelUrl: string; metadata?: Record<string, string> }): Promise<string>
-  portal(customer: string, returnUrl: string): Promise<string>
+  /** The portal settings we allow: the card and past invoices only. Made once in Stripe, found again by its metadata. */
+  portalConfiguration(): Promise<string>
+  portal(customer: string, returnUrl: string, configuration: string): Promise<string>
   /** With proration. */
   setQuantities(subscription: string, seats: number, numbers: number): Promise<void>
   /** Without proration, so the new prices count from the next period. */
@@ -40,6 +42,10 @@ export interface Payments {
   event(raw: Buffer, signature: string): StripeEvent
 }
 
+/** Stripe said no for certain (a bad request, a declined card, a wrong key): nothing happened, so it may be asked again freely.
+ * A lost connection, a 5xx, a rate limit or a request still running may have gone through. */
+export const refusedByStripe = (e: unknown) => { const x = e as { type?: string; statusCode?: number }; return x?.type === 'StripeInvalidRequestError' || x?.type === 'StripeCardError' || (!!x?.statusCode && x.statusCode >= 400 && x.statusCode < 500 && x.statusCode !== 409 && x.statusCode !== 429) }
+const PORTAL = 'card-and-invoices-v1'
 type Kind = 'seat' | 'number'
 const kind = (i: Stripe.SubscriptionItem) => i.price.metadata.kind as Kind | undefined
 const prices = (p: PlanRow) => { if (!p.stripe_seat_price || !p.stripe_number_price) throw new Error(`Plan ${p.name} is not in Stripe yet.`); return { seat: p.stripe_seat_price, number: p.stripe_number_price } }
@@ -54,6 +60,7 @@ export function stripePayments(secret: string, webhookSecret: string, host?: { h
   /** The newest number price of a product, for a subscription that started without numbers. */
   async function numberPrice(product: string) { return (await stripe.prices.list({ product, active: true, limit: 100 })).data.filter(p => p.metadata.kind === 'number').sort((a, b) => b.created - a.created)[0]?.id }
   const items = async (subscription: string) => (await stripe.subscriptions.retrieve(subscription)).items.data
+  let portalId: Promise<string> | undefined
   return {
     async syncPlan(p) {
       const product = p.stripe_product ? (await stripe.products.update(p.stripe_product, { name: p.name })).id : (await stripe.products.create({ name: p.name, metadata: { plan: p.id } })).id
@@ -67,7 +74,18 @@ export function stripePayments(secret: string, webhookSecret: string, host?: { h
       })
       if (!s.url) throw new Error('Stripe gave no Checkout address.'); return s.url
     },
-    async portal(customer, returnUrl) { return (await stripe.billingPortal.sessions.create({ customer, return_url: returnUrl })).url },
+    portalConfiguration() {
+      portalId ??= (async () => {
+        const found = (await stripe.billingPortal.configurations.list({ active: true, limit: 100 })).data.find(c => c.metadata?.switchyard === PORTAL)
+        if (found) return found.id
+        // Plans and cancelling go through our own screen, so the owner alone can change them and the newcomer rules hold.
+        return (await stripe.billingPortal.configurations.create({ metadata: { switchyard: PORTAL }, features: {
+          payment_method_update: { enabled: true }, invoice_history: { enabled: true }, customer_update: { enabled: false }, subscription_cancel: { enabled: false }, subscription_update: { enabled: false },
+        } }, { idempotencyKey: 'portal:' + PORTAL })).id
+      })().catch(e => { portalId = undefined; throw e })
+      return portalId
+    },
+    async portal(customer, returnUrl, configuration) { return (await stripe.billingPortal.sessions.create({ customer, return_url: returnUrl, configuration })).url },
     async setQuantities(subscription, seats, numbers) {
       const all = await items(subscription), seat = all.find(i => kind(i) !== 'number'), num = all.find(i => kind(i) === 'number'), change: Stripe.SubscriptionUpdateParams.Item[] = []
       if (seat) change.push({ id: seat.id, quantity: seats })

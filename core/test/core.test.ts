@@ -29,6 +29,7 @@ import { dialogue, hideNumbers, transcribeNext, type Hear } from '../src/transcr
 import { mailer, MemoryMailer } from '../src/mail.ts'
 import { billableMinutes } from '../src/billing/minutes.ts'
 import { FakeEsl, FakePayments, fakeSpeak, testDb, until, wait } from './helpers.ts'
+import { refusedByStripe, stripePayments } from '../src/billing/payments.ts'
 import { createFromCheckout, ipKey } from '../src/billing/signup.ts'
 import { billingClock } from '../src/billing/clock.ts'
 
@@ -1065,7 +1066,12 @@ test('billing routes: admins see the bill, only the owner changes the plan; the 
   await role('ann', 'admin'); await role('bob', 'admin'); await role('eve', 'agent'); await t.admin('update users set owner = false'); await t.admin('update users set owner = true where id = $1', [co.users[0]])
   await t.admin('update users set operator = true where id = $1', [other.users[0]]); const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com'), op = await client(app, 'eve@example.com'), op2 = await client(off, 'ann@example.com')
   await t.admin("insert into user_totp (user_id, secret, confirmed) values ($1,'x',true) on conflict (user_id) do update set confirmed = true", [other.users[0]]) // signed in before, so no code is asked
-  const url = `/api/owner/companies/${co.id}`
+  const url = `/api/owner/companies/${co.id}`, stripe = new Stripe('sk_test_offline')
+  const send = (type: string, object: object) => { const b = JSON.stringify({ id: 'evt_' + randomUUID(), object: 'event', type, created: Math.floor(Date.now() / 1000), data: { object } }); return app.inject({ method: 'POST', url: '/stripe/webhook', payload: b, headers: { 'content-type': 'application/json', 'stripe-signature': stripe.webhooks.generateTestHeaderString({ payload: b, secret: pay.webhookSecret }) } }) }
+  const session = (id: string, o: object) => ({ id, object: 'checkout.session', mode: 'subscription', status: 'complete', client_reference_id: 'tenant:' + co.id, customer: 'cus_a', ...o })
+  const invoice = (id: string, o: object) => ({ id, object: 'invoice', customer: 'cus_a', parent: { type: 'subscription_details', subscription_details: { subscription: 'sub_a' } }, ...o })
+  const cycle = (id: string) => invoice(id, { status: 'draft', billing_reason: 'subscription_cycle', period_start: Math.floor(Date.parse('2031-01-01T00:00:00Z') / 1000), period_end: Math.floor(Date.parse('2031-02-01T00:00:00Z') / 1000), subtotal: 9000,
+    lines: { object: 'list', has_more: false, data: [{ id: 'il_' + id, object: 'line_item', quantity: 3, pricing: { type: 'price_details', price_details: { price: 'price_seat_p' } }, parent: { type: 'subscription_item_details', subscription_item_details: { proration: false, subscription_item: 'si_1' } } }] } })
 
   // Who may look and change.
   assert.equal((await op.get('/api/billing')).statusCode, 403, 'agents do not see the bill, operators of another company neither')
@@ -1075,7 +1081,9 @@ test('billing routes: admins see the bill, only the owner changes the plan; the 
   r = await ann.post('/api/billing/plan', { planId: plus.id }); assert.equal(r.statusCode, 409, 'a company without a plan does not choose one itself'); assert.equal(pay.calls.length, 0)
 
   // The operator gives the company a plan: a mail, nothing charged, calls go on.
-  assert.equal((await op.post(`${url}/plan`, { planId: randomUUID() })).statusCode, 404)
+  const [old] = await t.admin("insert into plans (name, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, stripe_product, stripe_seat_price, stripe_number_price, archived_at) values ('Old', 1, 1, 1, 1, 'prod_o', 'price_seat_o', 'price_num_o', now()) returning *")
+  for (const id of [randomUUID(), old.id]) { assert.equal((await op.post(`${url}/plan`, { planId: id })).statusCode, 400, 'unknown or archived'); await assert.rejects(t.db.system('select desk_set_plan($1,$2,$3,$4)', [other.users[0], co.id, id, false]), /not found/) }
+  await assert.rejects(t.db.tenant(co.id, q => q('select billing_set_plan($1,$2,$3)', [co.users[0], randomUUID(), false])), /not for sale/); assert.equal((await tenant()).plan_id, null, 'never set to nothing by mistake')
   r = await op.post(`${url}/plan`, { planId: plan.id }); assert.equal(r.statusCode, 200, r.body); let a = await tenant()
   assert.deepEqual([a.plan_id, a.billing_state, a.stripe_subscription, a.billing_hold, a.max_people], [plan.id, 'none', null, false, null]); assert.equal(pay.calls.length, 0, 'nothing charged')
   assert.deepEqual(mail.sent.map(m => m.to), ['ann@example.com']); assert.match(mail.sent[0].subject, /Add a card/); assert.ok(mail.sent[0].text.includes(ORIGIN + '/app.html#/billing'), mail.sent[0].text)
@@ -1090,9 +1098,11 @@ test('billing routes: admins see the bill, only the owner changes the plan; the 
   const want = (await t.admin('select (select count(*)::int from users where tenant_id = $1 and active) seats, greatest(0, (select count(*)::int from numbers where tenant_id = $1 and active) - 5) numbers', [co.id]))[0], [o] = pay.of('checkout')[0] as any[]
   assert.deepEqual([o.ref, o.seats, o.numbers, o.trialDays, o.customerEmail, o.plan.id, o.customer], ['tenant:' + co.id, 2, want.numbers, 30, 'ann@example.com', plan.id, undefined]); assert.equal(o.successUrl, ORIGIN + '/app.html#/billing')
   assert.equal((await op2.post('/api/billing/card')).statusCode, 503, 'without Stripe')
-  await t.admin("update tenants set stripe_customer = 'cus_a', stripe_subscription = 'sub_a', billing_state = 'active', period_start = '2031-01-01T00:00:00Z', period_end = '2031-02-01T00:00:00Z' where id = $1", [co.id]) // the webhook took the card
+  assert.equal((await send('checkout.session.completed', session('cs_a', { payment_status: 'no_payment_required', subscription: 'sub_a' }))).statusCode, 200); a = await tenant()
+  assert.deepEqual([a.stripe_subscription, a.billing_state, a.trial_days, a.had_subscription], ['sub_a', 'trial', null, true], 'the trial the operator gave is used up')
+  await t.admin("update tenants set billing_state = 'active', period_start = '2031-01-01T00:00:00Z', period_end = '2031-02-01T00:00:00Z' where id = $1", [co.id]) // the trial is over
   assert.equal((await bob.post('/api/billing/card')).statusCode, 409, 'one subscription per company'); assert.equal(pay.of('checkout').length, 1)
-  r = await bob.post('/api/billing/portal'); assert.equal(r.statusCode, 200); assert.equal(r.json().url, 'https://portal.test/cus_a'); assert.deepEqual(pay.of('portal')[0], ['cus_a', ORIGIN + '/app.html#/billing'])
+  r = await bob.post('/api/billing/portal'); assert.equal(r.statusCode, 200); assert.equal(r.json().url, 'https://portal.test/cus_a'); assert.deepEqual(pay.of('portal')[0], ['cus_a', ORIGIN + '/app.html#/billing', 'bpc_cards'], 'only the card and invoices: no cancelling or plan changes in Stripe')
 
   // 3 people at $20 with 1000 minutes each, 3100 minutes used, 100 over at 2¢.
   const cal = (await t.admin("insert into users (tenant_id, email, name, password_hash) values ($1, 'cal@example.com', 'Cal', 'x') returning id", [co.id]))[0].id
@@ -1103,13 +1113,17 @@ test('billing routes: admins see the bill, only the owner changes the plan; the 
   // The owner moves to another public plan from the next month, or leaves at the end of this one.
   assert.equal((await ann.post('/api/billing/plan', { planId: hidden.id })).statusCode, 400, 'only plans for sale')
   r = await ann.post('/api/billing/plan', { planId: plus.id }); assert.equal(r.statusCode, 200, r.body); assert.deepEqual(pay.of('moveToPrices').map(c => [c[0], (c[1] as any).id]), [['sub_a', plus.id]])
-  a = await tenant(); assert.deepEqual([a.plan_id, a.sub_seat_price, a.sub_number_price], [plus.id, 'price_seat_p', 'price_num_p'])
+  a = await tenant(); assert.deepEqual([a.plan_id, a.pending_plan_id, a.sub_seat_price, a.sub_number_price], [plan.id, plus.id, 'price_seat_p', 'price_num_p'], 'the month already running stays on its plan')
+  r = await bob.get('/api/billing'); assert.deepEqual([r.json().plan.name, r.json().nextPlan?.name, r.json().expectedCents], ['Crew', 'Crew plus', 6200])
+  // The month that ended is billed on its own plan: 3 seats hold 3000 minutes, 100 over at 2¢. The next one on the new plan: 6000 minutes, nothing over.
+  assert.equal((await send('invoice.created', cycle('in_jan'))).statusCode, 200); assert.deepEqual(pay.of('addLine').map(c => [(c[0] as any).key, (c[0] as any).cents]), [['in_jan:overage', 200]])
+  a = await tenant(); assert.deepEqual([a.plan_id, a.pending_plan_id], [plus.id, null]); await send('invoice.created', cycle('in_feb')); assert.equal(pay.of('addLine').length, 1)
   r = await ann.post('/api/billing/cancel'); assert.equal(r.statusCode, 200, r.body); assert.deepEqual(pay.of('cancelAtEnd'), [['sub_a']]); assert.equal(new Date(r.json().until).toISOString(), '2031-02-01T00:00:00.000Z')
   assert.equal((await op2.post('/api/billing/plan', { planId: plan.id })).statusCode, 503)
 
   // The operator moves a subscribed company without a new Checkout, and gives a longer trial in Stripe.
   r = await op.post(`${url}/plan`, { planId: hidden.id }); assert.equal(r.statusCode, 200, r.body); assert.deepEqual(pay.of('moveToPrices').at(-1)!.map((x: any) => x.id ?? x), ['sub_a', hidden.id]); assert.equal(pay.of('checkout').length, 1)
-  assert.equal((await tenant()).sub_seat_price, 'price_seat_s')
+  a = await tenant(); assert.deepEqual([a.plan_id, a.pending_plan_id, a.sub_seat_price], [plus.id, hidden.id, 'price_seat_s'])
   r = await op.post(`${url}/trial`, { days: 10 }); assert.equal(r.statusCode, 200, r.body); const [sub, until] = pay.of('trialUntil')[0] as [string, Date]; assert.equal(sub, 'sub_a'); assert.ok(Math.abs(until.getTime() - Date.now() - 10 * 86400_000) < 60_000)
 
   // Discounts and refunds happen once per request, whatever the clicks.
@@ -1117,30 +1131,66 @@ test('billing routes: admins see the bill, only the owner changes the plan; the 
   for (let i = 0; i < 2; i++) { r = await op.post(`${url}/discount`, { percent: 20, months: 3, requestId: k1 }); assert.equal(r.statusCode, 200, r.body) }
   assert.deepEqual(pay.of('coupon'), [['sub_a', 20, 3, k1]]); assert.equal((await op.post(`${url}/discount`, { percent: 30, months: 3, requestId: k1 })).statusCode, 409, 'the same id for something else')
   r = await op.post(`${url}/refund`, { cents: 500, requestId: randomUUID() }); assert.equal(r.statusCode, 409, 'nothing paid yet')
-  const stripe = new Stripe('sk_test_offline'), paid = JSON.stringify({ id: 'evt_paid_a', object: 'event', type: 'invoice.paid', created: Math.floor(Date.now() / 1000), data: { object: { id: 'in_a', object: 'invoice', status: 'paid', customer: 'cus_a', amount_paid: 2600, parent: { type: 'subscription_details', subscription_details: { subscription: 'sub_a' } } } } })
-  assert.equal((await app.inject({ method: 'POST', url: '/stripe/webhook', payload: paid, headers: { 'content-type': 'application/json', 'stripe-signature': stripe.webhooks.generateTestHeaderString({ payload: paid, secret: pay.webhookSecret }) } })).statusCode, 200)
-  pay.payments.in_a = 'pi_a'; const k2 = randomUUID(), k3 = randomUUID()
+  assert.equal((await send('invoice.paid', invoice('in_a', { status: 'paid', amount_paid: 2600 }))).statusCode, 200)
+  pay.payments.in_a = 'pi_a'; const k2 = randomUUID(), k3 = randomUUID(), k4 = randomUUID()
   assert.equal((await op.post(`${url}/refund`, { cents: 2601, requestId: randomUUID() })).statusCode, 400, 'more than was paid')
   for (let i = 0; i < 2; i++) assert.equal((await op.post(`${url}/refund`, { cents: 1000, requestId: k2 })).statusCode, 200)
   assert.equal((await op.post(`${url}/refund`, { cents: 1601, requestId: randomUUID() })).statusCode, 400, 'only 1600 is left')
-  pay.failing.add('refund'); assert.equal((await op.post(`${url}/refund`, { cents: 1600, requestId: k3 })).statusCode, 502); assert.equal((await op.post(`${url}/refund`, { cents: 1600, requestId: k3 })).statusCode, 200, 'a failed one can be tried again')
-  assert.deepEqual(pay.of('refund'), [['pi_a', 1000, 'refund:' + k2], ['pi_a', 1600, 'refund:' + k3], ['pi_a', 1600, 'refund:' + k3]])
-  const journal = (await op.get('/api/owner/journal')).json(); assert.equal(journal.filter((j: any) => j.action === 'refunded').length, 2); assert.equal(journal.filter((j: any) => j.action === 'discount_given').length, 1)
+  pay.refusing.add('refund'); assert.equal((await op.post(`${url}/refund`, { cents: 600, requestId: k4 })).statusCode, 502); assert.equal((await op.post(`${url}/refund`, { cents: 600, requestId: k4 })).statusCode, 200, 'refused for certain: it can be asked again at once')
+  pay.failing.add('refund'); r = await op.post(`${url}/refund`, { cents: 1000, requestId: k3 }); assert.equal(r.statusCode, 502); assert.equal(r.json().code, 'stripe-unsure')
+  r = await op.post(`${url}/refund`, { cents: 1000, requestId: k3 }); assert.equal(r.statusCode, 409, 'the answer was lost, so it may have gone through'); assert.equal(r.json().code, 'busy')
+  assert.equal((await op.post(`${url}/refund`, { cents: 1, requestId: randomUUID() })).statusCode, 400, 'the lost one still counts against what is left')
+  await t.admin("update billing_requests set at = now() - interval '6 minutes' where id = $1", [k3]); assert.equal((await op.post(`${url}/refund`, { cents: 1000, requestId: k3 })).statusCode, 200, 'later, with the same Stripe key')
+  assert.deepEqual(pay.of('refund'), [['pi_a', 1000, 'refund:' + k2], ['pi_a', 600, 'refund:' + k4], ['pi_a', 600, 'refund:' + k4], ['pi_a', 1000, 'refund:' + k3], ['pi_a', 1000, 'refund:' + k3]])
+  const journal = (await op.get('/api/owner/journal')).json(); assert.equal(journal.filter((j: any) => j.action === 'refunded').length, 3); assert.equal(journal.filter((j: any) => j.action === 'discount_given').length, 1)
 
   // Graduation by hand, even after a dispute.
   await t.admin("update tenants set new_until = now() + interval '5 days', calls_ceiling = 2, max_calls = 2, spend_ceiling = 5, max_spend_per_day = 5, ai_ceiling = 0, ai_max_per_day = 0, max_people = 3, max_numbers = 1 where id = $1", [co.id])
   await t.admin("insert into audit_log (tenant_id, action, detail) values ($1, 'dispute', '{\"by\":\"stripe\"}')", [co.id])
   r = await op.post(`${url}/graduate`); assert.equal(r.statusCode, 200, r.body); a = await tenant(); assert.deepEqual([a.calls_ceiling, a.max_calls, Number(a.spend_ceiling), a.max_people, a.max_numbers, a.new_until], [5, 5, 10, null, null, null])
 
+  // The subscription ends: unpaid from then on. Outgoing calls stop at once, the clock pauses 30 days later; a final invoice lifts nothing, a new paid card does, without a second trial.
+  assert.equal((await send('customer.subscription.deleted', { id: 'sub_a', object: 'subscription', customer: 'cus_a', status: 'canceled', items: { object: 'list', data: [] } })).statusCode, 200); a = await tenant()
+  assert.deepEqual([a.billing_state, a.billing_hold, a.plan_id, a.pending_plan_id], ['cancelled', true, hidden.id, null], 'the plan chosen for the next month takes over'); assert.ok(Math.abs(new Date(a.failed_at).getTime() - Date.now()) < 60_000)
+  await assert.rejects(calls.dial(me(), CUSTOMER, why), refused('disabled'))
+  await send('invoice.paid', invoice('in_last', { status: 'paid', amount_paid: 900 })); assert.equal((await tenant()).billing_hold, true, 'the last invoice of the ended subscription lifts nothing')
+  assert.equal((await billingClock(t.db, null, mail, new Date(Date.now() + 29 * 86400_000))).suspended, 0); assert.equal((await billingClock(t.db, null, mail, new Date(Date.now() + 31 * 86400_000))).suspended, 1); assert.equal((await tenant()).billing_suspended, true)
+  r = await bob.get('/api/billing'); assert.equal(r.statusCode, 200, 'an admin gets in to pay'); assert.equal(r.json().hasCard, false)
+  r = await bob.post('/api/billing/card'); assert.equal(r.statusCode, 200, r.body); assert.equal((pay.of('checkout').at(-1)![0] as any).trialDays, 0, 'the free trial is given once')
+  await send('checkout.session.completed', session('cs_a2', { payment_status: 'paid', subscription: 'sub_a2' })); a = await tenant()
+  assert.deepEqual([a.stripe_subscription, a.billing_state, a.billing_hold, a.billing_suspended, a.suspended_at, a.failed_at], ['sub_a2', 'active', false, false, null, null]); await calls.dial({ id: co.users[1], tenantId: co.id }, '+13055550124', why)
+
   // Back to free: the subscription ends at once, nothing holds or limits the company any more.
   await t.admin("update tenants set billing_state = 'past_due', failed_at = now() - interval '31 days', billing_hold = true, billing_suspended = true, suspended_at = now(), new_until = now() + interval '5 days', calls_ceiling = 2, max_calls = 2, max_people = 3, max_numbers = 1 where id = $1", [co.id])
-  r = await op.post(`${url}/plan`, { planId: null }); assert.equal(r.statusCode, 200, r.body); assert.deepEqual(pay.of('cancelNow'), [['sub_a']]); assert.equal(pay.of('refund').length, 3, 'no refund'); a = await tenant()
+  r = await op.post(`${url}/plan`, { planId: null }); assert.equal(r.statusCode, 200, r.body); assert.deepEqual(pay.of('cancelNow'), [['sub_a2']]); assert.equal(pay.of('refund').length, 5, 'no refund'); a = await tenant()
   assert.deepEqual([a.plan_id, a.billing_state, a.stripe_subscription, a.billing_hold, a.billing_suspended, a.suspended_at, a.failed_at, a.new_until, a.max_people, a.max_numbers, a.calls_ceiling], [null, 'none', null, false, false, null, null, null, null, null, 5])
   assert.equal((await op.post(`${url}/trial`, { days: 5 })).statusCode, 409, 'no plan, no trial'); assert.equal((await op.post(`${url}/discount`, { percent: 10, months: 1, requestId: randomUUID() })).statusCode, 409, 'no subscription to discount')
   await t.admin("update tenants set plan_id = $2, stripe_subscription = 'sub_c', billing_state = 'cancelled', suspended_at = now() where id = $1", [co.id, plan.id]); assert.equal((await op.post(`${url}/plan`, { planId: null })).statusCode, 200)
   a = await tenant(); assert.equal(pay.of('cancelNow').length, 1, 'a cancelled subscription is not cancelled again'); assert.ok(a.suspended_at, 'a pause by the operator stays')
 
-  await t.admin('delete from calls where id = any($1)', [ids]); await t.admin('delete from users where id = $1', [cal]); await t.admin('update users set active = true where id = any($1)', [extra]); await t.admin('delete from billing_requests'); await t.admin("delete from audit_log where tenant_id = $1 and action = 'dispute'", [co.id])
-  await t.admin("update tenants set plan_id = null, stripe_customer = null, stripe_subscription = null, sub_seat_price = null, sub_number_price = null, billing_state = 'none', suspended_at = null, period_start = null, period_end = null, trial_days = null, paid_invoice = null, paid_cents = null, paid_at = null where id = $1", [co.id])
+  await t.admin('delete from calls where id = any($1)', [ids]); await t.admin('delete from users where id = $1', [cal]); await t.admin('update users set active = true where id = any($1)', [extra]); await t.admin('delete from billing_requests'); await t.admin("delete from audit_log where tenant_id = $1 and action in ('dispute', 'subscription_ended')", [co.id])
+  await t.admin("update tenants set plan_id = null, stripe_customer = null, stripe_subscription = null, sub_seat_price = null, sub_number_price = null, billing_state = 'none', suspended_at = null, period_start = null, period_end = null, trial_days = null, paid_invoice = null, paid_cents = null, paid_at = null, pending_plan_id = null, had_subscription = false, failed_at = null, billing_hold = false, billing_suspended = false where id = $1", [co.id])
   await t.admin('delete from plans'); await t.admin('delete from user_totp'); await t.admin('update users set operator = false, owner = false'); for (const w of ['ann', 'bob', 'eve']) await role(w, 'agent'); await app.close(); await off.close()
+})
+test('Stripe adapter: the portal only offers the card and invoices, made once and found again; only a certain refusal counts as nothing done', async () => {
+  const seen: { method: string; path: string; body: string }[] = [], configs: any[] = []
+  const server = createServer((req, res) => { let body = ''; req.on('data', c => body += c); req.on('end', () => {
+    const path = req.url!.split('?')[0]; seen.push({ method: req.method!, path, body: decodeURIComponent(body) }); res.setHeader('content-type', 'application/json'); res.setHeader('stripe-should-retry', 'false')
+    if (path === '/v1/billing_portal/configurations' && req.method === 'GET') return res.end(JSON.stringify({ object: 'list', has_more: false, data: configs }))
+    if (path === '/v1/billing_portal/configurations') { const c = { id: 'bpc_' + (configs.length + 1), object: 'billing_portal.configuration', active: true, metadata: { switchyard: 'card-and-invoices-v1' } }; configs.push(c); return res.end(JSON.stringify(c)) }
+    if (path === '/v1/billing_portal/sessions') return res.end(JSON.stringify({ id: 'bps_1', object: 'billing_portal.session', url: 'https://portal.test/s' }))
+    if (path === '/v1/refunds') { res.statusCode = body.includes('charge=ch_bad') ? 400 : 500; return res.end(JSON.stringify({ error: { type: res.statusCode === 400 ? 'invalid_request_error' : 'api_error', message: 'no' } })) }
+    res.statusCode = 404; res.end('{}')
+  }) })
+  await new Promise<void>(ok => server.listen(0, '127.0.0.1', ok)); const port = (server.address() as net.AddressInfo).port, host = { host: '127.0.0.1', port, protocol: 'http' as const }
+  try {
+    const a = stripePayments('sk_test_offline', 'whsec_x', host), id = await a.portalConfiguration(); assert.equal(id, 'bpc_1'); assert.equal(await a.portalConfiguration(), 'bpc_1')
+    const made = seen.filter(x => x.method === 'POST' && x.path === '/v1/billing_portal/configurations'); assert.equal(made.length, 1, 'made once')
+    for (const f of ['features[payment_method_update][enabled]=true', 'features[invoice_history][enabled]=true', 'features[subscription_cancel][enabled]=false', 'features[subscription_update][enabled]=false', 'features[customer_update][enabled]=false']) assert.ok(made[0].body.includes(f), f)
+    await a.portal('cus_1', 'https://phone.test/app.html#/billing', id); assert.match(seen.at(-1)!.body, /configuration=bpc_1/)
+    assert.equal(await stripePayments('sk_test_offline', 'whsec_x', host).portalConfiguration(), 'bpc_1', 'another process finds it by its metadata'); assert.equal(seen.filter(x => x.method === 'POST' && x.path === '/v1/billing_portal/configurations').length, 1)
+    const fail = async (charge: string) => { try { await a.refund(charge, 100, 'refund:k'); return null } catch (e) { return e } }
+    assert.equal(refusedByStripe(await fail('ch_bad')), true, 'a bad request did nothing'); assert.equal(refusedByStripe(await fail('ch_ok')), false, 'a 5xx may have gone through')
+    assert.equal(refusedByStripe(new Error('socket hang up')), false); assert.equal(refusedByStripe({ type: 'StripeIdempotencyError', statusCode: 409 }), false); assert.equal(refusedByStripe({ type: 'StripeCardError', statusCode: 402 }), true)
+  } finally { server.close() }
 })

@@ -4,7 +4,7 @@ import type { Db, Query } from '../db.ts'
 import type { Mailer } from '../mail.ts'
 import { operatorOnly } from '../owner.ts'
 import { billableMinutes } from './minutes.ts'
-import type { Payments, PlanRow } from './payments.ts'
+import { refusedByStripe, type Payments, type PlanRow } from './payments.ts'
 
 const uuid = { type: 'string', format: 'uuid' }, idParams = { type: 'object', properties: { id: uuid } }
 const body = (properties: object) => ({ type: 'object', additionalProperties: false, required: Object.keys(properties), properties })
@@ -13,7 +13,7 @@ const dollars = (cents: number) => '$' + (cents / 100).toFixed(2)
 /** As on the invoice: minutes at a price in thousandths of a cent, rounded up to whole cents. */
 const centsUp = (minutes: number, centsPerMin: number) => Math.ceil(minutes * Math.round(centsPerMin * 1000) / 1000)
 
-interface Mine { plan: PlanRow | null; state: string; period_start: Date | null; period_end: Date | null; new_until: Date | null; failed_at: Date | null; customer: string | null; subscription: string | null; live: boolean; trial_days: number | null; people: number; numbers: number; owner_email: string | null }
+interface Mine { plan: PlanRow | null; next_plan: { id: string; name: string } | null; state: string; period_start: Date | null; period_end: Date | null; new_until: Date | null; failed_at: Date | null; customer: string | null; subscription: string | null; live: boolean; trial_days: number | null; people: number; numbers: number; owner_email: string | null }
 
 /** The bill a company sees, and the operator's billing controls. Stripe is the only thing that charges; we never hold money. */
 export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string; pay: Payments | null; mail: Mailer; reload(tenantId: string): void }) {
@@ -42,13 +42,13 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
       return {
         plan: p && { id: p.id, name: p.name, seatCents: p.seat_cents, minutesPerSeat: p.minutes_per_seat, overageCentsPerMin: Number(p.overage_cents_per_min), numberCents: p.number_cents, numbersIncluded: p.numbers_included, aiCentsPerMin: p.ai_cents_per_min === null ? null : Number(p.ai_cents_per_min), trialDays: p.trial_days },
         state: b.state, periodStart: b.period_start, periodEnd: b.period_end, people: b.people, seatCents: p?.seat_cents ?? 0, minutes: { used: used.talk, included }, expectedCents: expected,
-        newUntil: b.new_until, failedAt: b.failed_at, hasCard: b.live, owner: me,
+        newUntil: b.new_until, failedAt: b.failed_at, hasCard: b.live, owner: me, nextPlan: b.next_plan,
       }
     }))
     app.post('/api/billing/portal', async (req, reply) => {
       if (!o.pay) return reply.code(503).send(off)
       const b = await db.tenant(req.user!.tenantId, mine); if (!b.customer) return reply.code(409).send({ code: 'card', message: 'There is no card yet. Add a card first.' })
-      try { return { url: await o.pay.portal(b.customer, back) } } catch (e) { return stripeSays(reply, e) }
+      try { return { url: await o.pay.portal(b.customer, back, await o.pay.portalConfiguration()) } } catch (e) { return stripeSays(reply, e) }
     })
     // For a company the operator put on a plan. The webhook connects the subscription by this reference.
     app.post('/api/billing/card', async (req, reply) => {
@@ -94,7 +94,7 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
         await db.system('select desk_drop_plan($1,$2)', [by, id]); o.reload(id); return { ok: true }
       }
       const p = (await db.system('select * from desk_plans($1)', [by])).find(x => x.id === req.body.planId && !x.archived_at) as PlanRow | undefined
-      if (!p) return reply.code(404).send({ code: 'request', message: 'Plan not found.' })
+      if (!p) return reply.code(400).send({ code: 'plan', message: 'This plan does not exist or is archived.' })
       if (!p.stripe_seat_price || !p.stripe_number_price) return reply.code(409).send({ code: 'stripe', message: 'This plan is not in Stripe yet. Save it again first.' })
       // A subscription moves to the new prices from its next month; without one the company pays from the day it adds a card.
       if (c.live) { if (!o.pay) return reply.code(503).send(off); try { await o.pay.moveToPrices(c.subscription!, p) } catch (e) { return stripeSays(reply, e) } }
@@ -114,7 +114,9 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
       if (!(await db.system('select desk_graduate($1,$2) ok', [me(req), req.params.id]))[0].ok) return reply.code(404).send(missing); o.reload(req.params.id); return { ok: true }
     })
 
-    /** Takes the request; `run` talks to Stripe. A request done before answers ok again without repeating it. */
+    /** Takes the request; `run` talks to Stripe. A request done before answers ok again without repeating it.
+     * Only a certain refusal forgets the request. When the answer is lost it may have gone through: the request stays taken and can be sent again,
+     * with the same Stripe key, after 5 minutes. */
     async function once(by: string, id: string, key: string, kind: 'refund' | 'discount', detail: object, reply: FastifyReply, run: (r: { invoice: string | null; subscription: string | null }) => Promise<string | null>) {
       if (!o.pay) return reply.code(503).send(off)
       const r = (await db.system('select * from desk_request_take($1,$2,$3,$4,$5)', [by, id, key, kind, JSON.stringify(detail)]))[0] as { outcome: string; invoice: string | null; subscription: string | null }
@@ -128,7 +130,10 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
         case 'done': return { ok: true }
       }
       let refused: string | null
-      try { refused = await run(r) } catch (e) { await db.system('select desk_request_drop($1,$2)', [by, key]); return stripeSays(reply, e) }
+      try { refused = await run(r) } catch (e) {
+        if (refusedByStripe(e)) { await db.system('select desk_request_drop($1,$2)', [by, key]); return stripeSays(reply, e) }
+        console.error('billing to Stripe, answer lost:', (e as Error).message); return reply.code(502).send({ code: 'stripe-unsure', message: 'Stripe did not answer, so it may have gone through. Check in Stripe, or send the same request again in 5 minutes: it will not be done twice.' })
+      }
       if (refused) { await db.system('select desk_request_drop($1,$2)', [by, key]); return reply.code(409).send({ code: 'request', message: refused }) }
       await db.system('select desk_request_done($1,$2)', [by, key]); return { ok: true }
     }

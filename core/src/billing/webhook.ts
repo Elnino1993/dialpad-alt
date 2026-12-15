@@ -45,7 +45,7 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
       await db.system('select billing_refunded($1,$2,$3)', [null, s.metadata.signup, JSON.stringify({ email, subscription, refunded })])
       tell(email, 'Your second Switchyard payment was cancelled', `This email already has a Switchyard company, so we did not make another one. We cancelled the new subscription${refunded ? ' and refunded the payment. The refund reaches your card in 5 to 10 days' : '. Nothing was charged'}.\n\nSign in with this email to use your company.`)
     } else if (ref.startsWith('tenant:')) {
-      const tenant = ref.slice('tenant:'.length), r = UUID.test(tenant) ? (await db.system('select billing_card($1,$2,$3) r', [tenant, customer, subscription]))[0].r : 'duplicate'
+      const tenant = ref.slice('tenant:'.length), r = UUID.test(tenant) ? (await db.system('select billing_card($1,$2,$3,$4) r', [tenant, customer, subscription, s.payment_status === 'paid']))[0].r : 'duplicate'
       if (r !== 'duplicate') return
       const refunded = await undo(subscription, invoice)
       if (UUID.test(tenant)) await db.system('select billing_refunded($1,$2,$3)', [tenant, null, JSON.stringify({ email, subscription, refunded })])
@@ -74,6 +74,8 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
     await line(overCents, 'overage', `${over} minutes over the ${included} included`)
     await line(aiCents, 'ai', `${used.ai} minutes with AI`)
     await line(tax, 'tax', `Taxes and fees (${t.tax_bp / 100}%)`)
+    // The month that ended is billed on its plan; a plan chosen during it starts now.
+    await db.system('select billing_plan_due($1)', [t.tenant])
   }
 
   async function paid(e: Stripe.Event, i: Stripe.Invoice) {

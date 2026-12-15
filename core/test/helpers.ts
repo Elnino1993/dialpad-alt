@@ -83,11 +83,17 @@ export class FakePayments implements Payments {
   webhookSecret = 'whsec_test'
   /** Methods whose next call fails, as when Stripe is down. */
   failing = new Set<string>()
-  private note(method: string, ...args: unknown[]) { this.calls.push([method, args]); if (this.failing.delete(method)) throw new Error('Stripe is down.') }
+  /** Methods whose next call Stripe refuses outright, as with a bad request. */
+  refusing = new Set<string>()
+  private note(method: string, ...args: unknown[]) {
+    this.calls.push([method, args]); if (this.failing.delete(method)) throw new Error('Stripe is down.')
+    if (this.refusing.delete(method)) throw Object.assign(new Error('No such charge.'), { type: 'StripeInvalidRequestError', statusCode: 400 })
+  }
   of(method: string) { return this.calls.filter(c => c[0] === method).map(c => c[1]) }
   async syncPlan(p: PlanRow) { this.note('syncPlan', p); return { product: p.stripe_product ?? 'prod_' + p.id, seatPrice: `price_seat_${p.id}_${p.seat_cents}`, numberPrice: `price_number_${p.id}_${p.number_cents}` } }
   async checkout(o: Parameters<Payments['checkout']>[0]) { this.note('checkout', o); return 'https://checkout.test/' + o.ref }
-  async portal(customer: string, returnUrl: string) { this.note('portal', customer, returnUrl); return 'https://portal.test/' + customer }
+  async portalConfiguration() { this.note('portalConfiguration'); return 'bpc_cards' }
+  async portal(customer: string, returnUrl: string, configuration: string) { this.note('portal', customer, returnUrl, configuration); return 'https://portal.test/' + customer }
   async setQuantities(subscription: string, seats: number, numbers: number) { this.note('setQuantities', subscription, seats, numbers) }
   async moveToPrices(subscription: string, plan: PlanRow) { this.note('moveToPrices', subscription, plan) }
   async addLine(o: Parameters<Payments['addLine']>[0]) { this.note('addLine', o) }
