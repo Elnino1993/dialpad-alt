@@ -6,6 +6,7 @@ import { EslClient, inboundServer } from './esl.ts'
 import { build, buildDirectory } from './server.ts'
 import { deskDirectory, watchPhoneLogins } from './devices.ts'
 import { housekeeping } from './housekeeping.ts'
+import { mailer } from './mail.ts'
 import { withSounds } from './sounds.ts'
 import { lateTasks } from './tasks.ts'
 import { Vault } from './totp.ts'
@@ -20,6 +21,7 @@ const calls = new Calls(db, esl, { sipDomain: domain, soundsDir: env('SOUNDS_DIR
 const stale = (await db.system('select close_stale_calls() n'))[0].n
 if (stale) console.log(`${stale} unfinished calls closed after a restart`)
 const vault = new Vault(env('APP_SECRET'))
+const mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${domain}>`); void mail // used by the sign-up and billing routes next
 const web = build(db, calls, logins, { origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault })
 const dir = buildDirectory(logins, env('DIRECTORY_SECRET'), () => calls.status(), (tenantId, callId) => calls.emit('saved', tenantId, callId), (tenantId, contactId) => calls.emit('contact', tenantId, contactId), (user, asked) => deskDirectory(db, vault, domain, user, asked))
 const inbound = inboundServer(c => void calls.incoming(c).catch(e => console.error('incoming call:', e.message)))

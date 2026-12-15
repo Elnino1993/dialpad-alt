@@ -68,6 +68,7 @@ APP_SECRET=$APP_SECRET
 BACKUP_STATUS=$RUN/backup.json
 WATCH_STATE=$RUN/watch.json
 BAN_FILE=$RUN/ban.list
+MAIL_URL=log
 NODE_EXTRA_CA_CERTS=
 E
 sleep 4

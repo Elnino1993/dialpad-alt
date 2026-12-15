@@ -25,6 +25,7 @@ import { createServer } from 'node:http'
 import Anthropic from '@anthropic-ai/sdk'
 import { claude, grade, insightNext, question, Unavailable, Unusable, type Answer, type Job } from '../src/insight.ts'
 import { dialogue, hideNumbers, transcribeNext, type Hear } from '../src/transcribe.ts'
+import { mailer, MemoryMailer } from '../src/mail.ts'
 import { FakeEsl, fakeSpeak, testDb, until, wait } from './helpers.ts'
 
 const CUSTOMER = '+13055550123', LINE = '+19545550140', why = { overrideReason: 'test' }
@@ -792,4 +793,13 @@ test('newcomer caps: refuse the next person and number, never remove existing on
   await t.admin('update tenants set max_numbers = null, max_people = null where id = $1', [co.id]); assert.equal((await ann.post('/api/admin/numbers', n)).statusCode, 200); assert.equal((await op.post(`/api/owner/companies/${co.id}/numbers`, { number: '(954) 555-0167', carrier: 'bulkvs', pool: false })).statusCode, 200)
   assert.equal((await ann.post('/api/admin/people', { ...person, email: 'dee2@example.com' })).statusCode, 200, 'no cap: adding works as before')
   await t.admin('delete from user_totp'); await t.admin('update users set operator = false'); await t.admin('delete from numbers where e164 in ($1,$2)', ['+19545550166', '+19545550167']); await t.admin("delete from users where email in ('dee2@example.com')"); await t.admin('update tenants set can_add_numbers = false where id = $1', [co.id]); await app.close()
+})
+
+test('mail: log mailer prints, memory mailer keeps, other schemes are refused', async () => {
+  const lines: string[] = [], was = console.log
+  console.log = (...a: unknown[]) => { lines.push(a.join(' ')) }
+  try { await mailer('log', 'Switchyard <no-reply@phone.test>').send('a@b.c', 'Hello', 'Body text') } finally { console.log = was }
+  assert.equal(lines.length, 1); assert.ok(lines[0].startsWith('mail to a@b.c: Hello'))
+  assert.throws(() => mailer('ftp://x', 'x@y.z'), /Unsupported MAIL_URL/)
+  const m = new MemoryMailer(); await m.send('a@b.c', 'Hi', 'Text'); assert.deepEqual(m.sent, [{ to: 'a@b.c', subject: 'Hi', text: 'Text' }])
 })
