@@ -23,9 +23,12 @@ const calls = new Calls(db, esl, { sipDomain: domain, soundsDir: env('SOUNDS_DIR
 const stale = (await db.system('select close_stale_calls() n'))[0].n
 if (stale) console.log(`${stale} unfinished calls closed after a restart`)
 const vault = new Vault(env('APP_SECRET'))
-const mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${domain}>`)
 // Billing runs only where Stripe is set up.
 const pay = (() => { try { return paymentsFromEnv() } catch (e) { console.error((e as Error).message); process.exit(1) } })()
+// With payments on, sign-up links and payment warnings must reach people.
+if (!process.env.MAIL_URL && pay) { console.error('Missing MAIL_URL in the environment: with STRIPE_SECRET set, mail must really be sent'); process.exit(1) }
+if (!process.env.MAIL_URL) console.warn('MAIL_URL is empty: mail is only written to the log')
+const mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${domain}>`)
 const web = build(db, calls, logins, { origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, mail, operatorMail: process.env.OPERATOR_MAIL || undefined })
 const dir = buildDirectory(logins, env('DIRECTORY_SECRET'), () => calls.status(), (tenantId, callId) => calls.emit('saved', tenantId, callId), (tenantId, contactId) => calls.emit('contact', tenantId, contactId), (user, asked) => deskDirectory(db, vault, domain, user, asked))
 const inbound = inboundServer(c => void calls.incoming(c).catch(e => console.error('incoming call:', e.message)))

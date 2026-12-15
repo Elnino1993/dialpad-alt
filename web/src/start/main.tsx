@@ -38,6 +38,6 @@ function Choose({ token }: { token: string }) {
     {plans.map(p => <section key={p.id} className="panel pad stack"><h2>{p.name}</h2><ul style={{ margin: 0, paddingLeft: 18 }}>{planLines(p).map(l => <li key={l}>{l}</li>)}</ul><div><Btn type="button" kind="primary" disabled={busy} onClick={() => void pick(p.id)}>{p.trialDays ? 'Start free trial' : `Choose ${p.name}`}</Btn></div></section>)}<Err>{err}</Err></form>
 }
 
-function Ready() { return <form><h1>Your company is ready</h1><p>Your payment details are saved. Sign in with your email and the password you chose.</p><a className="btn primary" href="./app.html">Sign in</a></form> }
+function Ready() { return <form><h1>Thank you</h1><p>Your company will be ready in a minute. We mail you when it is. Then sign in with your email and the password you chose.</p><a className="btn primary" href="./app.html">Sign in</a></form> }
 
 createRoot(document.getElementById('root')!).render(<main className="login" style={{ alignItems: 'start', padding: '6vh 0' }}>{done ? <Ready /> : token ? <Choose token={token} /> : <Details />}</main>)

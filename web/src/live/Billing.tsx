@@ -5,7 +5,7 @@ import { toast } from '../store'
 import { api, ApiError } from './api'
 import { day, dollars, holdDate, planLines, type PlanInfo } from './money'
 
-export interface Bill { plan: PlanInfo | null; state: 'none' | 'trial' | 'active' | 'past_due' | 'cancelled'; periodStart: string | null; periodEnd: string | null; people: number; minutes: { used: number; included: number }; expectedCents: number; newUntil: string | null; failedAt: string | null; hasCard: boolean; owner: boolean; nextPlan: { id: string; name: string } | null }
+export interface Bill { plan: PlanInfo | null; state: 'none' | 'trial' | 'active' | 'past_due' | 'cancelled'; periodStart: string | null; periodEnd: string | null; people: number; minutes: { used: number; included: number }; expectedCents: number; newUntil: string | null; failedAt: string | null; hasCard: boolean; owner: boolean; nextPlan: { id: string; name: string } | null; trialDays: number }
 const CHANGED = 'billing-changed'
 export const billingChanged = () => dispatchEvent(new Event(CHANGED))
 const STATE = { none: ['No plan', 'mute'], trial: ['Free trial', 'info'], active: ['Paid', 'good'], past_due: ['Payment failed', 'bad'], cancelled: ['Cancelled', 'mute'] } as const
@@ -47,10 +47,10 @@ function BillView({ held }: { held?: boolean }) {
   if (!p) return <section className="panel pad stack"><h2>No plan</h2><p>Your company is not on a plan, so nothing is charged. If you want one, ask your phone service provider.</p></section>
   return <>
     {bill.state === 'past_due' && bill.failedAt && <div className="banner"><span>The last payment failed on {day(bill.failedAt)}. {holdDate(bill.failedAt).getTime() > Date.now() ? `Outgoing calls stop on ${day(holdDate(bill.failedAt))} unless it is paid.` : 'Outgoing calls are stopped until it is paid.'} Update your card to pay it.</span></div>}
-    {bill.state === 'cancelled' && <div className="banner"><span>The subscription is cancelled. Ask your phone service provider to start a new one.</span></div>}
+    {bill.state === 'cancelled' && <div className="banner"><span>The subscription has ended, so outgoing calls are stopped. Add a card to start it again.</span></div>}
     <ErrorText>{bad}</ErrorText>
     <section className="panel pad stack"><div className="row"><h2>{p.name}</h2><Tag tone={tone}>{stateLabel}</Tag></div>
-      <ul style={{ margin: 0, paddingLeft: 18 }}>{planLines(p, bill.state === 'none' && !bill.hasCard).map(l => <li key={l}>{l}</li>)}</ul>
+      <ul style={{ margin: 0, paddingLeft: 18 }}>{planLines({ ...p, trialDays: bill.trialDays }, !bill.hasCard).map(l => <li key={l}>{l}</li>)}</ul>
       {bill.nextPlan && bill.periodEnd && <p><b>Changes to {bill.nextPlan.name} on {day(bill.periodEnd)}.</b></p>}
       {bill.state === 'trial' && bill.periodEnd && <p>The free trial ends on {day(bill.periodEnd)}. Minutes in the trial are free.</p>}
       {bill.newUntil && Date.parse(bill.newUntil) > Date.now() && <p className="dim">New companies have lower limits until {day(bill.newUntil)}.</p>}</section>
@@ -58,10 +58,10 @@ function BillView({ held }: { held?: boolean }) {
     <p className="dim">The next bill is an estimate: people and numbers for the next month, minutes of this one, and tax.</p>
     <section className="panel pad stack"><h2>Card and invoices</h2>
       {bill.hasCard ? <><p>Update the card, see invoices and download receipts in Stripe.</p><div><Btn kind="primary" disabled={busy} onClick={() => void go(() => leaveFor('/billing/portal'))}>{held || bill.state === 'past_due' ? 'Update card and pay' : 'Card and invoices'}</Btn></div></>
-        : bill.state === 'cancelled' ? <p className="dim">There is no active subscription.</p> : <><p>There is no card yet. {p.trialDays && bill.state === 'none' ? 'The free days start when you add one.' : 'You pay from the day you add one.'}</p><div><Btn kind="primary" disabled={busy} onClick={() => void go(() => leaveFor('/billing/card'))}>Add a card</Btn></div></>}</section>
+        : <><p>{bill.state === 'cancelled' ? 'There is no active subscription. A new one starts when you add a card.' : 'There is no card yet.'} {bill.trialDays ? `The ${bill.trialDays} free days start when you add one.` : 'You pay from the day you add one.'}</p><div><Btn kind="primary" disabled={busy} onClick={() => void go(() => leaveFor('/billing/card'))}>Add a card</Btn></div></>}</section>
     {!held && <section className="panel pad stack"><h2>Plan</h2>{bill.owner ? <><p>{bill.hasCard ? 'Another plan starts with your next billing month. Nothing changes before then.' : 'Another plan starts at once. You have no card yet, so nothing is charged.'}</p><div className="row"><Btn disabled={busy} onClick={() => setPick(true)}>Change plan</Btn>{bill.hasCard && <Btn kind="danger" disabled={busy} onClick={() => setAsk(true)}>Cancel subscription</Btn>}</div></> : <p className="dim">Only the owner of the company can change the plan or cancel.</p>}</section>}
     {pick && <PlanPicker current={p.id} onClose={() => setPick(false)} onPick={id => { setPick(false); void go(() => api('/billing/plan', { planId: id }), bill.hasCard ? 'The plan changes at the start of your next billing month.' : 'The plan has changed.') }} />}
-    {ask && <Dialog title="Cancel the subscription?" onClose={() => setAsk(false)} foot={<><Btn onClick={() => setAsk(false)}>Keep it</Btn><Btn kind="danger" onClick={() => { setAsk(false); void go(() => api('/billing/cancel', {}), 'The subscription ends with the paid month.') }}>Cancel subscription</Btn></>}><p>Everything keeps working until {bill.periodEnd ? day(bill.periodEnd) : 'the end of the paid month'}. After that your company has no plan.</p></Dialog>}
+    {ask && <Dialog title="Cancel the subscription?" onClose={() => setAsk(false)} foot={<><Btn onClick={() => setAsk(false)}>Keep it</Btn><Btn kind="danger" onClick={() => { setAsk(false); void go(() => api('/billing/cancel', {}), 'The subscription ends with the paid month.') }}>Cancel subscription</Btn></>}><p>Everything keeps working until {bill.periodEnd ? day(bill.periodEnd) : 'the end of the paid month'}. Then outgoing calls stop; incoming calls still work. 30 days later the company is paused, unless you add a card again.</p></Dialog>}
   </>
 }
 
