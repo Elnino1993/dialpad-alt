@@ -38,6 +38,8 @@ const SESSION = 12 * 3600, COOKIE = '__Host-sy'
 const ENROLL = new Set(['/api/me', '/api/logout', '/api/phone-release', '/api/totp/begin', '/api/totp/confirm',
   // A call that is already running must still be possible to finish when the rule is switched on.
   '/api/events', '/api/wrap-up/done', '/api/calls/:id/hangup', '/api/calls/:id/recording', '/api/calls/:id/outcome', '/api/calls/:id/third/:what'])
+/** What an admin can reach while the company is paused for not paying: enough to pay. */
+const BILLING = new Set(['/api/me', '/api/logout', '/api/totp/begin', '/api/totp/confirm']), mayPay = (url = '') => BILLING.has(url) || /^\/api\/billing(\/|$)/.test(url)
 /** Stripe signs its events instead of sending a session or our origin. */
 const STRIPE = '/stripe/webhook'
 /** The only addresses that work without signing in. */
@@ -111,6 +113,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
     req.session = t; req.totp = u.totp; req.mustEnroll = u.must_enroll
     req.user = { id: u.user_id, tenantId: u.tenant_id, name: u.name, email: u.email, role: u.role, operator: u.operator, team: u.team }
     if (u.must_enroll && !ENROLL.has(req.routeOptions.url ?? '')) return reply.code(403).send({ code: 'enroll', message: 'Your company requires a second sign-in step. Reload the page to set it up.' })
+    if (u.billing_suspended && !mayPay(req.routeOptions.url)) return reply.code(403).send({ code: 'billing', message: 'Your company’s payment is overdue. Open Billing to pay.' })
   })
 
   app.get('/api/health', async () => { await db.system('select 1'); return { ok: true } })
@@ -122,7 +125,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
     for (const k of keys) { const t = tries.get(k); tries.set(k, { n: t && t.until > now ? t.n + 1 : 1, until: now + 900_000 }) }
     const u = (await db.system('select * from login_lookup($1)', [req.body.email]))[0]
     if (!await checkPassword(req.body.password, u?.password_hash)) return reply.code(401).send({ code: 'login', message: 'Email or password is wrong.' })
-    if (u.suspended) return reply.code(403).send({ code: 'paused', message: 'Your company’s access is paused. Please contact your phone service provider.' })
+    if (u.suspended && !(u.billing_suspended && u.admin)) return reply.code(403).send({ code: 'paused', message: 'Your company’s access is paused. Please contact your phone service provider.' })
     // Wrong passwords stay counted until the whole sign-in succeeds.
     if (u.totp) return { second: tickets.issue(u.user_id, keys[1]) }
     keys.forEach(k => tries.delete(k)); return signIn(reply, u.user_id)

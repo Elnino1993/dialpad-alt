@@ -30,6 +30,7 @@ import { mailer, MemoryMailer } from '../src/mail.ts'
 import { billableMinutes } from '../src/billing/minutes.ts'
 import { FakeEsl, FakePayments, fakeSpeak, testDb, until, wait } from './helpers.ts'
 import { createFromCheckout, ipKey } from '../src/billing/signup.ts'
+import { billingClock } from '../src/billing/clock.ts'
 
 const CUSTOMER = '+13055550123', LINE = '+19545550140', why = { overrideReason: 'test' }
 let t: Awaited<ReturnType<typeof testDb>>, co: Awaited<ReturnType<typeof t.company>>, other: typeof co, esl: FakeEsl, calls: Calls, seen: [string, CallView][], online: Set<string>
@@ -991,4 +992,54 @@ test('stripe webhook: verified, taken once, in order; overage, tax, failures, di
 
   await t.admin('delete from recordings where call_id = any($1)', [ids]); await t.admin('delete from calls where id = any($1)', [ids]); await t.admin('delete from signups'); await t.admin("update tenants set plan_id = null, stripe_customer = null, stripe_subscription = null, sub_seat_price = null, sub_number_price = null, billing_state = 'none', failed_at = null, billing_hold = false, billing_suspended = false, suspended_at = null, period_start = null, period_end = null")
   await t.admin('delete from plans'); await t.admin('delete from user_totp'); await t.admin('update users set operator = false, owner = false'); await role('ann', 'agent'); await app.close(); await off.close()
+})
+test('billing clock: warns about newcomers, graduates paying ones, holds after 7 days, pauses after 30 letting only admins in to pay, keeps seats in step', async () => {
+  const pay = new FakePayments(), mail = new MemoryMailer(), now = new Date(), day = 86400_000, ago = (d: number) => new Date(now.getTime() - d * day), clock = () => billingClock(t.db, pay, mail, now)
+  const tenant = async () => (await t.admin('select * from tenants where id = $1', [co.id]))[0], journal = async (action: string) => (await t.admin('select count(*)::int n from audit_log where tenant_id = $1 and action = $2', [co.id, action]))[0].n
+  const [plan] = await t.admin("insert into plans (name, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, numbers_included, stripe_product, stripe_seat_price, stripe_number_price) values ('Crew', 2000, 1000, 2, 500, 1, 'prod_c', 'price_seat_c', 'price_num_c') returning *")
+  await role('ann', 'admin'); await role('bob', 'agent'); await t.admin('update users set owner = true where id = $1', [co.users[0]])
+  await t.admin("update tenants set plan_id = $2, stripe_customer = 'cus_a', stripe_subscription = 'sub_a', billing_state = 'active', new_until = $3, calls_ceiling = 2, max_calls = 2, spend_ceiling = 5, max_spend_per_day = 5, ai_ceiling = 0, ai_max_per_day = 0, max_people = 3, max_numbers = 1 where id = $1", [co.id, plan.id, new Date(now.getTime() + 5 * day)])
+  process.env.OPERATOR_MAIL = 'ops@switchyard.test'
+  const ids = (await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, status, started_at, ended_at) select $1, 'out', $2, $3, 'bulkvs', 'no-answer', $4::timestamptz - interval '20 minutes', $4::timestamptz - interval '20 minutes' + interval '4 seconds' from generate_series(1, 31) returning id", [co.id, CUSTOMER, LINE, now])).map(r => r.id)
+  const want = (await t.admin('select (select count(*)::int from users where tenant_id = $1 and active) seats, greatest(0, (select count(*)::int from numbers where tenant_id = $1 and active) - 1) numbers', [co.id]))[0]
+  let r = await clock(); assert.equal(await journal('suspicious'), 1); assert.deepEqual(mail.sent.map(m => m.to), ['ops@switchyard.test']); assert.match(mail.sent[0].text, /short/)
+  assert.deepEqual(pay.of('setQuantities').filter(c => c[0] === 'sub_a'), [['sub_a', want.seats, want.numbers]])
+  r = await clock(); assert.equal(await journal('suspicious'), 1, 'once a day'); assert.equal(mail.sent.length, 1); assert.equal(pay.of('setQuantities').filter(c => c[0] === 'sub_a').length, 1, 'unchanged counts are not sent again'); assert.equal(r.synced, 0)
+  assert.equal((await billingClock(t.db, null, mail, now)).synced, 0, 'without Stripe the counts are left alone')
+
+  // Graduation needs a payment: a trial that ran past the newcomer days keeps its caps.
+  await t.admin("update tenants set billing_state = 'trial', new_until = $2 where id = $1", [co.id, ago(1)]); r = await clock(); let a = await tenant()
+  assert.equal(r.graduated, 0); assert.deepEqual([a.calls_ceiling, a.max_people, a.max_numbers], [2, 3, 1])
+  await t.admin('delete from audit_log where tenant_id = $1 and action = $2', [co.id, 'dispute']) // left by the webhook test
+  await t.admin("insert into audit_log (tenant_id, action, detail) values ($1, 'dispute', '{\"by\":\"stripe\"}')", [co.id]); await t.admin("update tenants set billing_state = 'active' where id = $1", [co.id])
+  assert.equal((await clock()).graduated, 0, 'not after a dispute'); await t.admin('delete from audit_log where tenant_id = $1 and action = $2', [co.id, 'dispute']); r = await clock(); a = await tenant()
+  assert.equal(r.graduated, 1); assert.deepEqual([a.calls_ceiling, a.max_calls, Number(a.spend_ceiling), Number(a.max_spend_per_day), Number(a.ai_ceiling), a.max_people, a.max_numbers, a.new_until], [5, 5, 10, 10, 10, null, null, null]); assert.equal(await journal('graduated'), 1)
+
+  // Not paying: nothing on day 6, outgoing calls stop on day 8, incoming still work.
+  await t.admin("update tenants set billing_state = 'past_due', failed_at = $2 where id = $1", [co.id, ago(6)]); r = await clock(); assert.equal(r.held, 0); assert.equal((await tenant()).billing_hold, false)
+  await t.admin("update tenants set billing_state = 'active', failed_at = $2 where id = $1", [co.id, ago(40)]); r = await clock(); assert.deepEqual([r.held, r.suspended], [0, 0], 'an old failure on a paying company counts for nothing')
+  await t.admin("update tenants set billing_state = 'past_due', failed_at = $2 where id = $1", [co.id, ago(8)]); r = await clock(); assert.equal(r.held, 1); assert.equal((await tenant()).billing_hold, true)
+  assert.equal(mail.sent.at(-1)!.to, 'ann@example.com'); assert.match(mail.sent.at(-1)!.text, /[Oo]utgoing calls are stopped/); assert.match(mail.sent.at(-1)!.text, /[Ii]ncoming/)
+  assert.equal((await clock()).held, 0, 'held once'); assert.equal(mail.sent.length, 2)
+  await assert.rejects(calls.dial(me(), CUSTOMER, why), refused('disabled'))
+  online = new Set(co.users); calls.setOnline(u => online.has(u)); await t.admin("update departments set ring_mode = 'all' where id = $1", [co.dept])
+  const { uuid, done } = await ring(); await until(() => esl.pending.size === 2); await esl.answer(sipUser(co.users[1])); await done
+  esl.drop(uuid); await until(async () => (await lastIn()).ended_at); assert.equal((await lastIn()).status, 'answered')
+
+  // Day 31: paused. Agents are out; the owner and admins get in, but only to pay.
+  const app = web(); if (!app.hasRoute({ method: 'GET', url: '/api/billing' })) app.get('/api/billing', async () => ({ stub: true })) // Task 8 adds the real one
+  const login = (email: string) => app.inject({ method: 'POST', url: '/api/login', headers: { origin: ORIGIN }, payload: { email, password: 'correct horse battery' } })
+  const bob = await client(app, 'bob@example.com'); assert.equal((await bob.get('/api/me')).statusCode, 200)
+  await t.admin('update tenants set failed_at = $2 where id = $1', [co.id, ago(31)]); r = await clock(); a = await tenant()
+  assert.equal(r.suspended, 1); assert.equal(a.billing_suspended, true); assert.ok(a.suspended_at); assert.equal(mail.sent.at(-1)!.to, 'ann@example.com'); assert.match(mail.sent.at(-1)!.text, /paused/); assert.equal((await clock()).suspended, 0)
+  assert.equal((await bob.get('/api/me')).statusCode, 401, 'agents are signed out'); await t.admin("insert into sessions values ($1, $2, now() + interval '1 hour')", [createHash('sha256').update('late-bob').digest('hex'), co.users[1]]); assert.equal((await app.inject({ url: '/api/me', headers: { cookie: '__Host-sy=late-bob' } })).statusCode, 401, 'even with a session made after the pause'); let x = await login('bob@example.com'); assert.equal(x.statusCode, 403); assert.equal(x.json().code, 'paused')
+  const ann = await client(app, 'ann@example.com'); assert.equal((await ann.get('/api/me')).statusCode, 200)
+  x = await ann.get('/api/admin'); assert.equal(x.statusCode, 403); assert.equal(x.json().code, 'billing'); assert.match(x.json().message, /Open Billing to pay/)
+  assert.equal((await ann.post('/api/phone-login', { tab: randomUUID() })).json().code, 'billing'); assert.equal((await ann.get('/api/billing')).statusCode, 200)
+  // A pause by the operator lets nobody in, owner included.
+  await t.admin('update tenants set billing_suspended = false where id = $1', [co.id]); assert.equal((await ann.get('/api/me')).statusCode, 401); x = await login('ann@example.com'); assert.equal(x.statusCode, 403); assert.equal(x.json().code, 'paused')
+  delete process.env.OPERATOR_MAIL
+  await t.admin('delete from calls where id = any($1)', [ids]); await t.admin('update users set owner = false'); await role('ann', 'agent'); await role('bob', 'agent')
+  await t.admin("update tenants set plan_id = null, stripe_customer = null, stripe_subscription = null, billing_state = 'none', failed_at = null, billing_hold = false, billing_suspended = false, suspended_at = null, new_until = null, max_people = null, max_numbers = null, sent_seats = null, sent_numbers = null, warned_on = null")
+  await t.admin('delete from plans'); await app.close()
 })
