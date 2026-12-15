@@ -16,7 +16,7 @@ const t = await testDb(), dir = await mkdtemp(path.join(tmpdir(), 'switchyard-')
 // Second of silence, so that playback can be tried.
 const wav = Buffer.alloc(44 + 16000); wav.write('RIFF'); wav.writeUInt32LE(36 + 16000, 4); wav.write('WAVEfmt ', 8); wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22); wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28); wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(16000, 40)
 const speak = withSounds(t.db, dir.replaceAll('\\', '/'), async () => { const f = path.join(dir, 'voice.wav'); await writeFile(f, wav); return f })
-await t.admin("update users set role = 'admin' where email = 'ann@example.com'"); await t.admin('update tenants set ai_enabled = true')
+await t.admin("update users set role = 'admin' where email = 'ann@example.com'"); await t.admin('update tenants set ai_enabled = true'); await t.company('Second Moving Co', '+12125550140', ['eve'])
 // Finished calls with a text and a summary, as the two background programs would leave them.
 await t.admin("insert into scorecards (tenant_id, name, items) values ($1,'Sales call',$2)", [co.id, JSON.stringify(['Asked about stairs and large items', 'Gave a price', 'Agreed the next step'])])
 for (const [i, u] of co.users.entries()) {
@@ -35,5 +35,5 @@ new WebSocketServer({ port: 5066, host: '127.0.0.1', handleProtocols: () => 'sip
   const x = String(m), h = (n: string) => new RegExp(`^${n}:.*$`, 'mi').exec(x)?.[0] ?? ''
   if (x.startsWith('REGISTER')) s.send(['SIP/2.0 200 OK', h('Via'), h('From'), h('To') + ';tag=x', h('Call-ID'), h('CSeq'), h('Contact') + ';expires=120', 'Content-Length: 0', '', ''].join('\r\n'))
 }))
-createServer((q, r) => { const u = randomUUID(); if (q.url === '/ring') { esl.up.add(u); void calls.incoming({ uuid: u, to: '19545550140', from: '+13055550123' }) } else if (q.url === '/accept') void until(() => esl.leg('browser')).then(() => esl.answer('browser')); r.end('ok') }).listen(8089, '127.0.0.1')
+createServer((q, r) => { const u = randomUUID(); if (q.url === '/ring') { esl.up.add(u); void calls.incoming({ uuid: u, to: '19545550140', from: '+13055550123' }) } else if (q.url === '/accept') void until(() => esl.leg('browser')).then(() => esl.answer('browser')); /* ann, already signed in, also runs the service */ else if (q.url === '/operator') void t.admin("update users set operator = true where email = 'ann@example.com'").then(() => t.admin("insert into user_totp (user_id, secret, confirmed) select id, 'x', true from users where email = 'ann@example.com' on conflict do nothing")); r.end('ok') }).listen(8089, '127.0.0.1')
 await app.listen({ host: '127.0.0.1', port: 8080 }); console.log('ready', co.id)

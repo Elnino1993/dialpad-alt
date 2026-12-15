@@ -19,19 +19,21 @@ export function destination(e164: string): 'ok' | 'canada' | 'offshore' | 'premi
 }
 const hourIn = (tz: string, at: Date) => Number(new Intl.DateTimeFormat('en-US', { hour: 'numeric', hourCycle: 'h23', timeZone: tz }).format(at))
 /** Unknown time zone: the hour must be allowed on both coasts. Alaska and Hawaii need a known zone. */
-export const withinHours = (tz: string | null, at = new Date()) => (tz ? [tz] : ['America/New_York', 'America/Los_Angeles']).every(z => { const h = hourIn(z, at); return h >= 8 && h < 21 })
+export const withinHours = (tz: string | null, at = new Date(), from = 8, to = 21) => (tz ? [tz] : ['America/New_York', 'America/Los_Angeles']).every(z => { const h = hourIn(z, at); return h >= from && h < to })
+const hourName = (h: number) => `${h % 12 || 12} ${h < 12 ? 'AM' : 'PM'}`
 
 export const OUT_RATE = 0.004, IN_RATE = 0.0012
 export const cost = (seconds: number, dir: 'in' | 'out') => seconds > 0 ? Math.ceil(seconds / 60) * (dir === 'out' ? OUT_RATE : IN_RATE) : 0
 
-export interface Guard { enabled: boolean; activeCalls: number; maxCalls: number; userBusy: boolean; lastMinute: number; maxPerMinute: number; spentToday: number; maxSpend: number; dnc: boolean; tz: string | null; overrideHours: boolean; at?: Date }
+export interface Guard { enabled: boolean; activeCalls: number; maxCalls: number; userBusy: boolean; lastMinute: number; maxPerMinute: number; spentToday: number; maxSpend: number; dnc: boolean; tz: string | null; overrideHours: boolean; at?: Date; /** The company's own calling hours, inside 8 to 21. */ from?: number; to?: number; /** Calls placed to this customer lately, and how many are allowed. */ attempts?: number; maxAttempts?: number | null }
 export type Refusal = { code: string; message: string }
 export function refuse(e164: string, g: Guard): Refusal | null {
   const no = (code: string, message: string): Refusal => ({ code, message }), d = destination(e164)
   if (!g.enabled) return no('disabled', 'Outgoing calls are switched off for this company.')
   if (d !== 'ok') return no('destination', d === 'premium' ? 'Premium and special numbers are blocked.' : 'Only calls inside the United States are allowed.')
   if (g.dnc) return no('dnc', 'This number is on the do-not-call list.')
-  if (!g.overrideHours && !withinHours(g.tz, g.at)) return no('hours', g.tz ? 'It is outside 8 AM to 9 PM for this customer.' : 'We do not know this customer’s time zone, and it is outside 8 AM to 9 PM on one of the coasts.')
+  if (!g.overrideHours && !withinHours(g.tz, g.at, g.from, g.to)) { const span = `${hourName(g.from ?? 8)} to ${hourName(g.to ?? 21)}`; return no('hours', g.tz ? `It is outside ${span} for this customer.` : `We do not know this customer’s time zone, and it is outside ${span} on one of the coasts.`) }
+  if (g.maxAttempts && (g.attempts ?? 0) >= g.maxAttempts) return no('attempts', `This customer was already called ${g.attempts} ${g.attempts === 1 ? 'time' : 'times'} in 24 hours. Your company allows ${g.maxAttempts}.`)
   if (g.userBusy) return no('busy', 'Finish the current call first.')
   if (g.activeCalls >= g.maxCalls) return no('concurrency', 'All lines are in use. Try again in a moment.')
   if (g.lastMinute >= g.maxPerMinute) return no('rate', 'Too many calls in the last minute. Wait a moment.')

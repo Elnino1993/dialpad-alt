@@ -17,13 +17,14 @@ import { textRoutes } from './text.ts'
 import type { Speak } from './voice.ts'
 import { Tickets, totpRoutes, Vault, verifySecond } from './totp.ts'
 import { checks, watchEnv, type Status } from './watch.ts'
-import { callPatch, contactRows, crmRoutes, mayHear, type Patch, type Person } from './crm.ts'
+import { callPatch, contactRows, crmRoutes, mayHear, maySql, sees, type Patch, type Person } from './crm.ts'
+import { ownerRoutes } from './owner.ts'
+import { usageRoutes } from './usage.ts'
 
 export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** For tests. */ get?: typeof fetch }
 declare module 'fastify' { interface FastifyRequest { user?: Person; totp?: boolean; mustEnroll?: boolean; session?: string } }
 
 const SESSION = 12 * 3600, COOKIE = '__Host-sy'
-const WRAP_UP = 180_000
 /** What a person can reach while the company requires a second step they have not set up yet. */
 const ENROLL = new Set(['/api/me', '/api/logout', '/api/phone-release', '/api/totp/begin', '/api/totp/confirm',
   // A call that is already running must still be possible to finish when the rule is switched on.
@@ -50,6 +51,12 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
     if (holder.get(id) !== tab || hasTab(id, tab)) return
     holder.delete(id); showPresence(who.get(id)); const next = [...streams.get(id) ?? []].map(r => tabs.get(r)).find(Boolean); if (next) write(id, 'phone', { tab: null, next })
   }, 3000).unref()
+  /** What an admin can change while people are signed in: the pause after a call, and whom a supervisor may see. */
+  const pause = new Map<string, number>(), refresh = async (tenantId: string) => {
+    const { secs, teams } = await db.tenant(tenantId, async q => ({ secs: (await q('select wrap_seconds s from tenants'))[0].s as number, teams: new Map((await q("select u.id, array(select b.user_id from department_members a join department_members b on b.department_id = a.department_id where a.user_id = u.id union select u.id) team from users u where u.role = 'supervisor' and u.team_only")).map(r => [r.id as string, r.team as string[]])) }))
+    pause.set(tenantId, secs * 1000); for (const [id, u] of who) if (u.tenantId === tenantId) who.set(id, { ...u, team: teams.get(id) ?? null })
+  }
+  const reload = (t: string) => void refresh(t).catch(e => console.error('settings:', e.message)).finally(() => send(t, { reload: true }))
   const wrapping = (id: string) => (wrap.get(id) ?? 0) > Date.now()
   const presenceOf = (id: string) => {
     const now = calls.current(id), presence = now?.mine || (now?.guest && now.state === 'active') || calls.monitorOf(id) ? 'on-call' : !streams.get(id)?.size || !holder.has(id) ? 'offline' : away.get(id) ?? (wrapping(id) ? 'wrap-up' : 'available'), old = shown.get(id)
@@ -63,7 +70,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   calls.on('queue', (tenantId: string) => send(tenantId, { queue: calls.waiting(tenantId) }))
   calls.on('parked', (tenantId: string) => send(tenantId, { parked: calls.parkedOf(tenantId) }))
   // Whoever parks a call is not finished with a customer, so there is nothing to write down yet.
-  calls.on('call', (id: string, c: CallView) => { if (c.state === 'ended' && c.mine && c.status !== 'parked') wrap.set(id, Date.now() + WRAP_UP); write(id, 'call', c); showPresence(who.get(id)) })
+  calls.on('call', (id: string, c: CallView) => { if (c.state === 'ended' && c.mine && c.status !== 'parked') { const ms = pause.get(who.get(id)?.tenantId ?? '') ?? 180_000; wrap.set(id, Date.now() + ms); setTimeout(() => showPresence(who.get(id)), ms + 50).unref() } write(id, 'call', c); showPresence(who.get(id)) })
   calls.on('monitor', (id: string, m: MonitorView | null) => { write(id, 'monitor', m); showPresence(who.get(id)) })
   calls.on('saved', (tenantId: string, callId: string) => void db.tenant(tenantId, q => callPatch(q, callId)).then(p => send(tenantId, p)).catch(e => console.error('call update:', e.message)))
   app.register(cookie)
@@ -82,7 +89,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
     const t = req.cookies[COOKIE], u = t && (await db.system('select * from session_lookup($1)', [sha256(t)]))[0]
     if (!u) return reply.code(401).send({ code: 'signin', message: 'Sign in again.' })
     req.session = t; req.totp = u.totp; req.mustEnroll = u.must_enroll
-    req.user = { id: u.user_id, tenantId: u.tenant_id, name: u.name, email: u.email, role: u.role }
+    req.user = { id: u.user_id, tenantId: u.tenant_id, name: u.name, email: u.email, role: u.role, operator: u.operator, team: u.team }
     if (u.must_enroll && !ENROLL.has(req.routeOptions.url ?? '')) return reply.code(403).send({ code: 'enroll', message: 'Your company requires a second sign-in step. Reload the page to set it up.' })
   })
 
@@ -95,6 +102,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
     for (const k of keys) { const t = tries.get(k); tries.set(k, { n: t && t.until > now ? t.n + 1 : 1, until: now + 900_000 }) }
     const u = (await db.system('select * from login_lookup($1)', [req.body.email]))[0]
     if (!await checkPassword(req.body.password, u?.password_hash)) return reply.code(401).send({ code: 'login', message: 'Email or password is wrong.' })
+    if (u.suspended) return reply.code(403).send({ code: 'paused', message: 'Your company’s access is paused. Please contact your phone service provider.' })
     // Wrong passwords stay counted until the whole sign-in succeeds.
     if (u.totp) return { second: tickets.issue(u.user_id, keys[1]) }
     keys.forEach(k => tries.delete(k)); return signIn(reply, u.user_id)
@@ -136,7 +144,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
     reply.hijack()
     reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' })
     if (req.query.tab) tabs.set(reply, req.query.tab)
-    set.add(reply); streams.set(id, set); who.set(id, req.user!); showPresence(req.user)
+    set.add(reply); streams.set(id, set); who.set(id, req.user!); if (!pause.has(req.user!.tenantId)) void refresh(req.user!.tenantId).catch(e => console.error('settings:', e.message)); showPresence(req.user)
     reply.raw.write(`event: phone\ndata: ${JSON.stringify({ tab: holder.get(id) ?? null })}\n\n`)
     reply.raw.write(`event: call\ndata: ${JSON.stringify(calls.current(id))}\n\n`)
     reply.raw.write(`event: monitor\ndata: ${JSON.stringify(calls.monitorOf(id))}\n\n`)
@@ -155,7 +163,8 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   coachRoutes(app, db, { reload: t => send(t, { reload: true }), saved: (t, id) => calls.emit('saved', t, id) })
   soundRoutes(app, db); textRoutes(app, db, t => send(t, { reload: true })); lineRoutes(app, db, cfg.speak); inviteRoutes(app, db); totpRoutes(app, db, cfg.vault, 'Switchyard')
   const drop = (id: string) => { streams.get(id)?.forEach(r => r.raw.end()) }
-  adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload: t => send(t, { reload: true }), reconnect: drop, kick: id => { logins.revoke(sipUser(id)); drop(id) } })
+  adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick: id => { logins.revoke(sipUser(id)); drop(id) } })
+  usageRoutes(app, db); ownerRoutes(app, db, { reload, paused: t => { for (const [id, u] of who) if (u.tenantId === t) { logins.revoke(sipUser(id)); drop(id) } } })
   crmRoutes(app, db, { send, waiting: t => calls.waiting(t), parked: t => calls.parkedOf(t), presence: t => db.tenant(t, async q => (await q(`select u.id, u.name, u.email, u.office_id "officeId", coalesce(u.extension, '') extension, coalesce((select min(e164) from numbers n where n.user_id = u.id and n.active), '') number, initcap(u.role) as role, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u where u.active order by u.name`)).map(u => ({ ...u, ...presenceOf(u.id) }))) })
   app.post<{ Body: { to: string; from?: string; overrideReason?: string } }>('/api/calls', { schema: { body: body(['to'], { to: str(30), from: str(16), overrideReason: str(200) }) } }, async req => calls.dial(req.user!, req.body.to, req.body))
   app.post<{ Params: { id: string } }>('/api/calls/:id/hangup', { schema: { params: idParams } }, async req => { await calls.hangup(req.user!.id, req.params.id); return { ok: true } })
@@ -170,14 +179,15 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   app.post<{ Params: { id: string } }>('/api/calls/:id/voicemail-drop', { schema: { params: idParams } }, async req => { await calls.dropVoicemail(req.user!.id, req.params.id); return { ok: true } })
   app.post<{ Body: { agentId: string; mode: MonitorMode } }>('/api/monitor', { schema: { body: body(['agentId', 'mode'], { agentId: { type: 'string', format: 'uuid' }, mode: { enum: ['listen', 'whisper', 'join'] } }) } }, async (req, reply) => {
     if (req.user!.role === 'agent') return reply.code(403).send({ code: 'role', message: 'Only supervisors can listen to calls.' })
+    if (!(sees(req.user!)?.includes(req.body.agentId) ?? true)) return reply.code(403).send({ code: 'role', message: 'This person is not in your departments.' })
     await calls.monitor(req.user!, req.body.agentId, req.body.mode); return { ok: true }
   })
   app.delete('/api/monitor', async req => { calls.stopMonitor(req.user!.id); return { ok: true } })
   app.get('/api/calls', async req => db.tenant(req.user!.tenantId, q => q(`select c.id, c.direction, c.customer, c.line, c.status, c.started_at, c.answered_at, c.ended_at, c.hangup_cause, c.outcome, c.note, c.cost_estimate::float, u.name as person, r.kind as recording
-    from calls c left join users u on u.id = c.user_id left join recordings r on r.call_id = c.id where ($1::text <> 'agent' or coalesce(c.user_id, c.direct_user_id) = $2 or (c.user_id is null and c.direct_user_id is null)) order by c.started_at desc limit 100`, [req.user!.role, req.user!.id])))
+    from calls c left join users u on u.id = c.user_id left join recordings r on r.call_id = c.id where ${maySql(1)} order by c.started_at desc limit 100`, [sees(req.user!)])))
   app.get<{ Params: { id: string } }>('/api/recordings/:id', { schema: { params: idParams } }, async (req, reply) => {
     const u = req.user!, root = path.resolve(cfg.recordingsDir)
-    const r = (await db.tenant(u.tenantId, q => q("select r.path from recordings r join calls c on c.id = r.call_id where r.call_id = $1 and ($2::text <> 'agent' or coalesce(c.user_id, c.direct_user_id) = $3 or (c.user_id is null and c.direct_user_id is null))", [req.params.id, u.role, u.id])))[0]
+    const r = (await db.tenant(u.tenantId, q => q(`select r.path from recordings r join calls c on c.id = r.call_id where r.call_id = $1 and ${maySql(2)}`, [req.params.id, sees(u)])))[0]
     const file = r && path.resolve(root, r.path), size = file?.startsWith(root + path.sep) ? (await stat(file).catch(() => null))?.size : 0
     if (!size) return reply.code(404).send({ code: 'recording', message: 'This recording is not available.' })
     const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? ''), a = m ? +m[1] : 0, b = m?.[2] ? Math.min(+m[2], size - 1) : size - 1

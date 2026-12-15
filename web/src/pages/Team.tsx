@@ -8,7 +8,7 @@ import { api } from '../live/api'
 import { Snippet } from '../live/CallText'
 import { monitor } from '../live/MonitorStrip'
 import { ME, mode } from '../mode'
-import { applyPatch, callColleague, contactOf, get, deptName, toast, useSetting, useStore, userName } from '../store'
+import { applyPatch, callColleague, contactOf, get, deptName, inTeam, toast, useSetting, useStore, userName } from '../store'
 import { CallCard, callTitle } from './Inbox'
 
 const DAY = 864e5
@@ -36,7 +36,7 @@ export function Live() {
       { key: 't', label: 'For', num: true, render: u => u.presence === 'offline' ? '' : secs(u.since) },
       ...(mode.live ? [] : [{ key: 'w', label: 'Talking to', render: (u: User) => u.presence === 'on-call' && u.id !== ME ? who(u).name : '' }]),
       ...(mode.live ? [{ key: 'p', label: '', render: (u: User) => u.presence === 'available' && u.id !== ME ? <IconBtn label={`Call ${u.name}`} icon={Phone} onClick={() => callColleague(u.id)} /> : '' }] : []),
-      ...(mode.live && myRole === 'Agent' ? [] : [{ key: 'a', label: '', render: (u: User) => u.presence === 'on-call' && u.id !== ME ? <span className="row nowrap" style={{ gap: 0 }}><IconBtn label={`Listen to ${u.name}`} icon={Ear} onClick={() => mode.live ? monitor(u.id, 'listen') : setMon([u, 'Listening'])} /><IconBtn label={`Whisper to ${u.name}`} icon={MessageCircle} onClick={() => mode.live ? monitor(u.id, 'whisper') : setMon([u, 'Whispering'])} /><IconBtn label={`Join call with ${u.name}`} icon={Users} onClick={() => mode.live ? monitor(u.id, 'join') : setMon([u, 'Joined'])} /></span> : '' }])]} />
+      ...(mode.live && myRole === 'Agent' ? [] : [{ key: 'a', label: '', render: (u: User) => u.presence === 'on-call' && u.id !== ME && inTeam(u.id) ? <span className="row nowrap" style={{ gap: 0 }}><IconBtn label={`Listen to ${u.name}`} icon={Ear} onClick={() => mode.live ? monitor(u.id, 'listen') : setMon([u, 'Listening'])} /><IconBtn label={`Whisper to ${u.name}`} icon={MessageCircle} onClick={() => mode.live ? monitor(u.id, 'whisper') : setMon([u, 'Whispering'])} /><IconBtn label={`Join call with ${u.name}`} icon={Users} onClick={() => mode.live ? monitor(u.id, 'join') : setMon([u, 'Joined'])} /></span> : '' }])]} />
       <section className="panel"><h2>Departments now</h2><div className="list">{depts.filter(d => dept === 'all' || d.id === dept).map(d => { const free = users.filter(u => d.memberIds.includes(u.id) && u.presence === 'available').length; return <div className="row nowrap" key={d.id}><span><b>{d.name}</b><br /><small>{fmtPhone(d.number)}</small></span><span className="push">{free ? <Tag tone="good">{free} free</Tag> : <Tag tone="bad">Nobody free</Tag>}</span></div> })}</div></section></div>
     {mon && <Dialog title={`${mon[1]}: ${mon[0].name}`} onClose={() => setMon(undefined)} foot={<Btn kind="danger" onClick={() => setMon(undefined)}>Leave call</Btn>}><p>{mon[0].name} is talking to {who(mon[0]).name}, {secs(mon[0].since)}.</p><Seg label="Mode" value={mon[1]} onChange={v => setMon([mon[0], v])} options={[['Listening', 'Listen'], ['Whispering', 'Whisper'], ['Joined', 'Join']]} /><p className="dim">{{ Listening: 'Nobody can hear you.', Whispering: `Only ${mon[0].name.split(' ')[0]} hears you. The customer does not.`, Joined: 'Both sides hear you.' }[mon[1]]} Demo, no live audio.</p></Dialog>}</Page>
 }

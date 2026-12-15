@@ -68,9 +68,9 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks) {
 
     app.get('/api/admin', async req => db.tenant(me(req).tenantId, async q => { const holidays = await q("select id, name, to_char(date, 'YYYY-MM-DD') date, yearly, office_id \"officeId\" from holidays order by date"), tz = (await q('select tz from tenants'))[0].tz, offices = await q('select id, name, tz from offices order by name'); return { offices,
       holidays, texts: DEFAULT_TEXT,
-      company: (await q(`select name, max_calls "maxCalls", max_calls_per_minute "perMinute", max_spend_per_day::float "maxSpend", calling_enabled "callingEnabled", calls_ceiling "callsCeiling", spend_ceiling::float "spendCeiling", can_add_numbers "canAddNumbers", hidden_callers "hiddenCallers", tz, drop_text "dropText", survey_enabled "surveyOn", survey_text "surveyText", require_totp "requireTotp", keep_recordings_days "keepDays",
+      company: (await q(`select name, max_calls "maxCalls", max_calls_per_minute "perMinute", max_spend_per_day::float "maxSpend", calling_enabled "callingEnabled", calls_ceiling "callsCeiling", spend_ceiling::float "spendCeiling", can_add_numbers "canAddNumbers", hidden_callers "hiddenCallers", tz, drop_text "dropText", survey_enabled "surveyOn", survey_text "surveyText", require_totp "requireTotp", keep_recordings_days "keepDays", call_from "callFrom", call_to "callTo", max_attempts "maxAttempts", wrap_seconds "wrapSecs",
         (select coalesce(sum(cost_estimate), 0)::float from calls where started_at > now() - interval '24 hours') "spentToday" from tenants`))[0],
-      people: await q(`select u.id, u.name, u.email, u.role, u.active, u.office_id "officeId", coalesce(u.extension, '') extension, u.skills, coalesce((select confirmed from totp_get(u.id)), false) totp, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u order by u.active desc, u.name`),
+      people: await q(`select u.id, u.name, u.email, u.role, u.team_only "teamOnly", u.active, u.office_id "officeId", coalesce(u.extension, '') extension, u.skills, coalesce((select confirmed from totp_get(u.id)), false) totp, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u order by u.active desc, u.name`),
       departments: (await q(`select d.id, d.name, d.ring_seconds "ringSecs", d.hours, d.closed_department_id "closedTo", d.greeting, d.closed_text "closedText", d.menu_text "menuText", d.menu, d.ring_mode "ringMode", d.wait_seconds "waitSecs", d.wait_text "waitText", d.offer_callback "callBack", d.areas, d.office_id "officeId", coalesce(d.extension, '') extension, d.skill_wait "skillWait", coalesce((select json_agg(m.user_id order by m.position, m.user_id) from department_members m where m.department_id = d.id), '[]') "memberIds" from departments d order by d.name`)).map(d => ({ ...d, open: isOpen(d.hours, (holidays as (Holiday & { officeId: string | null })[]).filter(h => !h.officeId || h.officeId === d.officeId), offices.find(o => o.id === d.officeId)?.tz ?? tz) })),
       numbers: await q(`select e164 id, e164, carrier, department_id "deptId", user_id "userId", local_pool "pool", active, skill from numbers order by active desc, local_pool, e164`),
       dnc: await q(`select d.phone id, d.phone, d.reason, d.created_at at, u.name "by" from dnc_entries d left join users u on u.id = d.created_by order by d.created_at desc limit 2000`),
@@ -78,14 +78,29 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks) {
       audit: await q(`select a.id::text, a.at, a.action, a.detail, coalesce(u.name, 'System') who from audit_log a left join users u on u.id = a.user_id order by a.id desc limit 500`),
     } }))
 
-    app.post<{ Body: { name: string; email: string; role: string; deptIds: string[]; officeId?: string | null; extension?: string; skills?: string[] } }>('/api/admin/people', { schema: { body: body(['name', 'email', 'role', 'deptIds'], { name: str(120, 1), email, role, deptIds: ids, officeId: dept, extension: ext, skills }) } }, async req => {
+    app.post<{ Body: { name: string; email: string; role: string; deptIds: string[]; officeId?: string | null; extension?: string; skills?: string[]; teamOnly?: boolean } }>('/api/admin/people', { schema: { body: body(['name', 'email', 'role', 'deptIds'], { name: str(120, 1), email, role, deptIds: ids, officeId: dept, extension: ext, skills, teamOnly: { type: 'boolean' } }) } }, async req => {
       const u = me(req), b = req.body, unusable = await hashPassword(token())
       return change(u, 'person_added', { email: b.email, role: b.role }, async q => {
         const id = (await q('insert into users (tenant_id, email, name, role, password_hash) values ($1,$2,$3,$4,$5) returning id', [u.tenantId, b.email.trim(), b.name.trim(), b.role, unusable]))[0].id
-        await setDepts(q, u.tenantId, id, b.deptIds); await setOffice(q, 'users', id, b.officeId); await setExt(q, 'users', id, b.extension); if (b.skills) await q('update users set skills = $2 where id = $1', [id, tidySkills(b.skills)]); return { id, ...await invite(q, id) }
+        await setDepts(q, u.tenantId, id, b.deptIds); await setOffice(q, 'users', id, b.officeId); await setExt(q, 'users', id, b.extension); if (b.skills) await q('update users set skills = $2 where id = $1', [id, tidySkills(b.skills)]); if (b.teamOnly) await q('update users set team_only = true where id = $1', [id]); return { id, ...await invite(q, id) }
       })
     })
-    app.patch<{ Params: { id: string }; Body: { name?: string; email?: string; role?: string; deptIds?: string[]; active?: boolean; officeId?: string | null; extension?: string; skills?: string[] } }>('/api/admin/people/:id', { schema: { params: idParams, body: body([], { name: str(120, 1), email, role, deptIds: ids, officeId: dept, extension: ext, skills, active: { type: 'boolean' } }, 1) } }, async req => {
+    /** Many people at once. Each gets a link of their own; a wrong line does not stop the others. */
+    app.post<{ Body: { people: { name: string; email: string; role: string; department: string }[] } }>('/api/admin/people/import', { bodyLimit: 262_144, schema: { body: body(['people'], { people: { type: 'array', minItems: 1, maxItems: 200, items: body(['name', 'email', 'role', 'department'], { name: str(120), email: str(200), role: str(20), department: str(200) }) } }) } }, async req => {
+      const u = me(req), unusable = await hashPassword(token())
+      return change(u, 'people_imported', { count: req.body.people.length }, async q => {
+        const depts = new Map((await q('select id, name from departments')).map(d => [d.name.toLowerCase(), d.id as string])), out: { name: string; email: string; invite?: string; error?: string }[] = []
+        for (const p of req.body.people) {
+          const name = p.name.trim(), mail = p.email.trim(), r = p.role.trim().toLowerCase() || 'agent', wanted = p.department.split(/[;|]/).map(d => d.trim()).filter(Boolean), unknown = wanted.find(d => !depts.has(d.toLowerCase())), bad = (error: string) => out.push({ name, email: mail, error })
+          if (!name) bad('The name is missing.'); else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail)) bad('This is not an email address.'); else if (!['agent', 'supervisor', 'admin'].includes(r)) bad(`Unknown role "${p.role}". Use agent, supervisor or admin.`); else if (unknown) bad(`There is no department "${unknown}".`)
+          else {
+            const id = (await q('insert into users (tenant_id, email, name, role, password_hash) values ($1,$2,$3,$4,$5) on conflict do nothing returning id', [u.tenantId, mail, name, r, unusable]))[0]?.id; if (!id) { bad('This email is already in use.'); continue }
+            await setDepts(q, u.tenantId, id, wanted.map(d => depts.get(d.toLowerCase())!)); out.push({ name, email: mail, invite: (await invite(q, id)).invite })
+          }
+        } return { people: out, hours: INVITE_HOURS }
+      })
+    })
+    app.patch<{ Params: { id: string }; Body: { name?: string; email?: string; role?: string; deptIds?: string[]; active?: boolean; officeId?: string | null; extension?: string; skills?: string[]; teamOnly?: boolean } }>('/api/admin/people/:id', { schema: { params: idParams, body: body([], { name: str(120, 1), email, role, deptIds: ids, officeId: dept, extension: ext, skills, teamOnly: { type: 'boolean' }, active: { type: 'boolean' } }, 1) } }, async req => {
       const u = me(req), id = req.params.id, b = req.body
       if (id === u.id && b.active === false) throw new Refused('You cannot remove yourself. Ask another admin.')
       const before = await change(u, b.active === false ? 'person_removed' : b.active ? 'person_restored' : 'person_changed', { id, ...b }, async q => {
@@ -93,6 +108,7 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks) {
         await q('update users set name = coalesce($2, name), email = coalesce($3, email), role = coalesce($4, role), active = coalesce($5, active) where id = $1', [id, b.name?.trim() ?? null, b.email?.trim() ?? null, b.role ?? null, b.active ?? null])
         if (b.deptIds) await setDepts(q, u.tenantId, id, b.deptIds); await setOffice(q, 'users', id, b.officeId); await setExt(q, 'users', id, b.active === false ? '' : b.extension) // somebody else may need the extension of a person who left
         if (b.skills) await q('update users set skills = $2 where id = $1', [id, tidySkills(b.skills)])
+        if (b.teamOnly !== undefined) await q('update users set team_only = $2 where id = $1', [id, b.teamOnly])
         // Their work must not disappear together with them.
         if (b.active === false) { await q('update tasks set owner_id = null where owner_id = $1 and done_at is null', [id]); await q("update automations set assign = 'nobody', user_id = null where user_id = $1", [id]) }
         await keepAdmin(q); if (b.active === false) await q('select sign_out_user($1)', [id]); return old
@@ -188,6 +204,12 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks) {
     app.delete('/api/admin/logo', async req => change(me(req), 'logo_changed', {}, async q => { await q('update tenants set logo = null'); return { ok: true } }))
     app.patch<{ Body: { tz: string } }>('/api/admin/timezone', { schema: { body: body(['tz'], { tz: { enum: ZONES } }) } }, async req => change(me(req), 'timezone_changed', req.body, async q => { await q('update tenants set tz = $1', [req.body.tz]); return { ok: true } }))
 
+    app.patch<{ Body: { callFrom?: number; callTo?: number; maxAttempts?: number | null; wrapSecs?: number } }>('/api/admin/call-rules', { schema: { body: body([], { callFrom: { type: 'integer', minimum: 8, maximum: 20 }, callTo: { type: 'integer', minimum: 9, maximum: 21 }, maxAttempts: { anyOf: [{ type: 'integer', minimum: 1, maximum: 20 }, { type: 'null' }] }, wrapSecs: { type: 'integer', minimum: 0, maximum: 600 } }, 1) } }, async req => {
+      const b = req.body; return change(me(req), 'call_rules_changed', b, async q => {
+        const c = (await q('select call_from, call_to from tenants'))[0]; if ((b.callFrom ?? c.call_from) >= (b.callTo ?? c.call_to)) throw new Refused('The last hour must be later than the first one.', 400)
+        await q('update tenants set call_from = coalesce($1, call_from), call_to = coalesce($2, call_to), max_attempts = case when $3 then $4::int else max_attempts end, wrap_seconds = coalesce($5, wrap_seconds)', [b.callFrom ?? null, b.callTo ?? null, b.maxAttempts !== undefined, b.maxAttempts ?? null, b.wrapSecs ?? null]); return { ok: true }
+      })
+    })
     app.patch<{ Body: { maxCalls?: number; perMinute?: number; maxSpend?: number; callingEnabled?: boolean } }>('/api/admin/company', { schema: { body: body([], { maxCalls: { type: 'integer', minimum: 1, maximum: 500 }, perMinute: { type: 'integer', minimum: 1, maximum: 60 }, maxSpend: { type: 'number', minimum: 0, maximum: 100000 }, callingEnabled: { type: 'boolean' } }, 1) } }, async req => {
       const b = req.body
       return change(me(req), 'limits_changed', b, async q => {

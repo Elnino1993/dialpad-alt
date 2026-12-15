@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply } from 'fastify'
-import type { Person } from './crm.ts'
+import { sees, type Person } from './crm.ts'
 import type { Db, Query } from './db.ts'
 
 const uuid = { type: 'string', format: 'uuid' }, idParams = { type: 'object', properties: { id: uuid } }, bool = { type: 'boolean' }
@@ -12,10 +12,10 @@ export function coachRoutes(app: FastifyInstance, db: Db, hooks: { reload(tenant
   const me = (r: { user?: Person }) => r.user!, no = (reply: FastifyReply, message = 'Only supervisors can do this.') => reply.code(403).send({ code: 'role', message }), gone = (reply: FastifyReply, what: string) => reply.code(404).send({ code: 'gone', message: `${what} not found.` })
   const audit = (q: Query, u: Person, action: string, detail: object) => q('insert into audit_log (tenant_id, user_id, action, detail) values ($1,$2,$3,$4)', [u.tenantId, u.id, action, JSON.stringify(detail)])
 
-  // Agents see feedback on their own calls, supervisors see all of it.
+  // Agents see feedback on their own calls, supervisors on those of their people.
   app.get('/api/coaching', async req => db.tenant(me(req).tenantId, async q => ({
     cards: await q('select id, name, items, department_id "deptId" from scorecards order by created_at'),
-    reviews: await q(`select r.call_id id, r.reviewer_id "reviewerId", r.card_name "cardName", r.checks, r.note, extract(epoch from r.at)::float * 1000 as at, r.seen_at is not null seen from reviews r join calls c on c.id = r.call_id where ($1::text <> 'agent' or c.user_id = $2) and r.at > now() - interval '90 days' order by r.at desc`, [me(req).role, me(req).id]),
+    reviews: await q(`select r.call_id id, r.reviewer_id "reviewerId", r.card_name "cardName", r.checks, r.note, extract(epoch from r.at)::float * 1000 as at, r.seen_at is not null seen from reviews r join calls c on c.id = r.call_id where ($1::uuid[] is null or c.user_id = any($1)) and r.at > now() - interval '90 days' order by r.at desc`, [sees(me(req))]),
   })))
   app.post<{ Body: CardBody }>('/api/scorecards', { schema: { body: body(['name', 'items', 'deptId'], card) } }, async (req, reply) => {
     const u = me(req), b = req.body; if (u.role === 'agent') return no(reply)
@@ -38,7 +38,7 @@ export function coachRoutes(app: FastifyInstance, db: Db, hooks: { reload(tenant
   app.post<{ Params: { id: string }; Body: { cardName: string; checks: { item: string; met: boolean }[]; note: string } }>('/api/calls/:id/review', { schema: { params: idParams, body: body(['cardName', 'checks', 'note'], { cardName: card.name, checks: { type: 'array', maxItems: 15, items: body(['item', 'met'], { item: { type: 'string', maxLength: 200 }, met: bool }) }, note: { type: 'string', maxLength: 2000 } }) } }, async (req, reply) => {
     const u = me(req), b = req.body; if (u.role === 'agent') return no(reply)
     const ok = await db.tenant(u.tenantId, async q => {
-      const c = (await q('select user_id from calls where id = $1 and user_id is not null', [req.params.id]))[0]; if (!c) return false
+      const c = (await q('select user_id from calls where id = $1 and user_id is not null', [req.params.id]))[0]; if (!c || !(sees(u)?.includes(c.user_id) ?? true)) return false
       if (c.user_id === u.id) throw Object.assign(new Error('Ask someone else to review your own call.'), { statusCode: 409 })
       await q('insert into reviews (call_id, tenant_id, reviewer_id, card_name, checks, note) values ($1,$2,$3,$4,$5,$6) on conflict (call_id) do update set reviewer_id = excluded.reviewer_id, card_name = excluded.card_name, checks = excluded.checks, note = excluded.note, at = now(), seen_at = null', [req.params.id, u.tenantId, u.id, b.cardName, JSON.stringify(b.checks), b.note.trim()])
       return true

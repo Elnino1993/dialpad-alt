@@ -3,7 +3,11 @@ import type { Db, Query, Row } from './db.ts'
 import { normalize } from './rules.ts'
 import { maySeeTask, taskRows } from './tasks.ts'
 
-export interface Person { id: string; tenantId: string; name: string; email: string; role: string }
+export interface Person { id: string; tenantId: string; name: string; email: string; role: string; /** Runs the whole service, not only this company. */ operator?: boolean; /** A supervisor of some departments: the people they may see. */ team?: string[] | null }
+/** Whose calls, reviews and tasks this person may see. null means everyone's. What belongs to nobody is open to all. */
+export const sees = (u: { id: string; role: string; team?: string[] | null }): string[] | null => u.role === 'agent' ? [u.id] : u.role === 'supervisor' && u.team ? u.team : null
+/** The same in SQL: $n is the result of sees(). */
+export const maySql = (n: number) => `($${n}::uuid[] is null or coalesce(c.user_id, c.direct_user_id) is null or coalesce(c.user_id, c.direct_user_id) = any($${n}))`
 export type Patch = { contacts?: Row[]; activities?: Row[]; callbacks?: Row[]; lists?: Row[]; users?: Row[]; queue?: object[]; parked?: object[]; tasks?: Row[]; reload?: boolean }
 export interface Hub { send(tenantId: string, patch: Patch): void; presence(tenantId: string): Promise<Row[]>; waiting(tenantId: string): object[]; parked(tenantId: string): object[] }
 
@@ -26,8 +30,8 @@ const LIST = `select l.id, l.name, l.script, coalesce(json_agg(i.contact_id orde
   from call_lists l left join call_list_items i on i.list_id = l.id`
 const LIST_END = ' group by l.id order by l.created_at desc'
 
-/** Agents see their own calls and calls nobody took. Supervisors and admins see everything. */
-export const mayHear = (u: { id: string; role: string }, a: Row) => a.kind !== 'call' || u.role !== 'agent' || !a.agentId || a.agentId === u.id
+/** Agents see their own calls and calls nobody took. Supervisors see their people or everyone, admins everything. */
+export const mayHear = (u: Person, a: Row) => { const s = sees(u); return a.kind !== 'call' || !s || !a.agentId || s.includes(a.agentId) }
 
 export const contactName = (phone: string) => phone === 'anonymous' ? 'Hidden number' : phone.replace(/^\+1(\d{3})(\d{3})(\d{4})$/, '($1) $2-$3')
 export const ensureContact = (q: Query, tenantId: string, phone: string) => q('insert into contacts (tenant_id, name, phone) values ($1,$2,$3) on conflict (tenant_id, phone) do nothing', [tenantId, contactName(phone), phone])

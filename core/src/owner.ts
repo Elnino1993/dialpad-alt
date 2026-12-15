@@ -1,0 +1,35 @@
+import type { FastifyInstance } from 'fastify'
+import { hashPassword, sha256, token } from './auth.ts'
+import type { Person } from './crm.ts'
+import type { Db } from './db.ts'
+import { destination, normalize } from './rules.ts'
+
+const uuid = { type: 'string', format: 'uuid' }, idParams = { type: 'object', properties: { id: uuid } }, bool = { type: 'boolean' }, HOURS = 72
+const str = (maxLength: number) => ({ type: 'string', minLength: 1, maxLength, pattern: '\\S' }), body = (properties: object) => ({ type: 'object', additionalProperties: false, required: Object.keys(properties), properties })
+const no = (message: string, statusCode = 409) => Object.assign(new Error(message), { statusCode })
+
+/** The desk of whoever runs this service: companies, their ceilings and numbers. It shows figures only. The database checks the right once more. */
+export function ownerRoutes(root: FastifyInstance, db: Db, hooks: { paused(tenantId: string): void; reload(tenantId: string): void }) {
+  root.register(async app => {
+    app.addHook('preHandler', async (req, reply) => { if (!req.user?.operator) return reply.code(403).send({ code: 'role', message: 'Only the operator of this service can do this.' }) })
+    const me = (r: { user?: Person }) => r.user!.id, link = () => { const t = token(); return { t, hash: sha256(t), until: new Date(Date.now() + HOURS * 3600_000) } }
+    const taken = (e: { code?: string; constraint?: string }): never => { if (e.code === '23505') throw no(e.constraint === 'numbers_pkey' ? 'This number already belongs to a company.' : 'This email is already in use.'); if (e.code === '23503') throw no('Company not found.', 404); throw e }
+    app.get('/api/owner/companies', async req => (await db.system('select * from desk_companies($1)', [me(req)])).map(c => ({ id: c.id, name: c.name, since: c.created_at, pausedAt: c.suspended_at, people: c.people, numbers: c.numbers, maxCalls: c.calls_ceiling, maxSpend: c.spend_ceiling, maxAi: c.ai_ceiling, ownNumbers: c.can_add_numbers, live: c.live, calls: c.calls, minutes: c.minutes, spent: c.spent, spentToday: c.spent_today, ai: c.ai, lastCall: c.last_call, mine: c.id === req.user!.tenantId })))
+    app.get<{ Params: { id: string } }>('/api/owner/companies/:id', { schema: { params: idParams } }, async req => (await db.system('select * from desk_company($1,$2)', [me(req), req.params.id]))[0])
+    app.post<{ Body: { name: string; admin: string; email: string } }>('/api/owner/companies', { schema: { body: body({ name: str(80), admin: str(120), email: { type: 'string', maxLength: 200, pattern: '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$' } }) } }, async req => {
+      const b = req.body, l = link(), r = (await db.system('select desk_add_company($1,$2,$3,$4,$5,$6,$7) id', [me(req), b.name.trim(), b.admin.trim(), b.email.trim(), await hashPassword(token()), l.hash, l.until]).catch(taken))[0]; return { id: r.id, invite: l.t, hours: HOURS }
+    })
+    app.patch<{ Params: { id: string }; Body: { maxCalls: number; maxSpend: number; maxAi: number; ownNumbers: boolean } }>('/api/owner/companies/:id', { schema: { params: idParams, body: body({ maxCalls: { type: 'integer', minimum: 1, maximum: 500 }, maxSpend: { type: 'number', minimum: 0, maximum: 100000 }, maxAi: { type: 'number', minimum: 0, maximum: 10000 }, ownNumbers: bool }) } }, async req => {
+      const b = req.body; if (!(await db.system('select desk_limits($1,$2,$3,$4,$5,$6) ok', [me(req), req.params.id, b.maxCalls, b.maxSpend, b.maxAi, b.ownNumbers]))[0].ok) throw no('Company not found.', 404); hooks.reload(req.params.id); return { ok: true }
+    })
+    app.post<{ Params: { id: string }; Body: { paused: boolean } }>('/api/owner/companies/:id/pause', { schema: { params: idParams, body: body({ paused: bool }) } }, async req => {
+      if (req.params.id === req.user!.tenantId) throw no('This is your own company. You would lock yourself out.')
+      if (!(await db.system('select desk_suspend($1,$2,$3) ok', [me(req), req.params.id, req.body.paused]))[0].ok) throw no('Company not found.', 404); if (req.body.paused) hooks.paused(req.params.id); return { ok: true }
+    })
+    app.post<{ Params: { id: string }; Body: { userId: string } }>('/api/owner/companies/:id/invite', { schema: { params: idParams, body: body({ userId: uuid }) } }, async req => { const l = link(); if (!(await db.system('select desk_invite($1,$2,$3,$4,$5) ok', [me(req), req.params.id, req.body.userId, l.hash, l.until]))[0].ok) throw no('Admin not found.', 404); return { invite: l.t, hours: HOURS } })
+    app.post<{ Params: { id: string }; Body: { number: string; carrier: string; pool: boolean } }>('/api/owner/companies/:id/numbers', { schema: { params: idParams, body: body({ number: str(30), carrier: { enum: ['bulkvs', 'telnyx'] }, pool: bool }) } }, async req => {
+      const n = normalize(req.body.number); if (!n || destination(n) !== 'ok') throw no('Enter a 10-digit US number.', 400); await db.system('select desk_number($1,$2,$3,$4,$5)', [me(req), req.params.id, n, req.body.carrier, req.body.pool]).catch(taken); hooks.reload(req.params.id); return { ok: true }
+    })
+    app.delete<{ Params: { id: string; e164: string } }>('/api/owner/companies/:id/numbers/:e164', { schema: { params: { type: 'object', properties: { id: uuid, e164: { type: 'string', pattern: '^\\+1[2-9][0-9]{9}$' } } } } }, async req => { if (!(await db.system('select desk_drop_number($1,$2,$3) ok', [me(req), req.params.id, req.params.e164]))[0].ok) throw no('Number not found.', 404); hooks.reload(req.params.id); return { ok: true } })
+  })
+}

@@ -108,12 +108,14 @@ export class Calls extends EventEmitter {
     const made = await this.db.tenant(user.tenantId, async q => {
       // One company at a time, so parallel clicks cannot slip past the limits between the check and the insert.
       await q('select pg_advisory_xact_lock(hashtext($1))', [user.tenantId])
-      const t = (await q('select max_calls, max_calls_per_minute, max_spend_per_day, calling_enabled from tenants where id = $1', [user.tenantId]))[0]
+      const t = (await q('select max_calls, max_calls_per_minute, max_spend_per_day, calling_enabled and suspended_at is null calling_enabled, call_from, call_to, max_attempts from tenants where id = $1', [user.tenantId]))[0]
       const n = (await q(`select count(*) filter (where ended_at is null)::int as active, count(*) filter (where ended_at is null and user_id = $1)::int as own,
         count(*) filter (where user_id = $1 and direction = 'out' and started_at > now() - interval '1 minute')::int as per_minute,
         coalesce(sum(cost_estimate) filter (where started_at > now() - interval '24 hours'), 0)::float as spent from calls where ended_at is null or started_at > now() - interval '24 hours'`, [user.id]))[0]
       const contact = (await q('select tz from contacts where phone = $1', [to]))[0], dnc = (await q('select 1 from dnc_entries where phone = $1', [to])).length > 0
-      const no = refuse(to, { enabled: t.calling_enabled, activeCalls: n.active, maxCalls: t.max_calls, userBusy: n.own > 0 || this.busy(user.id), lastMinute: n.per_minute, maxPerMinute: t.max_calls_per_minute, spentToday: n.spent, maxSpend: Number(t.max_spend_per_day), dnc, tz: contact?.tz ?? null, overrideHours: !!reason })
+      // A customer who called us in the meantime wants to talk, so the count starts again.
+      const attempts = t.max_attempts ? (await q(`select count(*)::int n from calls where customer = $1 and direction = 'out' and status not in ('cancelled','failed') and started_at > greatest(now() - interval '24 hours', (select max(started_at) from calls where customer = $1 and direction = 'in' and transferred_from is null and started_at > now() - interval '24 hours'))`, [to]))[0].n as number : 0
+      const no = refuse(to, { from: t.call_from, to: t.call_to, attempts, maxAttempts: t.max_attempts, enabled: t.calling_enabled, activeCalls: n.active, maxCalls: t.max_calls, userBusy: n.own > 0 || this.busy(user.id), lastMinute: n.per_minute, maxPerMinute: t.max_calls_per_minute, spentToday: n.spent, maxSpend: Number(t.max_spend_per_day), dnc, tz: contact?.tz ?? null, overrideHours: !!reason })
       if (no) throw new CallError(no)
       const line = await this.pickLine(q, user.id, to, opts.from)
       if (!line) throw new CallError({ code: 'line', message: opts.from ? 'You cannot call from that number.' : 'This company has no number to call from.' })
@@ -283,7 +285,7 @@ export class Calls extends EventEmitter {
       if (!this.queue.includes(v)) continue
       const d = await this.desk(tenantId, v.dept); if (!d) return; v.wants = this.wanted(v, d); const free = this.mayRing(v, d).filter(u => (tried.get(u) ?? 0) <= now); if (!free.length || !this.queue.includes(v)) continue
       const made = await this.db.tenant(tenantId, async q => {
-        const ok = (await q(`select calling_enabled and (select coalesce(sum(cost_estimate), 0) from calls where started_at > now() - interval '24 hours') < max_spend_per_day and (select count(*) from calls where ended_at is null) < max_calls ok from tenants`))[0].ok
+        const ok = (await q(`select suspended_at is null and calling_enabled and (select coalesce(sum(cost_estimate), 0) from calls where started_at > now() - interval '24 hours') < max_spend_per_day and (select count(*) from calls where ended_at is null) < max_calls ok from tenants`))[0].ok
         if (!ok || (await q('select 1 from dnc_entries where phone = $1 union select 1 from blocked_callers where phone = $1', [customer])).length) return null
         // Reached in the meantime, or somebody closed the callback by hand.
         return (await q('select 1 from callbacks b join contacts k on k.id = b.contact_id where k.phone = $1 and b.done_at is null', [customer])).length > 0
@@ -393,7 +395,7 @@ export class Calls extends EventEmitter {
   private async ringMobile(c: Live, p: Line): Promise<boolean> {
     const to = p.mobile!, busy = this.ofUser(p.id)
     if (this.monitors.has(p.id) || (busy && busy !== c) || !GATEWAYS.has(c.carrier) || destination(to) !== 'ok') return false
-    const ok = await this.db.tenant(c.tenantId, async q => (await q(`select calling_enabled and (select coalesce(sum(cost_estimate), 0) from calls where started_at > now() - interval '24 hours') < max_spend_per_day and (select count(*) from calls where ended_at is null) <= max_calls ok from tenants`))[0].ok)
+    const ok = await this.db.tenant(c.tenantId, async q => (await q(`select suspended_at is null and calling_enabled and (select coalesce(sum(cost_estimate), 0) from calls where started_at > now() - interval '24 hours') < max_spend_per_day and (select count(*) from calls where ended_at is null) <= max_calls ok from tenants`))[0].ok)
     if (!ok || c.over || c.userId) { if (!ok) void this.log(c, 'mobile_refused'); return false }
     const uuid = randomUUID(), m = c.mobile = { userId: p.id, uuid }, done = () => { void this.kill(uuid); if (c.mobile === m) c.mobile = undefined; return false }
     c.state = 'ringing'; if (!c.legs.size) void this.quiet(`uuid_broadcast ${c.customerUuid} ${RINGBACK} aleg`)
@@ -555,7 +557,7 @@ export class Calls extends EventEmitter {
       if (isEmergency(to.phone)) throw new CallError({ code: 'emergency', message: 'This system cannot reach 911 yet. Use a mobile phone now.' })
       phone = normalize(to.phone) ?? undefined; if (!phone) throw new CallError({ code: 'number', message: 'Enter a 10-digit US number.' }); if (phone === c.customer) throw new CallError({ code: 'target', message: 'This is the customer you are talking to.' })
       const no = await this.db.tenant(c.tenantId, async q => {
-        const t = (await q('select max_calls, max_spend_per_day, calling_enabled from tenants'))[0], n = (await q("select count(*) filter (where ended_at is null)::int active, coalesce(sum(cost_estimate) filter (where started_at > now() - interval '24 hours'), 0)::float spent from calls where ended_at is null or started_at > now() - interval '24 hours'"))[0]
+        const t = (await q('select max_calls, max_spend_per_day, calling_enabled and suspended_at is null calling_enabled from tenants'))[0], n = (await q("select count(*) filter (where ended_at is null)::int active, coalesce(sum(cost_estimate) filter (where started_at > now() - interval '24 hours'), 0)::float spent from calls where ended_at is null or started_at > now() - interval '24 hours'"))[0]
         name = (await q('select name from contacts where phone = $1', [phone]))[0]?.name ?? contactName(phone!)
         // The customer asked for this person now, so the hour of the day does not matter. Everything else does.
         return refuse(phone!, { enabled: t.calling_enabled, activeCalls: n.active, maxCalls: t.max_calls, userBusy: false, lastMinute: 0, maxPerMinute: 1, spentToday: n.spent, maxSpend: Number(t.max_spend_per_day), dnc: (await q('select 1 from dnc_entries where phone = $1', [phone])).length > 0, tz: null, overrideHours: true })

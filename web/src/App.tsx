@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { NavLink, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
-import { Activity as Pulse, BarChart3, BookUser, CheckSquare, ClipboardCheck, Delete, History, Inbox as InboxIcon, ListChecks, Menu, Moon, Phone, PhoneIncoming, PhoneMissed, Search, Settings2, SlidersHorizontal, Sun } from 'lucide-react'
+import { Activity as Pulse, BarChart3, BookUser, Building2, CheckSquare, ClipboardCheck, Delete, History, Inbox as InboxIcon, ListChecks, Menu, Moon, Phone, PhoneIncoming, PhoneMissed, Search, Settings2, SlidersHorizontal, Sun } from 'lucide-react'
 import { BRAND, COMPANY } from './brand'
 import { BlockedDial, CallStrip, Keys, ParkedCalls } from './components/CallStrip'
 import { Btn, Dialog, IconBtn, PRESENCE } from './components/ui'
@@ -18,15 +18,16 @@ import Personal from './pages/Personal'
 import { MonitorStrip } from './live/MonitorStrip'
 import { TasksPage } from './live/Tasks'
 import LiveCoaching from './live/LiveCoaching'
+import { CompaniesPage } from './live/Companies'
 import LiveAdmin, { liveAdminNav } from './live/LiveAdmin'
 
 const allNav = [
   ['Work', [['/inbox', 'Inbox', InboxIcon], ['/callbacks', 'Callbacks', PhoneMissed], ['/tasks', 'Tasks', CheckSquare], ['/dialer', 'Call lists', ListChecks], ['/contacts', 'Contacts', BookUser]]],
   ['Team', [['/live', 'Live board', Pulse], ['/history', 'Call history', History], ['/analytics', 'Analytics', BarChart3], ['/coaching', 'Coaching', ClipboardCheck]]],
-  ['Setup', [['/admin', 'Admin', Settings2], ['/me', 'My settings', SlidersHorizontal]]],
+  ['Setup', [['/admin', 'Admin', Settings2], ['/companies', 'Companies', Building2], ['/me', 'My settings', SlidersHorizontal]]],
 ] as const
 /** Sections without a server behind them yet are hidden in live mode, so pretend data never mixes with real data. */
-const useNav = () => { const admin = useStore(s => s.users.find(u => u.id === ME)?.role === 'Admin'); return allNav.map(([t, items]) => [t, items.filter(i => mode.live ? i[0] !== '/admin' || admin : i[0] !== '/tasks')] as const) }
+const useNav = () => { const admin = useStore(s => s.users.find(u => u.id === ME)?.role === 'Admin'), operator = useStore(s => s.rights.operator); return allNav.map(([t, items]) => [t, items.filter(i => i[0] === '/companies' ? operator : mode.live ? i[0] !== '/admin' || admin : i[0] !== '/tasks')] as const) }
 export const Mark = () => <svg width="28" height="28" viewBox="0 0 32 32" aria-hidden><rect width="32" height="32" rx="7" fill="#fff" /><path d="M7 10h7l5 12h6M7 22h5M20 10h5" stroke="#131c2e" strokeWidth="3" fill="none" strokeLinecap="round" /></svg>
 
 function DialPad({ onClose }: { onClose: () => void }) {
@@ -72,7 +73,7 @@ export default function App() {
       <Btn kind="call" icon={Phone} disabled={busy || !ready} onClick={() => setPad(true)}>Call</Btn></header>
     <main className="main" onClick={() => menu && setMenu(false)}>{!ready && <div className="banner" role="status" style={{ borderRadius: 0 }}>{link?.elsewhere ? <><span>Your calls ring in another tab or on another computer.</span><Btn disabled={busy} onClick={() => mode.takePhone()}>Use it here</Btn></> : <span>{link?.error ?? 'Connecting the phone. Calls will not reach you yet.'}</span>}</div>}<CallStrip /><ParkedCalls /><MonitorStrip /><div className="view" key={loc.pathname.split('/')[1]}><Routes>
       <Route path="/" element={<Navigate to="/inbox" replace />} /><Route path="/inbox/:id?" element={<Inbox />} /><Route path="/callbacks" element={<Callbacks />} /><Route path="/dialer" element={<Dialer />} /><Route path="/contacts" element={<Contacts />} />
-      <Route path="/live" element={<Live />} /><Route path="/history" element={<HistoryPage />} /><Route path="/analytics" element={<Analytics />} />{mode.live && <Route path="/tasks" element={<TasksPage />} />}{mode.live && <Route path="/coaching" element={<LiveCoaching />} />}{mode.live && isAdmin && <Route path="/admin/:section?/:id?" element={<LiveAdmin />} />}{!mode.live && <><Route path="/coaching" element={<Coaching />} /><Route path="/admin/:section?/:id?" element={<Admin />} /></>}<Route path="/me/:section?" element={<Personal />} /><Route path="*" element={<Navigate to="/inbox" replace />} /></Routes></div></main>
+      <Route path="/live" element={<Live />} /><Route path="/history" element={<HistoryPage />} /><Route path="/analytics" element={<Analytics />} />{mode.live && <Route path="/tasks" element={<TasksPage />} />}{mode.live && <Route path="/companies" element={<CompaniesPage />} />}{mode.live && <Route path="/coaching" element={<LiveCoaching />} />}{mode.live && isAdmin && <Route path="/admin/:section?/:id?" element={<LiveAdmin />} />}{!mode.live && <><Route path="/coaching" element={<Coaching />} /><Route path="/admin/:section?/:id?" element={<Admin />} /></>}<Route path="/me/:section?" element={<Personal />} /><Route path="*" element={<Navigate to="/inbox" replace />} /></Routes></div></main>
     {pad && <DialPad onClose={() => setPad(false)} />}{omni && <Omni onClose={() => setOmni(false)} />}
     <BlockedDial onOverride={reason => { const p = get().pendingDial!; if (!mode.live) saveSetting('audit:calls', [{ at: Date.now(), who: me.name, what: `Called ${p.contact.name} outside hours (${clock(Date.now(), p.contact.tz)} local): ${reason}` }, ...((get().settings['audit:calls'] as unknown[]) ?? [])].slice(0, 100)); dialContact(p.contact, undefined, reason) }} />
     <div className="toasts" role="status">{toasts.map(t => <div className="toast" key={t.id}>{t.text}{t.undo && <button type="button" onClick={() => { t.undo!(); closeToast(t.id) }}>Undo</button>}</div>)}</div>

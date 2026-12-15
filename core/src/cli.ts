@@ -1,4 +1,4 @@
-/** Runs as the database owner: node src/cli.ts migrate | add-company | add-user | add-number | limits | own-numbers | reset-second-step | ai-limit */
+/** Runs as the database owner: node src/cli.ts migrate | add-company | add-user | add-number | limits | own-numbers | reset-second-step | ai-limit | operator */
 import { readdir, readFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline/promises'
 import pg from 'pg'
@@ -60,7 +60,12 @@ async function resetSecondStep([email]: string[]) {
   await c.query('delete from sessions where user_id = $1', [r.rows[0].id]); await c.query("insert into audit_log (tenant_id, action, detail) values ($1,'second_step_reset',$2)", [r.rows[0].tenant_id, JSON.stringify({ id: r.rows[0].id, by: 'operator' })])
   console.log('Second step removed. The password stays the same.')
 }
-const commands: Record<string, (a: string[]) => Promise<void>> = { migrate, 'add-company': addCompany, 'add-user': addUser, 'add-number': addNumber, limits, 'own-numbers': ownNumbers, 'reset-second-step': resetSecondStep, 'ai-limit': aiLimit }
+/** Opens the page "Companies": all companies of this service, their ceilings and numbers. Give it to as few people as possible. */
+async function operator([email, on = 'on']: string[]) {
+  const r = await c.query('update users set operator = $2 where lower(email) = lower($1) and active returning id', [email ?? '', on === 'on']); if (!r.rowCount) die('No such person')
+  await c.query('delete from sessions where user_id = $1', [r.rows[0].id]); console.log(on === 'on' ? 'Done. They sign in again and must set up the second step first.' : 'Done. This person no longer sees other companies.')
+}
+const commands: Record<string, (a: string[]) => Promise<void>> = { migrate, 'add-company': addCompany, 'add-user': addUser, 'add-number': addNumber, limits, 'own-numbers': ownNumbers, 'reset-second-step': resetSecondStep, 'ai-limit': aiLimit, operator }
 try { const run = commands[cmd] ?? die('Commands: ' + Object.keys(commands).join(', ')); await c.connect(); await run(args) }
 catch (e) { console.error((e as Error).message); process.exitCode = 1 }
 finally { await c.end().catch(() => {}) }

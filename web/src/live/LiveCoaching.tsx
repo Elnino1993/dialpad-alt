@@ -5,7 +5,7 @@ import type { Activity } from '../data/types'
 import { dayTime, fmtDur } from '../lib'
 import { ME } from '../mode'
 import { CallCard } from '../pages/Inbox'
-import { contactOf, deptName, toast, useStore, userName } from '../store'
+import { contactOf, deptName, toast, useStore, userName, inTeam } from '../store'
 import { api } from './api'
 
 interface Card { id: string; name: string; items: string[]; deptId: string | null }
@@ -34,7 +34,7 @@ export default function LiveCoaching() {
   const saveCard = async () => { if (!edit) return; const b = { name: edit.name.trim(), items: [...new Set(items.split('\n').map(x => x.trim()).filter(x => x.length > 1))].slice(0, 15), deptId: edit.deptId }; try { await api('/scorecards' + (edit.id && '/' + edit.id), b, edit.id ? 'PUT' : 'POST'); setEdit(undefined); await load(); toast('Checklist saved. It applies to new calls.') } catch (e) { toast((e as Error).message) } }
   const start = (c: Card) => { setItems(c.items.join('\n')); setEdit(c) }
   return <Page wide title="Coaching" intro={boss ? 'Review real calls against a short checklist and leave feedback.' : 'Your calls, how they went, and feedback from your supervisor.'} actions={boss && <><Seg label="View" value={tab} onChange={setTab} options={[['calls', 'Calls'], ['cards', 'Checklists']]} />{tab === 'cards' && <Btn kind="primary" icon={Plus} onClick={() => start(fresh())}>New checklist</Btn>}</>}>
-    {tab === 'calls' ? <>{boss && <div><select aria-label="Person" value={who} onChange={e => setWho(e.target.value)}><option value="">Everyone</option>{users.map(u => <option key={u.id} value={u.id}>{u.name}</option>)}</select></div>}
+    {tab === 'calls' ? <>{boss && <div><select aria-label="Person" value={who} onChange={e => setWho(e.target.value)}><option value="">Everyone</option>{users.filter(u => inTeam(u.id)).map(u => <option key={u.id} value={u.id}>{u.name}</option>)}</select></div>}
       <Table rows={rows} empty="No recorded conversations in the last 14 days" onRow={show} cols={[...(boss ? [{ key: 'w', label: 'Person', sort: (a: Activity) => userName(a.agentId), render: (a: Activity) => userName(a.agentId) }] : []), { key: 'c', label: 'Customer', render: a => contactOf(a.contactId)?.name }, { key: 'at', label: 'Call', sort: a => a.at, render: a => `${dayTime(a.at)}, ${fmtDur(a.secs ?? 0)}` },
         { key: 's', label: 'Automatic score', num: true, sort: a => a.score ?? -1, render: a => a.score != null ? <Tag tone={scoreTone(a.score)}>{a.score}</Tag> : '' }, { key: 'r', label: 'Review', render: a => { const x = of(a.id); return !x ? <span className="dim">None yet</span> : <>{x.checks.filter(c => c.met).length} of {x.checks.length} met {!x.seen && a.agentId === ME && <Tag tone="info">New</Tag>}</> } }]} /></>
       : d.cards.length ? <section className="panel">{d.cards.map(c => <div className="setrow" key={c.id} style={{ cursor: 'default' }}><span><b>{c.name}</b><small>{c.deptId ? `For ${deptName(c.deptId)}` : 'For all departments'}. {c.items.join(', ')}</small></span><Btn aria-label={`Edit ${c.name}`} onClick={() => start(c)}>Edit</Btn></div>)}</section> : <Empty title="No checklists yet">Write down what a good call includes. Reviews and automatic scores use this list.</Empty>}

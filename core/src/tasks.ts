@@ -1,5 +1,5 @@
 import type { FastifyInstance, FastifyReply } from 'fastify'
-import { OUTCOMES, type Person } from './crm.ts'
+import { OUTCOMES, sees, type Person } from './crm.ts'
 import type { Db, Query, Row } from './db.ts'
 import type { Holiday } from './rules.ts'
 
@@ -10,8 +10,8 @@ export async function clockOf(q: Query, officeId: string | null): Promise<{ tz: 
 
 const TASK = `select t.id, t.title, t.contact_id "contactId", t.call_id "callId", t.owner_id "ownerId", t.created_by "by", t.rule_id is not null auto, extract(epoch from t.due_at)::float * 1000 due, extract(epoch from t.created_at)::float * 1000 as at, t.done_at is not null done from tasks t`
 export const taskRows = (q: Query, where: string, p: unknown[] = []) => q(`${TASK} ${where}`, p)
-/** People see their own tasks, those they gave to someone, and those nobody has. Supervisors see all. */
-export const maySeeTask = (u: { id: string; role: string }, t: Row) => u.role !== 'agent' || !t.ownerId || t.ownerId === u.id || t.by === u.id
+/** People see their own tasks, those they gave to someone, and those nobody has. Supervisors see those of their people. */
+export const maySeeTask = (u: Person, t: Row) => { const s = sees(u); return !s || !t.ownerId || s.includes(t.ownerId) || t.by === u.id }
 
 const uuid = { type: 'string', format: 'uuid' }, maybe = { anyOf: [uuid, { type: 'null' }] }, bool = { type: 'boolean' }, text = (maxLength: number) => ({ type: 'string', minLength: 1, maxLength }), idParams = { type: 'object', properties: { id: uuid } }
 const body = (required: string[], properties: object) => ({ type: 'object', additionalProperties: false, required, properties, minProperties: 1 }), due = { type: 'number', minimum: 1.7e12, maximum: 4e12 }
