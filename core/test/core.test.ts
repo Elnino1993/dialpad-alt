@@ -1043,3 +1043,14 @@ test('billing clock: warns about newcomers, graduates paying ones, holds after 7
   await t.admin("update tenants set plan_id = null, stripe_customer = null, stripe_subscription = null, billing_state = 'none', failed_at = null, billing_hold = false, billing_suspended = false, suspended_at = null, new_until = null, max_people = null, max_numbers = null, sent_seats = null, sent_numbers = null, warned_on = null")
   await t.admin('delete from plans'); await app.close()
 })
+test('billing clock: a company without a plan is never held, paused, graduated, warned about or counted', async () => {
+  const pay = new FakePayments(), mail = new MemoryMailer(), now = new Date(), day = 86400_000
+  await t.admin("update tenants set plan_id = null, stripe_subscription = 'sub_b', billing_state = 'past_due', failed_at = $2, new_until = $3, calls_ceiling = 2, max_calls = 2, max_people = 3, warned_on = null where id = $1", [other.id, new Date(now.getTime() - 40 * day), new Date(now.getTime() - day)])
+  const ids = (await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, status, started_at, ended_at) select $1, 'out', $2, '+12125550140', 'bulkvs', 'no-answer', $3::timestamptz - interval '20 minutes', $3::timestamptz - interval '20 minutes' + interval '4 seconds' from generate_series(1, 31) returning id", [other.id, CUSTOMER, now])).map(r => r.id)
+  process.env.OPERATOR_MAIL = 'ops@switchyard.test'; const before = (await t.admin('select count(*)::int n from audit_log where tenant_id = $1', [other.id]))[0].n
+  const r = await billingClock(t.db, pay, mail, now), a = (await t.admin('select * from tenants where id = $1', [other.id]))[0]
+  assert.deepEqual(r, { held: 0, suspended: 0, graduated: 0, synced: 0 }); assert.deepEqual([a.billing_hold, a.billing_suspended, a.suspended_at, a.calls_ceiling, a.max_people, a.warned_on, a.sent_seats], [false, false, null, 2, 3, null, null])
+  assert.equal(pay.of('setQuantities').length, 0); assert.equal(mail.sent.length, 0); assert.equal((await t.admin('select count(*)::int n from audit_log where tenant_id = $1', [other.id]))[0].n, before)
+  delete process.env.OPERATOR_MAIL; await t.admin('delete from calls where id = any($1)', [ids])
+  await t.admin("update tenants set stripe_subscription = null, billing_state = 'none', failed_at = null, new_until = null, max_people = null, calls_ceiling = 5 where id = $1", [other.id])
+})
