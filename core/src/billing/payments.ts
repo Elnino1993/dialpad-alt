@@ -50,6 +50,14 @@ type Kind = 'seat' | 'number'
 const kind = (i: Stripe.SubscriptionItem) => i.price.metadata.kind as Kind | undefined
 const prices = (p: PlanRow) => { if (!p.stripe_seat_price || !p.stripe_number_price) throw new Error(`Plan ${p.name} is not in Stripe yet.`); return { seat: p.stripe_seat_price, number: p.stripe_number_price } }
 
+/** Null without STRIPE_SECRET: billing is off. STRIPE_HOST is host:port:protocol, for the fake Stripe of the stand. Throws on settings that cannot work. */
+export function paymentsFromEnv(env: Record<string, string | undefined> = process.env): Payments | null {
+  const h = /^([^:]+):(\d+):(https?)$/.exec(env.STRIPE_HOST ?? ''); if (env.STRIPE_HOST && !h) throw new Error('STRIPE_HOST must be host:port:protocol')
+  if (!env.STRIPE_SECRET) return null
+  if (!env.STRIPE_WEBHOOK_SECRET) throw new Error('Missing STRIPE_WEBHOOK_SECRET in the environment')
+  return stripePayments(env.STRIPE_SECRET, env.STRIPE_WEBHOOK_SECRET, h ? { host: h[1], port: Number(h[2]), protocol: h[3] as 'http' | 'https' } : undefined)
+}
+
 /** `host` points the SDK elsewhere, at the fake Stripe of the stand. The API version is the one the SDK is built for. */
 export function stripePayments(secret: string, webhookSecret: string, host?: { host: string; port: number; protocol: 'http' | 'https' }): Payments {
   const stripe = new Stripe(secret, { maxNetworkRetries: 2, ...host })

@@ -70,9 +70,14 @@ WATCH_STATE=$RUN/watch.json
 BAN_FILE=$RUN/ban.list
 MAIL_URL=log
 NODE_EXTRA_CA_CERTS=
+STRIPE_SECRET=sk_test_stand
+STRIPE_WEBHOOK_SECRET=whsec_stand
+STRIPE_HOST=127.0.0.1:12111:http
 E
 sleep 4
 [ -x /opt/whisper/whisper-cli ] || sudo bash "$REPO/deploy/whisper.sh" small
+# A pretend Stripe: Checkout pages, and signed events to the call service through Caddy, as Stripe sends them.
+spawn stripe env FAKE_STRIPE_PORT=12111 FAKE_STRIPE_WEBHOOK=https://$DOMAIN/stripe/webhook FAKE_STRIPE_WEBHOOK_SECRET=whsec_stand node "$REPO/deploy/dev/stripe/fake.mjs"
 (cd "$REPO/core"; set -a; . "$RUN/env"; set +a; spawn service node src/main.ts; spawn outbox node src/outbox.ts; TRANSCRIBE_THREADS=4 spawn transcribe nice -n 19 node src/transcribe.ts)
 [ -d "$REPO/web/dist" ] && [ -z "${REBUILD:-}" ] || (cd "$REPO/web" && npm ci --no-fund --no-audit >/dev/null && npm run build >/dev/null)
 sed "s#/opt/switchyard/web/dist#$REPO/web/dist#; s#email {\$ACME_EMAIL}#local_certs#" "$REPO/deploy/Caddyfile" > "$RUN/Caddyfile"

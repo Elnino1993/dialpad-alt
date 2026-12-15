@@ -1194,3 +1194,35 @@ test('Stripe adapter: the portal only offers the card and invoices, made once an
     assert.equal(refusedByStripe(new Error('socket hang up')), false); assert.equal(refusedByStripe({ type: 'StripeIdempotencyError', statusCode: 409 }), false); assert.equal(refusedByStripe({ type: 'StripeCardError', statusCode: 402 }), true)
   } finally { server.close() }
 })
+test('fake Stripe of the stand: the real adapter makes a plan, a sign-up pays on its page, and the events it signs move the company', async () => {
+  const { fakeStripe } = await import('../../deploy/dev/stripe/fake.mjs' as string), o = { webhook: '', secret: 'whsec_fake' }, fake = fakeStripe(o), mail = new MemoryMailer()
+  await new Promise<void>(ok => fake.listen(0, '127.0.0.1', ok)); const port = (fake.address() as net.AddressInfo).port, base = `http://127.0.0.1:${port}`
+  const pay = stripePayments('sk_test_fake', o.secret, { host: '127.0.0.1', port, protocol: 'http' }), app = build(t.db, calls, new SipLogins('phone.test'), { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k'), pay, mail })
+  await app.listen({ host: '127.0.0.1', port: 0 }); o.webhook = `http://127.0.0.1:${(app.server.address() as net.AddressInfo).port}/stripe/webhook`
+  const post = (url: string, payload: object) => app.inject({ method: 'POST', url, payload, headers: { origin: ORIGIN } })
+  const event = async (type: string, data: object) => (await fetch(base + '/_test/event', { method: 'POST', body: JSON.stringify({ type, data }) })).json() as Promise<{ status: number }>
+  const company = async () => (await t.admin("select * from tenants where name = 'Fake Pay Co'"))[0]
+  try {
+    await t.admin('update users set operator = true where id = $1', [co.users[0]]); const op = await client(app, 'ann@example.com')
+    await t.admin("insert into user_totp (user_id, secret, confirmed) values ($1,'x',true) on conflict (user_id) do update set confirmed = true", [co.users[0]]) // signed in before, so no code is asked
+    let r = await op.post('/api/owner/plans', { name: 'Fake Stripe', public: true, seatCents: 2500, minutesPerSeat: 500, overageCentsPerMin: 2, numberCents: 500 }); assert.equal(r.statusCode, 200, r.body); const plan = r.json(); assert.equal(plan.inStripe, true)
+    await post('/api/signup/start', { company: 'Fake Pay Co', name: 'Lee', email: 'lee@fakepay.test' }); const token = /#([\w-]+)/.exec(mail.sent.at(-1)!.text)![1]
+    assert.equal((await post('/api/signup/confirm', { token, password: 'a good long password' })).statusCode, 200)
+    r = await post('/api/signup/checkout', { token, planId: plan.id }); assert.equal(r.statusCode, 200, r.body); const url = r.json().url; assert.ok(url.startsWith(base + '/pay/'), url)
+    assert.match(await (await fetch(url)).text(), /<button type="submit">Pay<\/button>/)
+    const paid = await fetch(url, { method: 'POST', redirect: 'manual' }); assert.equal(paid.status, 303, await paid.text()); assert.equal(paid.headers.get('location'), ORIGIN + '/start.html?done=1')
+    let c = await company(); assert.deepEqual([c.plan_id, c.billing_state, c.paid_cents, c.max_people], [plan.id, 'active', 2500, 3]); assert.match(c.stripe_customer, /^cus_/); assert.match(c.stripe_subscription, /^sub_/); assert.ok(c.period_end)
+    assert.equal((await post('/api/login', { email: 'lee@fakepay.test', password: 'a good long password' })).statusCode, 200)
+    assert.equal((await event('invoice.payment_failed', { subscription: c.stripe_subscription })).status, 200); assert.equal((await company()).billing_state, 'past_due')
+    assert.equal((await event('invoice.paid', { subscription: c.stripe_subscription })).status, 200); c = await company(); assert.deepEqual([c.billing_state, c.failed_at], ['active', null])
+    // The rest of the adapter against the fake: what the clock, the operator and the webhook ask of Stripe.
+    const sub = c.stripe_subscription, charge = (await pay.paymentOf(c.paid_invoice))!; assert.match(charge, /^pi_/); assert.equal(await pay.trialEnd(sub), null)
+    await pay.setQuantities(sub, 2, 1); await pay.coupon(sub, 10, 2, 'k'); await pay.trialUntil(sub, new Date(Date.now() + 86400_000)); assert.ok(await pay.trialEnd(sub)); await pay.cancelAtEnd(sub)
+    await pay.refund(charge, 100, 'r1'); await pay.refund(charge, 100, 'r1'); await assert.rejects(pay.refund(charge, 2500), /more than/, 'only 2400 is left after one refund, the retry was the same one')
+    assert.match(await pay.portal(c.stripe_customer, ORIGIN, await pay.portalConfiguration()), /\/portal\?back=/); await pay.cancelNow(sub); await pay.cancelNow(sub)
+    assert.equal((await (await fetch(o.webhook, { method: 'POST', headers: { 'content-type': 'application/json', 'stripe-signature': 't=1,v1=00' }, body: '{}' })).status), 400)
+  } finally {
+    await t.admin('delete from signups'); await t.admin('update tenants set plan_id = null, pending_plan_id = null'); await t.admin('delete from plans'); await t.admin('delete from user_totp'); await t.admin('update users set operator = false')
+    await app.close(); fake.closeAllConnections(); fake.close()
+  }
+})
