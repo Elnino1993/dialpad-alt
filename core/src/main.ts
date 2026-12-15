@@ -7,6 +7,7 @@ import { build, buildDirectory } from './server.ts'
 import { deskDirectory, watchPhoneLogins } from './devices.ts'
 import { housekeeping } from './housekeeping.ts'
 import { mailer } from './mail.ts'
+import { stripePayments } from './billing/payments.ts'
 import { withSounds } from './sounds.ts'
 import { lateTasks } from './tasks.ts'
 import { Vault } from './totp.ts'
@@ -21,8 +22,11 @@ const calls = new Calls(db, esl, { sipDomain: domain, soundsDir: env('SOUNDS_DIR
 const stale = (await db.system('select close_stale_calls() n'))[0].n
 if (stale) console.log(`${stale} unfinished calls closed after a restart`)
 const vault = new Vault(env('APP_SECRET'))
-const mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${domain}>`); void mail // used by the sign-up and billing routes next
-const web = build(db, calls, logins, { origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault })
+const mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${domain}>`)
+// Billing runs only where Stripe is set up. STRIPE_HOST is host:port:protocol, for the fake Stripe of the stand.
+const stripeHost = /^([^:]+):(\d+):(https?)$/.exec(process.env.STRIPE_HOST ?? ''); if (process.env.STRIPE_HOST && !stripeHost) { console.error('STRIPE_HOST must be host:port:protocol'); process.exit(1) }
+const pay = process.env.STRIPE_SECRET ? stripePayments(process.env.STRIPE_SECRET, env('STRIPE_WEBHOOK_SECRET'), stripeHost ? { host: stripeHost[1], port: Number(stripeHost[2]), protocol: stripeHost[3] as 'http' | 'https' } : undefined) : null
+const web = build(db, calls, logins, { origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, mail })
 const dir = buildDirectory(logins, env('DIRECTORY_SECRET'), () => calls.status(), (tenantId, callId) => calls.emit('saved', tenantId, callId), (tenantId, contactId) => calls.emit('contact', tenantId, contactId), (user, asked) => deskDirectory(db, vault, domain, user, asked))
 const inbound = inboundServer(c => void calls.incoming(c).catch(e => console.error('incoming call:', e.message)))
 await dir.listen({ host: '127.0.0.1', port: 8081 })

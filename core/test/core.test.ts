@@ -23,10 +23,11 @@ import { deskDirectory, watchPhoneLogins } from '../src/devices.ts'
 import { Disconnected, Zoho } from '../src/zoho.ts'
 import { createServer } from 'node:http'
 import Anthropic from '@anthropic-ai/sdk'
+import Stripe from 'stripe'
 import { claude, grade, insightNext, question, Unavailable, Unusable, type Answer, type Job } from '../src/insight.ts'
 import { dialogue, hideNumbers, transcribeNext, type Hear } from '../src/transcribe.ts'
 import { mailer, MemoryMailer } from '../src/mail.ts'
-import { FakeEsl, fakeSpeak, testDb, until, wait } from './helpers.ts'
+import { FakeEsl, FakePayments, fakeSpeak, testDb, until, wait } from './helpers.ts'
 
 const CUSTOMER = '+13055550123', LINE = '+19545550140', why = { overrideReason: 'test' }
 let t: Awaited<ReturnType<typeof testDb>>, co: Awaited<ReturnType<typeof t.company>>, other: typeof co, esl: FakeEsl, calls: Calls, seen: [string, CallView][], online: Set<string>
@@ -802,4 +803,27 @@ test('mail: log mailer prints, memory mailer keeps, other schemes are refused', 
   assert.equal(lines.length, 1); assert.ok(lines[0].startsWith('mail to a@b.c: Hello'))
   assert.throws(() => mailer('ftp://x', 'x@y.z'), /Unsupported MAIL_URL/)
   const m = new MemoryMailer(); await m.send('a@b.c', 'Hi', 'Text'); assert.deepEqual(m.sent, [{ to: 'a@b.c', subject: 'Hi', text: 'Text' }])
+})
+
+test('plans: the operator keeps them in Stripe, a new price reaches subscribers next period with a mail', async () => {
+  const pay = new FakePayments(), mail = new MemoryMailer(), app = build(t.db, calls, new SipLogins('phone.test'), { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k'), pay, mail })
+  await role('ann', 'admin'); await role('bob', 'admin'); await role('eve', 'admin'); await t.admin('update users set owner = false'); await t.admin('update users set owner = true where id = $1', [co.users[1]])
+  await t.admin('update users set operator = true where id = $1', [co.users[0]]); const op = await client(app, 'ann@example.com'), eve = await client(app, 'eve@example.com'), off = build(t.db, calls, new SipLogins('phone.test'), { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k'), pay: null }), op2 = await client(off, 'ann@example.com')
+  await t.admin("insert into user_totp (user_id, secret, confirmed) values ($1,'x',true) on conflict (user_id) do update set confirmed = true", [co.users[0]]) // signed in before, so no code is asked
+  const plan = { name: 'Team', public: true, seatCents: 2000, minutesPerSeat: 1000, overageCentsPerMin: 2, numberCents: 500, numbersIncluded: 1, aiCentsPerMin: null, smsCents: null, trialDays: 14, taxPercent: 0, newDays: 14, newCalls: 2, newSpend: 5, newPeople: 3, newNumbers: 1 }
+  assert.equal((await eve.get('/api/owner/plans')).statusCode, 403); assert.equal((await eve.post('/api/owner/plans', plan)).statusCode, 403); assert.equal(pay.calls.length, 0)
+  let r = await op.post('/api/owner/plans', plan); assert.equal(r.statusCode, 200, r.body); const id = r.json().id
+  assert.equal(pay.of('syncPlan').length, 1); const [saved] = await t.admin('select * from plans where id = $1', [id]); assert.deepEqual([saved.stripe_product, saved.stripe_seat_price, saved.stripe_number_price], ['prod_' + id, `price_seat_${id}_2000`, `price_number_${id}_500`])
+  assert.equal((await op.get('/api/owner/plans')).json().find((p: any) => p.id === id).seatCents, 2000); assert.ok((await t.db.system('select * from public_plans()')).some(p => p.id === id))
+  await t.admin("update tenants set plan_id = $2, stripe_subscription = 'sub_a', period_end = '2027-01-15T12:00:00Z' where id = $1", [co.id, id])
+  r = await op.patch('/api/owner/plans/' + id, { name: 'Team plus' }); assert.equal(r.statusCode, 200, r.body); assert.equal(pay.of('moveToPrices').length, 0, 'the name is not a price'); assert.equal(mail.sent.length, 0)
+  r = await op.patch('/api/owner/plans/' + id, { seatCents: 2500 }); assert.equal(r.statusCode, 200, r.body)
+  const moved = pay.of('moveToPrices'); assert.equal(moved.length, 1); assert.equal(moved[0][0], 'sub_a'); assert.equal((moved[0][1] as any).stripe_seat_price, `price_seat_${id}_2500`); assert.equal(pay.of('setQuantities').length, 0)
+  assert.equal(mail.sent.length, 1); assert.equal(mail.sent[0].to, 'bob@example.com'); assert.match(mail.sent[0].subject, /Your price changes on January 15, 2027/); assert.equal((await t.admin('select stripe_seat_price from plans where id = $1', [id]))[0].stripe_seat_price, `price_seat_${id}_2500`)
+  assert.equal((await op.patch('/api/owner/plans/' + id, { seatCents: -1 })).statusCode, 400)
+  assert.equal((await op.post(`/api/owner/plans/${id}/archive`)).statusCode, 200); assert.equal((await t.db.system('select * from public_plans()')).some(p => p.id === id), false); assert.equal((await op.patch('/api/owner/plans/' + id, { seatCents: 1 })).statusCode, 404, 'an archived plan stays as it was')
+  const body = Buffer.from(JSON.stringify({ id: 'evt_1', object: 'event', type: 'invoice.paid' })), sig = new Stripe('sk_test_offline').webhooks.generateTestHeaderString({ payload: body.toString(), secret: pay.webhookSecret })
+  assert.equal(pay.event(body, sig).id, 'evt_1'); assert.throws(() => pay.event(body, sig + '0'), /signature/i); assert.throws(() => pay.event(Buffer.from(body.toString().replace(',', ', ')), sig), /signature/i)
+  for (const res of [await op2.get('/api/owner/plans'), await op2.post('/api/owner/plans', plan)]) { assert.equal(res.statusCode, 503); assert.equal(res.json().code, 'billing-off') }
+  await t.admin('update tenants set plan_id = null, stripe_subscription = null, period_end = null'); await t.admin('delete from plans'); await t.admin('delete from user_totp'); await t.admin('update users set operator = false, owner = false'); for (const w of ['ann', 'bob', 'eve']) await role(w, 'agent'); await app.close(); await off.close()
 })

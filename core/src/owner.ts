@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs'
-import type { FastifyInstance } from 'fastify'
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { hashPassword, sha256, token } from './auth.ts'
 import { requireCapacity } from './billing/caps.ts'
 import type { Person } from './crm.ts'
@@ -11,10 +11,13 @@ const str = (maxLength: number) => ({ type: 'string', minLength: 1, maxLength, p
 const VERSION = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version
 const no = (message: string, statusCode = 409) => Object.assign(new Error(message), { statusCode })
 
+/** For every /api/owner/* route. The database checks the right once more. */
+export async function operatorOnly(req: FastifyRequest, reply: FastifyReply) { if (!req.user?.operator) return reply.code(403).send({ code: 'role', message: 'Only the operator of this service can do this.' }) }
+
 /** The desk of whoever runs this service: companies, their ceilings and numbers. It shows figures only. The database checks the right once more. */
 export function ownerRoutes(root: FastifyInstance, db: Db, hooks: { paused(tenantId: string): void; reload(tenantId: string): void; system(): Promise<{ name: string; ok: boolean; text: string }[]>; live(): number }) {
   root.register(async app => {
-    app.addHook('preHandler', async (req, reply) => { if (!req.user?.operator) return reply.code(403).send({ code: 'role', message: 'Only the operator of this service can do this.' }) })
+    app.addHook('preHandler', operatorOnly)
     const me = (r: { user?: Person }) => r.user!.id, link = () => { const t = token(); return { t, hash: sha256(t), until: new Date(Date.now() + HOURS * 3600_000) } }
     const taken = (e: { code?: string; constraint?: string }): never => { if (e.code === '23505') throw no(e.constraint === 'numbers_pkey' ? 'This number already belongs to a company.' : 'This email is already in use.'); if (e.code === '23503') throw no('Company not found.', 404); throw e }
     app.get('/api/owner/companies', async req => (await db.system('select * from desk_companies($1)', [me(req)])).map(c => ({ id: c.id, name: c.name, since: c.created_at, pausedAt: c.suspended_at, people: c.people, numbers: c.numbers, maxCalls: c.calls_ceiling, maxSpend: c.spend_ceiling, maxAi: c.ai_ceiling, ownNumbers: c.can_add_numbers, live: c.live, calls: c.calls, minutes: c.minutes, spent: c.spent, spentToday: c.spent_today, ai: c.ai, lastCall: c.last_call, mine: c.id === req.user!.tenantId })))

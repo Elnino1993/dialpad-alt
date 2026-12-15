@@ -5,6 +5,8 @@ import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify'
 import cookie from '@fastify/cookie'
 import { adminRoutes, inviteRoutes } from './admin.ts'
 import { PlanLimit } from './billing/caps.ts'
+import type { Payments } from './billing/payments.ts'
+import { planRoutes } from './billing/plans.ts'
 import { boardRoutes } from './board.ts'
 import { checkPassword, NOT_FOUND, same, sha256, SipLogins, token, turn } from './auth.ts'
 import { deviceRoutes } from './devices.ts'
@@ -21,11 +23,12 @@ import { Tickets, totpRoutes, Vault, verifySecond } from './totp.ts'
 import { checks, watchEnv, type Status } from './watch.ts'
 import { callPatch, contactRows, crmRoutes, mayHear, maySql, sees, type Patch, type Person } from './crm.ts'
 import { ownerRoutes } from './owner.ts'
+import { mailer, type Mailer } from './mail.ts'
 import { usageRoutes } from './usage.ts'
 import { reportRoutes } from './report.ts'
 import { isOpen, type Hours } from './rules.ts'
 
-export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** For tests. */ get?: typeof fetch }
+export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** Null when Stripe is not set up. */ pay?: Payments | null; mail?: Mailer; /** For tests. */ get?: typeof fetch }
 declare module 'fastify' { interface FastifyRequest { user?: Person; totp?: boolean; mustEnroll?: boolean; session?: string } }
 
 const SESSION = 12 * 3600, COOKIE = '__Host-sy'
@@ -178,6 +181,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   const drop = (id: string) => { streams.get(id)?.forEach(r => r.raw.end()) }
   adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick: id => { logins.revoke(sipUser(id)); drop(id) } })
   usageRoutes(app, db); reportRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: t => { for (const [id, u] of who) if (u.tenantId === t) { logins.revoke(sipUser(id)); drop(id) } } })
+  planRoutes(app, db, cfg.pay ?? null, cfg.mail ?? mailer('log', ''))
   crmRoutes(app, db, { send, waiting: t => calls.waiting(t), parked: t => calls.parkedOf(t), presence: t => db.tenant(t, async q => (await q(`select u.id, u.name, u.email, u.office_id "officeId", coalesce(u.extension, '') extension, coalesce((select min(e164) from numbers n where n.user_id = u.id and n.active), '') number, initcap(u.role) as role, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u where u.active order by u.name`)).map(u => ({ ...u, ...presenceOf(u.id) }))) })
   app.post<{ Body: { to: string; from?: string; overrideReason?: string } }>('/api/calls', { schema: { body: body(['to'], { to: str(30), from: str(16), overrideReason: str(200) }) } }, async req => calls.dial(req.user!, req.body.to, req.body))
   app.post<{ Params: { id: string } }>('/api/calls/:id/hangup', { schema: { params: idParams } }, async req => { await calls.hangup(req.user!.id, req.params.id); return { ok: true } })

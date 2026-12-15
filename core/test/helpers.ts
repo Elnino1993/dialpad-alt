@@ -5,6 +5,7 @@ import type { Db, Row } from '../src/db.ts'
 import type { Esl } from '../src/esl.ts'
 import { hashPassword } from '../src/auth.ts'
 import { DEFAULT_TEXT, type Speak } from '../src/voice.ts'
+import { stripePayments, type Payments, type PlanRow, type StripeEvent } from '../src/billing/payments.ts'
 
 export const wait = (ms = 5) => new Promise<void>(r => setTimeout(r, ms))
 export async function until(fn: () => unknown, what = 'condition') { for (let i = 0; i < 400; i++) { if (await fn()) return; await wait() } throw new Error('timed out: ' + what) }
@@ -75,3 +76,20 @@ export class FakeEsl extends EventEmitter implements Esl {
 
 /** Names files after their text, so tests can see what the caller heard. */
 export const fakeSpeak: Speak = async text => `/s/${Object.entries(DEFAULT_TEXT).find(x => x[1] === text)?.[0] ?? text.replace(/\W+/g, '_')}.wav`
+
+/** Stands in for Stripe. Price ids follow the amounts, so a changed amount gives a new price as in Stripe. Event signatures are checked for real, against `webhookSecret`. */
+export class FakePayments implements Payments {
+  calls: [string, unknown[]][] = []
+  webhookSecret = 'whsec_test'
+  private note(method: string, ...args: unknown[]) { this.calls.push([method, args]) }
+  of(method: string) { return this.calls.filter(c => c[0] === method).map(c => c[1]) }
+  async syncPlan(p: PlanRow) { this.note('syncPlan', p); return { product: p.stripe_product ?? 'prod_' + p.id, seatPrice: `price_seat_${p.id}_${p.seat_cents}`, numberPrice: `price_number_${p.id}_${p.number_cents}` } }
+  async checkout(o: Parameters<Payments['checkout']>[0]) { this.note('checkout', o); return 'https://checkout.test/' + o.ref }
+  async portal(customer: string, returnUrl: string) { this.note('portal', customer, returnUrl); return 'https://portal.test/' + customer }
+  async setQuantities(subscription: string, seats: number, numbers: number) { this.note('setQuantities', subscription, seats, numbers) }
+  async moveToPrices(subscription: string, plan: PlanRow) { this.note('moveToPrices', subscription, plan) }
+  async addLine(o: Parameters<Payments['addLine']>[0]) { this.note('addLine', o) }
+  async refund(charge: string, cents?: number) { this.note('refund', charge, cents) }
+  async coupon(subscription: string, percentOff: number, months: number) { this.note('coupon', subscription, percentOff, months) }
+  event(raw: Buffer, signature: string): StripeEvent { this.note('event', raw, signature); return stripePayments('sk_test_offline', this.webhookSecret).event(raw, signature) }
+}

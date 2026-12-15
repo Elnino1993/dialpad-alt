@@ -27,3 +27,21 @@ create function public_plans() returns table (id uuid, name text, seat_cents int
   select id, name, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, numbers_included, trial_days from plans where public and archived_at is null order by seat_cents, name $$;
 revoke all on function public_plans from public;
 grant execute on function public_plans to switchyard_app;
+
+-- The operator's plans. Saving takes the whole plan; the Stripe ids are stored after Stripe has them.
+create function desk_plans(p_by uuid) returns setof plans language plpgsql security definer set search_path = public, pg_temp as $$ begin perform desk_check(p_by);
+  return query select * from plans order by archived_at nulls first, seat_cents, name; end $$;
+create function desk_save_plan(p_by uuid, p_id uuid, p jsonb) returns setof plans language plpgsql security definer set search_path = public, pg_temp as $$ declare r plans := jsonb_populate_record(null::plans, p); begin perform desk_check(p_by);
+  if p_id is null then return query insert into plans (name, public, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, numbers_included, ai_cents_per_min, sms_cents, trial_days, tax_percent, new_days, new_calls, new_spend, new_people, new_numbers)
+    values (r.name, r.public, r.seat_cents, r.minutes_per_seat, r.overage_cents_per_min, r.number_cents, r.numbers_included, r.ai_cents_per_min, r.sms_cents, r.trial_days, r.tax_percent, r.new_days, r.new_calls, r.new_spend, r.new_people, r.new_numbers) returning *;
+  else return query update plans set name = r.name, public = r.public, seat_cents = r.seat_cents, minutes_per_seat = r.minutes_per_seat, overage_cents_per_min = r.overage_cents_per_min, number_cents = r.number_cents, numbers_included = r.numbers_included, ai_cents_per_min = r.ai_cents_per_min,
+    sms_cents = r.sms_cents, trial_days = r.trial_days, tax_percent = r.tax_percent, new_days = r.new_days, new_calls = r.new_calls, new_spend = r.new_spend, new_people = r.new_people, new_numbers = r.new_numbers where plans.id = p_id and archived_at is null returning *; end if; end $$;
+create function desk_plan_stripe(p_by uuid, p_id uuid, p_product text, p_seat text, p_number text) returns void language plpgsql security definer set search_path = public, pg_temp as $$ begin perform desk_check(p_by);
+  update plans set stripe_product = p_product, stripe_seat_price = p_seat, stripe_number_price = p_number where plans.id = p_id; end $$;
+create function desk_archive_plan(p_by uuid, p_id uuid) returns boolean language plpgsql security definer set search_path = public, pg_temp as $$ begin perform desk_check(p_by);
+  update plans set archived_at = coalesce(archived_at, now()) where plans.id = p_id; return found; end $$;
+-- Subscribed companies on a plan and whom to tell about a new price.
+create function desk_plan_tenants(p_by uuid, p_id uuid) returns table (id uuid, subscription text, period_end timestamptz, email text) language plpgsql security definer set search_path = public, pg_temp as $$ begin perform desk_check(p_by);
+  return query select t.id, t.stripe_subscription, t.period_end, u.email from tenants t left join users u on u.tenant_id = t.id and u.owner and u.active where t.plan_id = p_id and t.stripe_subscription is not null order by t.name; end $$;
+revoke all on function desk_plans, desk_save_plan, desk_plan_stripe, desk_archive_plan, desk_plan_tenants from public;
+grant execute on function desk_plans, desk_save_plan, desk_plan_stripe, desk_archive_plan, desk_plan_tenants to switchyard_app;

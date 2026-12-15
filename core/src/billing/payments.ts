@@ -1,0 +1,76 @@
+import Stripe from 'stripe'
+
+/** A row of `plans`, numbers already made numbers. */
+export interface PlanRow {
+  id: string; name: string; public: boolean; seat_cents: number; minutes_per_seat: number; overage_cents_per_min: number; number_cents: number; numbers_included: number
+  ai_cents_per_min: number | null; sms_cents: number | null; trial_days: number; tax_percent: number; new_days: number; new_calls: number; new_spend: number; new_people: number; new_numbers: number
+  stripe_product: string | null; stripe_seat_price: string | null; stripe_number_price: string | null; archived_at: Date | null; created_at: Date
+}
+export type StripeEvent = Stripe.Event
+
+/** Everything we ask of Stripe. Minutes over the package and AI minutes are not Stripe prices: they go onto the invoice as lines. */
+export interface Payments {
+  /** Creates new prices when amounts changed, never edits old ones. */
+  syncPlan(p: PlanRow): Promise<{ product: string; seatPrice: string; numberPrice: string }>
+  /** Returns the Checkout URL; `ref` goes to client_reference_id. */
+  checkout(o: { customerEmail: string; customer?: string; plan: PlanRow; seats: number; numbers: number; trialDays: number; ref: string; successUrl: string; cancelUrl: string }): Promise<string>
+  portal(customer: string, returnUrl: string): Promise<string>
+  /** With proration. */
+  setQuantities(subscription: string, seats: number, numbers: number): Promise<void>
+  /** Without proration, so the new prices count from the next period. */
+  moveToPrices(subscription: string, plan: PlanRow): Promise<void>
+  addLine(o: { customer: string; invoice: string; cents: number; description: string; key: string }): Promise<void>
+  refund(charge: string, cents?: number): Promise<void>
+  coupon(subscription: string, percentOff: number, months: number): Promise<void>
+  /** Throws on a bad signature. */
+  event(raw: Buffer, signature: string): StripeEvent
+}
+
+type Kind = 'seat' | 'number'
+const kind = (i: Stripe.SubscriptionItem) => i.price.metadata.kind as Kind | undefined
+const prices = (p: PlanRow) => { if (!p.stripe_seat_price || !p.stripe_number_price) throw new Error(`Plan ${p.name} is not in Stripe yet.`); return { seat: p.stripe_seat_price, number: p.stripe_number_price } }
+
+/** `host` points the SDK elsewhere, at the fake Stripe of the stand. The API version is the one the SDK is built for. */
+export function stripePayments(secret: string, webhookSecret: string, host?: { host: string; port: number; protocol: 'http' | 'https' }): Payments {
+  const stripe = new Stripe(secret, { maxNetworkRetries: 2, ...host })
+  async function price(product: string, old: string | null, cents: number, k: Kind) {
+    if (old) { const p = await stripe.prices.retrieve(old); if (p.active && p.product === product && p.unit_amount === cents) return old }
+    return (await stripe.prices.create({ product, currency: 'usd', unit_amount: cents, recurring: { interval: 'month' }, metadata: { kind: k } })).id
+  }
+  /** The newest number price of a product, for a subscription that started without numbers. */
+  async function numberPrice(product: string) { return (await stripe.prices.list({ product, active: true, limit: 100 })).data.filter(p => p.metadata.kind === 'number').sort((a, b) => b.created - a.created)[0]?.id }
+  const items = async (subscription: string) => (await stripe.subscriptions.retrieve(subscription)).items.data
+  return {
+    async syncPlan(p) {
+      const product = p.stripe_product ? (await stripe.products.update(p.stripe_product, { name: p.name })).id : (await stripe.products.create({ name: p.name, metadata: { plan: p.id } })).id
+      return { product, seatPrice: await price(product, p.stripe_seat_price, p.seat_cents, 'seat'), numberPrice: await price(product, p.stripe_number_price, p.number_cents, 'number') }
+    },
+    async checkout(o) {
+      const pr = prices(o.plan), s = await stripe.checkout.sessions.create({
+        mode: 'subscription', client_reference_id: o.ref, success_url: o.successUrl, cancel_url: o.cancelUrl, ...(o.customer ? { customer: o.customer } : { customer_email: o.customerEmail }),
+        line_items: [{ price: pr.seat, quantity: o.seats }, ...(o.numbers > 0 ? [{ price: pr.number, quantity: o.numbers }] : [])],
+        ...(o.trialDays > 0 ? { subscription_data: { trial_period_days: o.trialDays } } : {}),
+      })
+      if (!s.url) throw new Error('Stripe gave no Checkout address.'); return s.url
+    },
+    async portal(customer, returnUrl) { return (await stripe.billingPortal.sessions.create({ customer, return_url: returnUrl })).url },
+    async setQuantities(subscription, seats, numbers) {
+      const all = await items(subscription), seat = all.find(i => kind(i) !== 'number'), num = all.find(i => kind(i) === 'number'), change: Stripe.SubscriptionUpdateParams.Item[] = []
+      if (seat) change.push({ id: seat.id, quantity: seats })
+      if (num) change.push({ id: num.id, quantity: numbers })
+      else if (numbers > 0 && seat) { const p = await numberPrice(typeof seat.price.product === 'string' ? seat.price.product : seat.price.product.id); if (!p) throw new Error('This plan has no number price in Stripe.'); change.push({ price: p, quantity: numbers }) }
+      if (change.length) await stripe.subscriptions.update(subscription, { items: change, proration_behavior: 'create_prorations' })
+    },
+    async moveToPrices(subscription, plan) {
+      const pr = prices(plan), change = (await items(subscription)).map(i => ({ id: i.id, price: kind(i) === 'number' ? pr.number : pr.seat }))
+      await stripe.subscriptions.update(subscription, { items: change, proration_behavior: 'none' })
+    },
+    async addLine(o) { await stripe.invoiceItems.create({ customer: o.customer, invoice: o.invoice, amount: Math.round(o.cents), currency: 'usd', description: o.description }, { idempotencyKey: o.key }) },
+    async refund(charge, cents) { await stripe.refunds.create({ charge, ...(cents === undefined ? {} : { amount: cents }) }) },
+    async coupon(subscription, percentOff, months) {
+      const c = await stripe.coupons.create({ percent_off: percentOff, duration: 'repeating', duration_in_months: months })
+      await stripe.subscriptions.update(subscription, { discounts: [{ coupon: c.id }] })
+    },
+    event: (raw, signature) => stripe.webhooks.constructEvent(raw, signature, webhookSecret),
+  }
+}
