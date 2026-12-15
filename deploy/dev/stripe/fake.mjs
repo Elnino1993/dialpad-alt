@@ -13,7 +13,7 @@ const now = () => Math.floor(Date.now() / 1000), DAY = 86400
 // Random ids, so a restarted fake never hands out an id the database already holds.
 const id = prefix => `${prefix}_${randomBytes(10).toString('hex')}`
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`)
-class Fail extends Error { constructor(status, message) { super(message); this.status = status } }
+class Fail extends Error { constructor(status, message, type) { super(message); this.status = status; this.type = type } }
 
 /** Stripe's form encoding: a[b][0][c]=x becomes { a: { b: [{ c: 'x' }] } }. Values stay strings, as Stripe receives them. */
 function form(s) {
@@ -48,7 +48,7 @@ export function fakeStripe(o) {
     // Like Stripe, a busy or failed answer is tried again.
     for (let i = 0; ; i++) {
       const r = await deliver(o.webhook, body, { 'content-type': 'application/json', 'stripe-signature': `t=${t},v1=${sig}` })
-      if ((r.status < 500 && r.status !== 409) || i === 3) return { event: event.id, status: r.status, text: r.text }
+      if ((r.status < 500 && r.status !== 409) || i === 3) return { event: event.id, object: object.id, status: r.status, text: r.text }
       await new Promise(w => setTimeout(w, 500))
     }
   }
@@ -58,7 +58,7 @@ export function fakeStripe(o) {
   function invoice(s, status, reason, amount = total(s)) {
     const paid = status === 'paid' && amount > 0, charge = paid ? save(charges, { id: id('ch'), object: 'charge', amount, amount_refunded: 0, customer: s.customer, payment_intent: id('pi'), currency: 'usd' }) : null, start = s.items.data[0]?.current_period_start ?? now()
     return save(invoices, {
-      id: id('in'), object: 'invoice', customer: s.customer, status, billing_reason: reason, currency: 'usd', amount_due: amount, amount_paid: status === 'paid' ? amount : 0, subtotal: amount, total: amount,
+      id: id('in'), object: 'invoice', customer: s.customer, charge: charge?.id ?? null, status, billing_reason: reason, currency: 'usd', amount_due: amount, amount_paid: status === 'paid' ? amount : 0, subtotal: amount, total: amount,
       period_start: start, period_end: s.items.data[0]?.current_period_end ?? start + 30 * DAY, parent: { type: 'subscription_details', subscription_details: { subscription: s.id } },
       lines: list(s.items.data.map(i => ({ id: id('il'), object: 'line_item', amount: i.price.unit_amount * i.quantity, quantity: i.quantity, pricing: { type: 'price_details', price_details: { price: i.price.id, product: i.price.product } }, parent: { type: 'subscription_item_details', subscription_item_details: { subscription_item: i.id, proration: false } } }))),
       payments: list(charge ? [{ id: id('inpay'), object: 'invoice_payment', status: 'paid', amount_paid: amount, payment: { type: 'payment_intent', payment_intent: charge.payment_intent } }] : []),
@@ -148,11 +148,12 @@ export function fakeStripe(o) {
   async function api(req, path, query, raw) {
     const auth = req.headers.authorization ?? '', secret = auth.startsWith('Basic ') ? Buffer.from(auth.slice(6), 'base64').toString().split(':')[0] : auth.replace(/^Bearer /, '')
     if (!secret.startsWith('sk_test_')) throw new Fail(401, 'Invalid API key provided.')
-    // A retried request with the same key gets the first answer, as in Stripe.
-    const key = req.method === 'POST' ? req.headers['idempotency-key'] : undefined; if (key && done.has(key)) return done.get(key)
+    // A retried request with the same key gets the first answer, as in Stripe; the same key with other parameters is refused.
+    const key = req.method === 'POST' ? req.headers['idempotency-key'] : undefined, asked = `${path}?${raw}`, seen = key && done.get(key)
+    if (seen) { if (seen.asked !== asked) throw new Fail(400, `Keys for idempotent requests can only be used with the same parameters they were first used with. Try using a key other than '${key}'.`, 'idempotency_error'); return seen.out }
     const route = routes.find(([m, re]) => m === req.method && re.test(path)); if (!route) throw new Fail(404, `Unrecognized request URL (${req.method}: ${path}). The fake Stripe does not do this.`)
     const out = route[2]({ ...query, ...form(raw) }, route[1].exec(path).slice(1), o.base ?? `http://${req.headers.host}`)
-    if (key) done.set(key, out); return out
+    if (key) done.set(key, { asked, out }); return out
   }
 
   return http.createServer((req, res) => {
@@ -174,7 +175,7 @@ export function fakeStripe(o) {
         throw new Fail(404, 'Not here.')
       } catch (e) {
         const status = e instanceof Fail ? e.status : 500; if (status === 500) console.error('fake stripe:', e)
-        json(status, { error: { type: status === 401 ? 'authentication_error' : status < 500 ? 'invalid_request_error' : 'api_error', message: e.message } })
+        json(status, { error: { type: e.type ?? (status === 401 ? 'authentication_error' : status < 500 ? 'invalid_request_error' : 'api_error'), message: e.message } })
       }
     })
   })
