@@ -46,14 +46,20 @@ export function settingsFile(p: Phone, domain: string, file: string): { body: st
 /** What FreeSWITCH needs to check a desk phone's password without being told the password itself. */
 export const a1 = (user: string, domain: string, password: string) => createHash('md5').update(`${user}:${domain}:${password}`).digest('hex')
 
-/** Addresses that keep sending wrong desk phone passwords: ten in ten minutes, and the firewall blocks them (ban.sh). Local addresses are never blocked. */
+/**
+ * Addresses that keep sending wrong desk phone passwords: 30 in ten minutes, and the firewall closes the phone port to them for a day (ban.sh).
+ * An address where a phone is signed in is an office, not an attacker: one old phone there must not lock out the others. Local addresses are never blocked.
+ */
 export function watchPhoneLogins(esl: { on(e: 'event', f: (x: Record<string, string>) => void): unknown }, ban: (ip: string) => void, now = () => Date.now()) {
-  const fails = new Map<string, number[]>()
+  const fails = new Map<string, number[]>(), good = new Map<string, number>()
   esl.on('event', e => {
-    if (e['Event-Subclass'] !== 'sofia::register_failure' || e['profile-name'] !== 'phones') return
+    if (e['profile-name'] !== 'phones') return
+    if (e['Event-Subclass'] === 'sofia::register' && e['network-ip']) { good.set(e['network-ip'], now()); return }
+    if (e['Event-Subclass'] !== 'sofia::register_failure') return
     const ip = e['network-ip'] ?? '', t = now(), l = (fails.get(ip) ?? []).filter(x => x > t - 600_000); l.push(t); fails.set(ip, l)
-    if (l.length === 10 && /^\d{1,3}(\.\d{1,3}){3}$/.test(ip) && !/^(127\.|10\.|192\.168\.)/.test(ip)) ban(ip)
-    if (fails.size > 10_000) fails.clear()
+    const office = good.has(ip) && good.get(ip)! > t - 86_400_000
+    if (l.length === 30 && !office && /^\d{1,3}(\.\d{1,3}){3}$/.test(ip) && !/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip)) ban(ip)
+    if (fails.size > 10_000) fails.clear(); if (good.size > 10_000) good.clear()
   })
 }
 /** FreeSWITCH asks for a desk phone's login: the right answer only for a phone of an active company. */
@@ -66,7 +72,10 @@ export function deviceRoutes(app: FastifyInstance, db: Db, cfg: { vault: Vault; 
   const me = (r: { user?: Person }) => r.user!, no = (message: string, statusCode = 409) => Object.assign(new Error(message), { statusCode })
   const secret = () => randomBytes(18).toString('base64url') // 24 characters: guessing it over the network is hopeless
   /** Phones of all makers ask for their file over HTTPS. Wrong keys and unknown phones get the same answer, so nothing can be learned by trying. */
+  const asked = new Map<string, { n: number; until: number }>()
   app.get<{ Params: { key: string; file: string } }>('/prov/:key/:file', { schema: { params: { type: 'object', properties: { key: { type: 'string', pattern: '^[\\w-]{20,100}$' }, file: { type: 'string', maxLength: 40, pattern: '^[\\w.-]+$' } } } } }, async (req, reply) => {
+    const now = Date.now(), a = asked.get(req.ip); if (asked.size > 50_000) asked.clear(); const n = a && a.until > now ? a.n + 1 : 1; asked.set(req.ip, { n, until: a && a.until > now ? a.until : now + 3600_000 })
+    if (n > 300) return reply.code(429).header('cache-control', 'no-store').send('')
     const m = /[0-9a-f]{12}/i.exec(req.params.file)?.[0]?.toLowerCase(), common = /^0{12}\.cfg$/.test(req.params.file)
     const rows = m && !common ? await db.system('select * from device_prov($1,$2)', [sha256(req.params.key), m]) : common ? [{ model: 'poly' }] : []
     const d = rows[0], file = d && (common ? settingsFile({ id: '00000000-0000-0000-0000-000000000000', model: 'poly', label: '', password: '', tz: '' }, cfg.domain, req.params.file) : settingsFile({ id: d.id, model: d.model, label: [d.person, d.extension && `ext. ${d.extension}`].filter(Boolean).join(', ') || d.name || 'Desk phone', password: cfg.vault.open(d.secret).toString(), tz: d.tz, srtp: d.srtp }, cfg.domain, req.params.file))

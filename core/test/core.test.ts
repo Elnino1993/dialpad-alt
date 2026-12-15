@@ -694,7 +694,7 @@ test('server health and the journal of operators are for operators only', async 
 })
 test('group call: people join one by one, the owner silences or removes them, everyone leaves when the call ends', async () => {
   const [a, b] = co.users, x = await talking(), room = 'sy' + x.id.replace(/-/g, ''), inRoom = () => [...esl.apps].filter(([u, v]) => v === `conference:${room}@sy` && esl.up.has(u)).map(([u]) => u)
-  await assert.rejects(calls.addToRoom(b, x.id, { phone: '+13055550177' }), refused('gone')); await calls.addToRoom(a, x.id, { userId: b }); assert.ok(inRoom().includes(x.cust) && inRoom().includes(x.agent), 'customer and agent moved together'); assert.equal(cur()!.room![0].state, 'ringing')
+  await assert.rejects(calls.addToRoom(b, x.id, { phone: '+13055550177' }), refused('gone')); await calls.addToRoom(a, x.id, { userId: b }); assert.ok(inRoom().includes(x.cust) && inRoom().includes(x.agent), 'customer and agent are in the room'); assert.ok(esl.sent.indexOf(`uuid_transfer ${x.cust} -both park inline`) < esl.sent.indexOf(`uuid_transfer ${x.cust} conference:${room}@sy inline`), 'off the bridge first'); assert.equal(cur()!.room![0].state, 'ringing')
   const leg = await bobLeg(); await until(() => cur()!.room?.[0].state === 'in'); assert.ok(inRoom().includes(leg)); assert.equal(cur(b)!.guest, true); assert.equal(cur(b)!.room!.length, 1)
   await assert.rejects(calls.addToRoom(a, x.id, { userId: b }), refused('target')); await calls.addToRoom(a, x.id, { phone: '+13055550177' }); const out = await esl.answer('gateway/bulkvs/13055550177'); await until(() => cur()!.room?.[1]?.state === 'in'); assert.ok(heard(out).includes('notice'), 'the outside person hears about the recording'); assert.ok(inRoom().includes(out))
   const key = cur()!.room![1].key; await calls.roomMember(a, x.id, key, 'mute'); assert.ok(esl.sent.some(s => s.startsWith(`conference ${room} mute `))); assert.equal(cur()!.room![1].muted, true); await assert.rejects(calls.roomMember(b, x.id, key, 'remove'), refused('state'))
@@ -744,9 +744,15 @@ test('where calls ring: each person chooses the app, the desk phone, both at onc
   await calls.setRingOn(a, 'auto'); esl.fire('CUSTOM', '', { 'Event-Subclass': 'sofia::unregister', 'profile-name': 'phones', 'from-user': login }); await until(() => !calls.hasDesk(a)); await t.admin('delete from devices'); online = new Set(co.users); calls.setOnline(u => online.has(u)); await closeAll()
 })
 
-test('wrong desk phone passwords: ten from one address in ten minutes, and it is blocked once; offices are never blocked', () => {
+test('wrong desk phone passwords: thirty from one address in ten minutes, and it is blocked once; offices with a working phone and local networks never', () => {
   const e = new FakeEsl(), banned: string[] = []; let t = 0; watchPhoneLogins(e, ip => banned.push(ip), () => t)
   const fail = (ip: string, profile = 'phones') => e.fire('CUSTOM', '', { 'Event-Subclass': 'sofia::register_failure', 'profile-name': profile, 'network-ip': ip })
-  for (let i = 0; i < 9; i++) fail('203.0.113.9'); assert.deepEqual(banned, []); fail('203.0.113.9', 'browser'); assert.deepEqual(banned, []); fail('203.0.113.9'); assert.deepEqual(banned, ['203.0.113.9']); fail('203.0.113.9'); assert.equal(banned.length, 1)
-  for (let i = 0; i < 9; i++) { fail('198.51.100.7'); t += 120_000 } assert.equal(banned.length, 1, 'slow failures, like a phone with an old password, are not an attack'); for (let i = 0; i < 12; i++) fail('192.168.1.20'); assert.equal(banned.length, 1)
+  for (let i = 0; i < 29; i++) fail('203.0.113.9'); assert.deepEqual(banned, []); fail('203.0.113.9', 'browser'); assert.deepEqual(banned, []); fail('203.0.113.9'); assert.deepEqual(banned, ['203.0.113.9']); fail('203.0.113.9'); assert.equal(banned.length, 1)
+  for (let i = 0; i < 40; i++) { fail('198.51.100.7'); t += 30_000 } assert.equal(banned.length, 1, 'slow failures, like a phone with an old password, are not an attack'); for (const ip of ['192.168.1.20', '172.20.0.5']) for (let i = 0; i < 40; i++) fail(ip); assert.equal(banned.length, 1)
+  e.fire('CUSTOM', '', { 'Event-Subclass': 'sofia::register', 'profile-name': 'phones', 'network-ip': '198.51.100.50' }); for (let i = 0; i < 40; i++) fail('198.51.100.50'); assert.equal(banned.length, 1, 'an office where a phone works is not blocked')
+})
+
+test('settings address: guessing is cut off after a few hundred tries an hour from one address', async () => {
+  const app = web(), get = (ip: string) => app.inject({ url: '/prov/AAAAAAAAAAAAAAAAAAAAAAAA/805ec0aabb01.cfg', remoteAddress: ip }); let last = 0
+  for (let i = 0; i < 301; i++) last = (await get('203.0.113.77')).statusCode; assert.equal(last, 429); assert.equal((await get('203.0.113.78')).statusCode, 404, 'another office is not affected'); await app.close()
 })

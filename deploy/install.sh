@@ -168,7 +168,8 @@ table inet switchyard {
     udp dport { 443, 3478 } accept
     udp dport 49160-49400 accept
     udp dport 16384-20000 accept
-    ip saddr @banned drop
+    # Only the phone port: an office with one badly set up phone must still reach the website and the app.
+    ip saddr @banned tcp dport 5061 drop
     # Desk phones connect from anywhere, but only so often: scanners hit a wall long before they could guess a password.
     tcp dport 5061 ct state new add @phone_rate { ip saddr limit rate over 20/minute burst 20 packets } drop
     tcp dport 5061 accept

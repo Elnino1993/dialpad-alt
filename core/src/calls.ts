@@ -669,10 +669,13 @@ export class Calls extends EventEmitter {
   private async openRoom(c: Live) {
     const room = { name: 'sy' + c.id.replace(/-/g, ''), members: [] as Member[] }, k = c.third
     for (const u of [c.customerUuid, c.agentUuid!]) await this.afterBridge(u, true)
-    if (!(await this.quiet(`uuid_transfer ${c.customerUuid} -both conference:${room.name}@sy inline`)).startsWith('+OK')) throw new CallError({ code: 'gone', message: 'The customer has already hung up.' })
+    // Off the bridge first, and only then each into the room: moving both legs in one step sometimes left one of them parked in silence.
+    if (!await this.park(c.customerUuid, c.agentUuid) || c.over) throw new CallError({ code: 'gone', message: 'The customer has already hung up.' })
+    const into = (u: string) => this.quiet(`uuid_transfer ${u} conference:${room.name}@sy inline`)
+    for (const u of [c.customerUuid, c.agentUuid!]) await into(u)
     if (k) { room.members.push({ key: k.uuid.slice(0, 8), uuid: k.uuid, userId: k.userId, phone: k.phone, name: k.name, state: 'in', muted: false, answeredAt: k.answeredAt }); c.third = undefined; await this.quiet(`uuid_transfer ${k.uuid} conference:${room.name}@sy inline`) }
     c.room = room
-    for (let i = 0; i < 30 && !c.over; i++) { const m = await this.members(room.name); if ([c.customerUuid, c.agentUuid].every(u => m.some(x => x.uuid === u))) break; await new Promise(r => setTimeout(r, 100)) }
+    for (let i = 0; i < 30 && !c.over; i++) { const m = await this.members(room.name), out = [c.customerUuid, c.agentUuid!].filter(u => !m.some(x => x.uuid === u)); if (!out.length) break; if (i % 10 === 9) for (const u of out) await into(u); await new Promise(r => setTimeout(r, 100)) }
     void this.log(c, 'group_call')
   }
   async addToRoom(userId: string, callId: string, to: { userId?: string; phone?: string }) {

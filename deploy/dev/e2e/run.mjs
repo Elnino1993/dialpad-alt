@@ -48,6 +48,8 @@ const open = async name => {
   p.on('console', m => log.push(m.text())); p.on('pageerror', e => log.push('PAGE ERROR ' + e.message))
   await p.goto(URL + '/stand.html'); await p.fill('input[type=email]', name + '@e2e.test'); await p.fill('input[type=password]', 'e2e local password'); await p.click('button[type=submit]')
   await p.click('text=Turn on the phone')
+  // A check that failed earlier may have left this person on a break; the status lives in the service's memory.
+  await p.waitForTimeout(1500); if (await p.getByRole('button', { name: 'Take calls' }).count()) await p.getByRole('button', { name: 'Take calls' }).click()
   try { await p.waitForSelector('text=Ready for calls', { timeout: 15000 }) } catch (e) { console.log(log.slice(-15).join('\n')); throw e }
   return { b, p, log }
 }
@@ -144,7 +146,7 @@ const tests = {
     const ready = p => p.waitForFunction(() => { const b = document.querySelector('header .btn.call'); return b && !b.disabled }, null, { timeout: 20000 }), mail = `new${Date.now()}@e2e.test`, a = await launch(), n = await launch()
     try {
       await a.p.goto(URL); await a.p.fill('input[type=email]', 'ann@e2e.test'); await a.p.fill('input[type=password]', 'e2e local password'); await a.p.click('button[type=submit]'); await ready(a.p); await a.p.getByLabel('My status').selectOption('break')
-      const go = to => a.p.evaluate(h => { location.hash = h }, '#/admin/' + to), dept = 'Care ' + Date.now()
+      const go = to => a.p.evaluate(h => { location.hash = h }, '#/admin/' + to), dept = 'Test care ' + Date.now() // after "Sales" in the list; departments with calls cannot be deleted, so they pile up
       await go('departments'); await a.p.getByRole('button', { name: 'Add department' }).click(); await a.p.locator('dialog').getByLabel('Name').fill(dept); await a.p.locator('dialog').getByRole('button', { name: 'Save' }).click(); await a.p.waitForSelector(`tbody >> text=${dept}`)
       await go('people'); await a.p.getByRole('button', { name: 'Add person' }).click(); await a.p.locator('dialog').getByLabel('Name').fill('New Person'); await a.p.getByLabel('Work email').fill(mail); await a.p.locator('dialog').getByLabel(dept).check(); await a.p.getByRole('button', { name: 'Add and get link' }).click(); const link = await a.p.getByLabel('Link', { exact: true }).inputValue(); await a.p.getByRole('button', { name: 'Done' }).click()
       await go('numbers'); await a.p.getByRole('button', { name: '(954) 555-0140' }).click(); const used = a.p.getByLabel('Used for'), before = await used.inputValue(); await used.selectOption({ label: dept }); await a.p.locator('dialog').getByRole('button', { name: 'Save' }).click(); await a.p.waitForSelector(`tbody >> text=${dept}`)
@@ -400,7 +402,7 @@ const tests = {
       await btn(a, 'Transfer').click(); await a.p.getByRole('button', { name: 'Add bob to the call' }).click(); await until(async () => /Answer/.test(await strip(z.p)), 'bob rings', 10000); await btn(z, 'Answer').click(); await until(async () => /group call/.test(await strip(z.p)), 'bob is in', 10000)
       await a.p.locator('.strip').getByRole('button', { name: 'Add someone to the call' }).click(); await a.p.locator('dialog input[type=search]').fill('305 555 0175'); await a.p.getByRole('button', { name: 'Add to call' }).first().click(); await a.p.waitForSelector('.roomlist >> text=Outside number', { timeout: 20000 }); await sleep(4000)
       // The mix needs a few seconds to settle after someone joins.
-      const look = async () => ({ ann: { customer: await a.hears(440), bob: await a.hears(1300), outside: await a.hears(660) }, bob: { customer: await z.hears(440), ann: await z.hears(880), outside: await z.hears(660) } }); let four = await look(); for (let i = 0; i < 8 && !Object.values(four).every(x => Object.values(x).every(v => v > 25)); i++) { await sleep(1000); four = await look() } await a.p.screenshot({ path: RUN + '/group.png' })
+      const look = async () => ({ ann: { customer: await a.hears(440), bob: await a.hears(1300), outside: await a.hears(660) }, bob: { customer: await z.hears(440), ann: await z.hears(880), outside: await z.hears(660) } }); let four = await look(); for (let i = 0; i < 8 && !Object.values(four).every(x => Object.values(x).every(v => v > 25)); i++) { if (process.env.DEBUG) console.log('     ', i, JSON.stringify(four), core('conference list').split('\n').filter(l => /browser/.test(l)).map(l => l.split(';').slice(0, 1).concat(l.split(';').slice(5, 6)).join(' ')).join(' | ')); await sleep(1000); four = await look() } await a.p.screenshot({ path: RUN + '/group.png' })
       await a.p.getByRole('button', { name: 'Mute bob' }).click(); await sleep(2500); const muted = { annHearsBob: await a.hears(1300), annHearsCustomer: await a.hears(440) }
       await a.p.getByRole('button', { name: /^Remove .*555.*from the call$/ }).click(); await sleep(1500); ok(!(await a.p.locator('.roomlist').innerText()).includes('Outside'), 'still listed')
       await btn(a, 'End call').click(); await until(async () => /ended/.test(await strip(a.p)), 'ended'); await until(async () => !(await strip(z.p)), 'bob is free'); await quiet(); await a.p.getByRole('button', { name: 'Follow up' }).click(); await a.p.getByRole('button', { name: 'Save outcome' }).click()
@@ -441,7 +443,7 @@ for (const [name, fn] of Object.entries(tests)) {
   // Earlier checks may have used these people in another window; the phone comes back here by itself.
   for (const x of [ann, bob]) if (x?.p && !x.p.isClosed()) await x.p.waitForSelector('text=Ready for calls', { timeout: 45000 }).catch(() => console.log('    a phone did not come back'))
   try { await fn(); console.log('ok    ' + name) } catch (e) {
-    failed++; console.log('FAIL  ' + name + '\n      ' + e.message.split('\n')[0]); console.log('      screen:', (await strip(ann.p)).replace(/\n/g, ' | ')); core('hupall'); carrier('hupall'); await sleep(1500)
+    failed++; console.log('FAIL  ' + name + '\n      ' + e.message.split('\n')[0]); const waited = /waiting for (.+)/.exec(e.message)?.[1]; if (waited) console.log('      while waiting for ' + waited.slice(0, 200)); console.log('      screen:', (await strip(ann.p)).replace(/\n/g, ' | ')); core('hupall'); carrier('hupall'); await sleep(1500)
     for (const x of [ann, bob]) if (x?.p && !x.p.isClosed()) { const s = x.p.getByRole('button', { name: 'Skip' }); if (await s.count()) await s.click().catch(() => {}) }
   }
 }
