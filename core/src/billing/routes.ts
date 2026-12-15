@@ -91,9 +91,12 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
       const by = me(req), id = req.params.id, c = await company(by, id); if (!c) return reply.code(404).send(missing)
       if (req.body.planId === null) {
         // Back to free at once, without a refund. The plan goes first: Stripe's event of the end may come before desk_drop_plan, and a free company is never billed.
+        // When Stripe says no, the plan comes back so the operator sees it and can try again; if Stripe cancelled after all, its event makes the company free.
         if (c.live && !o.pay) return reply.code(503).send(off)
-        await db.system('select desk_plan_off($1,$2)', [by, id])
-        if (c.live) try { await o.pay!.cancelNow(c.subscription!, DROP_TO_FREE) } catch (e) { return stripeSays(reply, e) }
+        const was = (await db.system('select * from desk_plan_off($1,$2)', [by, id]))[0]
+        if (c.live) try { await o.pay!.cancelNow(c.subscription!, DROP_TO_FREE) } catch (e) {
+          await db.system('select desk_plan_back($1,$2,$3,$4,$5)', [by, id, c.subscription, was.plan_id, was.pending_plan_id]); return stripeSays(reply, e)
+        }
         await db.system('select desk_drop_plan($1,$2)', [by, id]); o.reload(id); return { ok: true }
       }
       const p = (await db.system('select * from desk_plans($1)', [by])).find(x => x.id === req.body.planId && !x.archived_at) as PlanRow | undefined

@@ -75,8 +75,8 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
 
   async function subscriptionChanged(e: Stripe.Event, s: Stripe.Subscription) {
     const t = await find(e.id, null, s.id); if (!t) return
-    // The operator made the company free: nothing to bill, hold or tell, whether or not the plan is gone yet.
-    if (e.type === 'customer.subscription.deleted' && s.cancellation_details?.comment === DROP_TO_FREE) return
+    // The operator made the company free: nothing to bill, hold or tell. The event finishes the drop, in case the operator's request failed after Stripe cancelled.
+    if (e.type === 'customer.subscription.deleted' && s.cancellation_details?.comment === DROP_TO_FREE) { await db.system('select billing_drop($1)', [t.tenant]); return }
     const item: any = s.items?.data?.[0], start = item?.current_period_start ?? (s as any).current_period_start, end = item?.current_period_end ?? (s as any).current_period_end
     if (e.type === 'customer.subscription.deleted' && t.has_plan && start && end) await finalBill(t, s, start, s.ended_at ?? end)
     const pause = (await db.system('select billing_subscription($1,$2,$3,$4,$5) p', [t.tenant, at(e.created), STATES[s.status] ?? null, start ? at(start) : null, end ? at(end) : null]))[0].p as Date | null
