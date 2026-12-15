@@ -21,7 +21,7 @@ export function turn(secret: string, user: string, ttl = 12 * 3600) {
 }
 
 // No XML declaration: FreeSWITCH drops the whole line that contains "<?".
-const NOT_FOUND = '<document type="freeswitch/xml"><section name="result"><result status="not found"/></section></document>'
+export const NOT_FOUND = '<document type="freeswitch/xml"><section name="result"><result status="not found"/></section></document>'
 /** Short-lived phone logins. Kept in memory only: after a restart browsers fetch new ones. */
 export class SipLogins {
   private m = new Map<string, { hash: string; until: number }>()

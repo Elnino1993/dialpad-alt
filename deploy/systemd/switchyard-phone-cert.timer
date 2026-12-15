@@ -1,0 +1,7 @@
+[Unit]
+Description=Every 10 minutes: certificate for desk phones
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+[Install]
+WantedBy=timers.target

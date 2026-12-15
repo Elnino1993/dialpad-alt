@@ -53,7 +53,7 @@ id switchyard_app >/dev/null 2>&1 || useradd --system --home /nonexistent --gid 
 install -d -o freeswitch -g switchyard -m 0750 /var/lib/freeswitch /var/lib/freeswitch/db /var/lib/freeswitch/certs /var/log/freeswitch
 install -d -o freeswitch -g switchyard -m 2750 /var/lib/switchyard /var/lib/switchyard/recordings /var/lib/switchyard/recordings/unassigned
 install -d -o switchyard_app -g switchyard -m 2750 /var/lib/switchyard/voices
-install -d -o switchyard_app -g switchyard -m 0750 /var/lib/switchyard/watch
+install -d -o switchyard_app -g switchyard -m 0750 /var/lib/switchyard/watch /var/lib/switchyard/ban
 install -d -m 0755 /opt/switchyard /opt/switchyard/bin /opt/switchyard/sounds /usr/local/src/switchyard
 
 fetch() { # name, url, exact commit
@@ -115,10 +115,12 @@ else sudo -u postgres psql -d switchyard -qc "alter table tenants alter transcri
 say "Configuration"
 install -d -o root -g switchyard -m 0750 /etc/freeswitch
 cp -r "$REPO/deploy/freeswitch/." /etc/freeswitch/
-{ echo '<include>'; for p in "domain_name=$DOMAIN" "public_ip=$PUBLIC_IP" "esl_password=$ESL_PASSWORD" "directory_secret=$DIRECTORY_SECRET" "bulkvs_proxy=$BULKVS_PROXY" "bulkvs_user=$BULKVS_USER" "bulkvs_password=$BULKVS_PASSWORD" "fallback_number=$FALLBACK_NUMBER" "sounds=$SOUNDS_DIR" "recordings=$RECORDINGS_DIR"; do echo "  <X-PRE-PROCESS cmd=\"set\" data=\"$p\"/>"; done; echo '</include>'; } > /etc/freeswitch/secrets.xml
+{ echo '<include>'; for p in "domain_name=$DOMAIN" "public_ip=$PUBLIC_IP" "esl_password=$ESL_PASSWORD" "directory_secret=$DIRECTORY_SECRET" "bulkvs_proxy=$BULKVS_PROXY" "bulkvs_user=$BULKVS_USER" "bulkvs_password=$BULKVS_PASSWORD" "fallback_number=$FALLBACK_NUMBER" "sounds=$SOUNDS_DIR" "recordings=$RECORDINGS_DIR" "phone_certs=/etc/freeswitch/tls"; do echo "  <X-PRE-PROCESS cmd=\"set\" data=\"$p\"/>"; done; echo '</include>'; } > /etc/freeswitch/secrets.xml
 { echo '<configuration name="acl.conf"><network-lists><list name="carriers" default="deny">'; for a in $BULKVS_IPS; do [[ $a == */* ]] || a=$a/32; echo "  <node type=\"allow\" cidr=\"$a\"/>"; done; echo '</list></network-lists></configuration>'; } > /etc/freeswitch/autoload_configs/acl.conf.xml
 chown -R root:switchyard /etc/freeswitch; chmod -R u=rwX,g=rX,o= /etc/freeswitch
 install -m 0644 "$REPO/deploy/Caddyfile" /etc/caddy/Caddyfile
+install -d -o root -g switchyard -m 0750 /etc/freeswitch/tls
+install -m 0755 "$REPO/deploy/phone-cert.sh" "$REPO/deploy/ban.sh" /opt/switchyard/bin/
 install -d /etc/systemd/system/caddy.service.d
 printf '[Service]\nEnvironment=DOMAIN=%s ACME_EMAIL=%s\n' "$DOMAIN" "$ACME_EMAIL" > /etc/systemd/system/caddy.service.d/switchyard.conf
 install -m 0644 "$REPO"/deploy/systemd/*.service "$REPO"/deploy/systemd/*.timer /etc/systemd/system/
@@ -152,6 +154,9 @@ table inet switchyard
 delete table inet switchyard
 table inet switchyard {
   set carriers { type ipv4_addr; flags interval; elements = { $(echo $BULKVS_IPS | sed 's/ /, /g') } }
+  set phone_rate { type ipv4_addr; flags dynamic, timeout; timeout 2m; }
+  # Filled by ban.sh with addresses that keep sending wrong phone passwords.
+  set banned { type ipv4_addr; flags timeout; }
   chain input {
     type filter hook input priority 0; policy drop;
     iif lo accept
@@ -163,6 +168,10 @@ table inet switchyard {
     udp dport { 443, 3478 } accept
     udp dport 49160-49400 accept
     udp dport 16384-20000 accept
+    ip saddr @banned drop
+    # Desk phones connect from anywhere, but only so often: scanners hit a wall long before they could guess a password.
+    tcp dport 5061 ct state new add @phone_rate { ip saddr limit rate over 20/minute burst 20 packets } drop
+    tcp dport 5061 accept
     ip saddr @carriers udp dport 5060 accept
     ip saddr @carriers tcp dport 5060 accept
   }
@@ -177,6 +186,7 @@ systemctl daemon-reload
 systemctl enable freeswitch switchyard $TEXT switchyard-insight switchyard-outbox coturn caddy
 systemctl restart freeswitch; sleep 4; systemctl restart switchyard $TEXT switchyard-insight switchyard-outbox coturn caddy; sleep 3
 /opt/switchyard/bin/backup.sh run; [ ! -f /var/lib/switchyard/backup.json ] || /opt/switchyard/bin/backup.sh verify
+systemctl enable --now switchyard-phone-cert.timer switchyard-ban.path
 systemctl enable --now switchyard-watch.timer switchyard-backup.timer switchyard-verify.timer
 echo "Copy the backup key from /etc/switchyard/backup.key to a safe place outside this server. Without it the backups cannot be opened."
 bash "$REPO/deploy/check.sh"

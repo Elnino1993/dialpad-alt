@@ -12,6 +12,17 @@
       <param name="enable-chat" value="false"/><param name="manage-presence" value="false"/>
       <param name="apply-candidate-acl" value="any_v4.auto"/><param name="inbound-codec-prefs" value="OPUS,PCMU"/><param name="outbound-codec-prefs" value="OPUS,PCMU"/><param name="rtp-timer-name" value="soft"/>
     </settings></profile>
+    <!-- Desk phones, from anywhere: TLS only, a long password for each phone, voice encrypted as the company chooses. The firewall limits new connections per address and bans addresses that keep failing. -->
+    <profile name="phones"><settings>
+      <param name="sip-ip" value="$${public_ip}"/><param name="sip-port" value="5062"/><param name="tls" value="true"/><param name="tls-only" value="true"/><param name="tls-sip-port" value="5061"/><param name="tls-cert-dir" value="$${phone_certs}"/><param name="tls-version" value="tlsv1.2"/>
+      <param name="rtp-ip" value="$${public_ip}"/><param name="ext-rtp-ip" value="$${public_ip}"/><param name="ext-sip-ip" value="$${public_ip}"/>
+      <param name="context" value="phones"/><param name="dialplan" value="XML"/>
+      <param name="auth-calls" value="true"/><param name="auth-all-packets" value="false"/><param name="accept-blind-reg" value="false"/><param name="accept-blind-auth" value="false"/><param name="log-auth-failures" value="true"/><param name="nonce-ttl" value="60"/><param name="challenge-realm" value="auto_from"/>
+      <param name="force-register-domain" value="$${domain_name}"/><param name="force-register-db-domain" value="$${domain_name}"/><param name="multiple-registrations" value="false"/>
+      <param name="enable-chat" value="false"/><param name="manage-presence" value="false"/><param name="disable-transfer" value="true"/><param name="disable-hold" value="false"/>
+      <param name="aggressive-nat-detection" value="true"/><param name="NDLB-force-rport" value="true"/><param name="rtp-secure-media" value="optional"/>
+      <param name="inbound-codec-prefs" value="G722,PCMU,OPUS"/><param name="outbound-codec-prefs" value="G722,PCMU,OPUS"/><param name="rtp-timer-name" value="soft"/>
+    </settings></profile>
     <!-- Carriers. The firewall and this list both allow only carrier addresses. -->
     <profile name="carrier">
       <gateways>

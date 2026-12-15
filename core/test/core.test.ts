@@ -16,9 +16,10 @@ import { checks, messages } from '../src/watch.ts'
 import { lateTasks } from '../src/tasks.ts'
 import { readWav, wav, withSounds } from '../src/sounds.ts'
 import { readFile } from 'node:fs/promises'
-import { createHmac } from 'node:crypto'
+import { createHash, createHmac } from 'node:crypto'
 import { deliverNext, isPublic, post, sign, webhookProblem, type Outside } from '../src/outbox.ts'
 import { Digits } from '../src/digits.ts'
+import { deskDirectory, watchPhoneLogins } from '../src/devices.ts'
 import { Disconnected, Zoho } from '../src/zoho.ts'
 import { createServer } from 'node:http'
 import Anthropic from '@anthropic-ai/sdk'
@@ -704,4 +705,48 @@ test('group call: a third person talking together joins the room, and the limit 
   const [a, b] = co.users, x = await talking(); await calls.consult(a, x.id, { userId: b }); const leg = await bobLeg(); await until(() => cur()!.third?.state === 'talking'); await assert.rejects(calls.addToRoom(a, x.id, { phone: '+13055550178' }), refused('state'), 'not while asking privately')
   await calls.consultJoin(a, x.id); await until(() => cur()!.third?.state === 'together'); await calls.addToRoom(a, x.id, { phone: '+13055550178' }); assert.equal(cur()!.third, undefined); assert.deepEqual(cur()!.room!.map(m => m.userId ?? m.phone), [b, '+13055550178']); assert.ok(esl.sent.includes(`uuid_transfer ${leg} conference:sy${x.id.replace(/-/g, '')}@sy inline`))
   for (const n of ['+13055550179', '+13055550180', '+13055550181']) await calls.addToRoom(a, x.id, { phone: n }); await assert.rejects(calls.addToRoom(a, x.id, { phone: '+13055550182' }), refused('state')); await closeAll()
+})
+test('desk phones: added by MAC, each maker gets its own file, only through the company key, never another company’s phone', async () => {
+  const app = web(); await role('ann', 'admin'); await role('eve', 'admin'); const ann = await client(app, 'ann@example.com'), eve = await client(app, 'eve@example.com'), get = (u: string) => app.inject({ url: u })
+  for (const bad of ['12:34', 'zz:zz:zz:zz:zz:zz', '00:00:00:00:00:00']) assert.equal((await ann.post('/api/admin/devices', { mac: bad, model: 'yealink' })).statusCode, 400, bad)
+  const y = (await ann.post('/api/admin/devices', { mac: '80:5E:C0:AA:BB:01', model: 'yealink', name: 'Front desk\naccount.2.enable = 1', userId: co.users[0] })).json().id, p = (await ann.post('/api/admin/devices', { mac: '64-16-7F-AA-BB-02', model: 'poly', name: 'Office <b>' })).json().id, g = (await ann.post('/api/admin/devices', { mac: 'c074adaabb03', model: 'grandstream' })).json().id
+  assert.equal((await eve.post('/api/admin/devices', { mac: '805ec0aabb01', model: 'yealink' })).statusCode, 409, 'one phone, one company'); assert.equal((await eve.post('/api/admin/devices', { mac: '805ec0aabb09', model: 'yealink', userId: co.users[0] })).statusCode, 404)
+  const list = (await ann.get('/api/admin/devices')).json(), url = new URL(list.url).pathname, other = new URL((await eve.get('/api/admin/devices')).json().url).pathname; assert.equal(list.devices.length, 3); assert.ok(!JSON.stringify(list).includes('secret'))
+  const yf = await get(url + '805ec0aabb01.cfg'); assert.equal(yf.statusCode, 200); const pw = (await ann.get(`/api/admin/devices/${y}/login`)).json().password; assert.ok(yf.body.includes(`account.1.password = ${pw}`) && yf.body.includes('transport_type = 2') && yf.body.includes('port = 5061') && yf.body.includes(`user_name = d${y.replace(/-/g, '')}`)); assert.ok(!/^account\.2/m.test(yf.body), 'a name cannot add settings'); assert.ok(yf.body.includes('ann'), 'the phone shows its person')
+  assert.match((await get(url + '000000000000.cfg')).body, /CONFIG_FILES="\[PHONE_MAC_ADDRESS\]-switchyard.cfg"/); const pf = (await get(url + '64167faabb02-switchyard.cfg')).body; assert.ok(pf.includes('reg.1.server.1.transport="TLS"') && pf.includes('Office &#60;b&#62;')); assert.ok((await get(url + 'cfgc074adaabb03.xml')).body.includes('<P130>2</P130>'))
+  for (const u of [url + '64167faabb02.xml', other + '805ec0aabb01.cfg', url.replace(/.\/$/, 'x/') + '805ec0aabb01.cfg', url + 'c074adaabb99.cfg']) assert.equal((await get(u)).statusCode, 404, u)
+  assert.equal((await ann.get(`/api/admin/devices`)).json().devices.find((d: any) => d.id === y).fetchedAt !== null, true); assert.ok((await ann.get('/api/admin')).json().audit.some((a: any) => a.action === 'device_login_shown'))
+  const login = `d${y.replace(/-/g, '')}`, dir = await deskDirectory(t.db, new Vault('k'), 'phone.test', login, 'phone.test'); assert.ok(dir?.includes(`value="${createHash('md5').update(`${login}:phone.test:${pw}`).digest('hex')}"`) && dir.includes('phones')); assert.equal(await deskDirectory(t.db, new Vault('k'), 'phone.test', login, 'evil.test'), null); assert.equal(await deskDirectory(t.db, new Vault('k'), 'phone.test', 'd' + '0'.repeat(32), 'phone.test'), null)
+  await ann.post(`/api/admin/devices/${y}/password`, {}); assert.notEqual((await ann.get(`/api/admin/devices/${y}/login`)).json().password, pw); assert.equal((await eve.del('/api/admin/devices/' + y)).statusCode, 404); for (const id of [y, p, g]) assert.equal((await ann.del('/api/admin/devices/' + id)).statusCode, 200); assert.equal((await get(url + '805ec0aabb01.cfg')).statusCode, 404)
+  await role('ann', 'agent'); await role('eve', 'agent'); await app.close()
+})
+test('desk phones ring instead of the browser, dial customers and extensions, and say what is refused', async () => {
+  const [a, b] = co.users, dev = (await t.admin("insert into devices (tenant_id, mac, model, user_id, secret) values ($1,'805ec0aabb11','yealink',$2,'x') returning id", [co.id, a]))[0].id as string, login = 'd' + dev.replace(/-/g, ''), reg = (up: boolean) => esl.fire('CUSTOM', '', { 'Event-Subclass': up ? 'sofia::register' : 'sofia::unregister', 'profile-name': 'phones', 'from-user': login })
+  reg(true); await until(() => calls.hasDesk(a)); online.delete(a); calls.setOnline(u => online.has(u) || calls.hasDesk(u)); const x = await ring(); await until(() => esl.leg('sofia/phones/' + login)); assert.ok(!esl.leg('browser/' + sipUser(a)), 'the desk phone, not the browser'); const leg = await esl.answer('sofia/phones/' + login); await x.done; assert.equal(cur()!.onDesk, true); esl.drop(x.uuid); await until(() => !esl.up.size)
+  const call = (to: string) => { const uuid = randomUUID(); esl.up.add(uuid); return { uuid, done: calls.incoming({ uuid, to, from: login, user: login, profile: 'phones' }) } }
+  // Calling hours depend on the customer's clock; this customer lives where it is daytime now.
+  const day = ['America/New_York', 'Pacific/Honolulu', 'Asia/Tokyo', 'Europe/London', 'Asia/Kolkata'].find(z => { const h = Number(new Intl.DateTimeFormat('en-GB', { timeZone: z, hour: '2-digit', hourCycle: 'h23' }).format(new Date())); return h >= 9 && h < 20 }); await t.admin("insert into contacts (tenant_id, name, phone, tz) values ($1,'Desk test','+13055550190',$2) on conflict (tenant_id, phone) do update set tz = excluded.tz", [co.id, day])
+  let d = call('3055550190'); await d.done; await until(() => esl.leg('gateway/bulkvs/13055550190')); assert.equal(cur()!.dir, 'out'); const cust = await esl.answer('gateway/bulkvs/13055550190'); await until(() => cur()?.state === 'active'); assert.ok(esl.sent.includes(`uuid_bridge ${cust} ${d.uuid}`)); esl.drop(cust); await until(() => !calls.busy(a)); await closeAll()
+  d = call('911'); await d.done; assert.ok(heard(d.uuid).some(h => /nine_one_one/.test(h))); assert.ok(!esl.up.has(d.uuid)); d = call('3055550190'); await t.admin('insert into dnc_entries (tenant_id, phone, reason) values ($1,$2,$3)', [co.id, '+13055550190', 'test']); await d.done; assert.ok(heard(d.uuid).some(h => /do_not_call/.test(h)), 'the refusal is said aloud'); await t.admin('delete from dnc_entries')
+  await t.admin("update users set extension = '205' where id = $1", [b]); d = call('205'); await d.done; await until(() => esl.leg('browser/' + sipUser(b))); assert.equal(cur(b)!.intercom, true); await esl.answer('browser/' + sipUser(b)); await until(() => cur(b)?.state === 'active'); esl.drop(d.uuid); await until(() => !calls.busy(b)); d = call('299'); await d.done; assert.ok(heard(d.uuid).some(h => /no_one_with_this_extension/.test(h)))
+  void leg; reg(false); await until(() => !calls.hasDesk(a)); await t.admin("update users set extension = null"); await t.admin('delete from devices'); online.add(a); await closeAll()
+})
+
+test('where calls ring: each person chooses the app, the desk phone, both at once, or the phone while it is on', async () => {
+  const [a] = co.users, dev = (await t.admin("insert into devices (tenant_id, mac, model, user_id, secret) values ($1,'805ec0aabb12','yealink',$2,'x') returning id", [co.id, a]))[0].id as string, login = 'd' + dev.replace(/-/g, ''), desk = 'sofia/phones/' + login, app = 'browser/' + sipUser(a)
+  esl.fire('CUSTOM', '', { 'Event-Subclass': 'sofia::register', 'profile-name': 'phones', 'from-user': login }); await until(() => calls.hasDesk(a)); online = new Set([a]); calls.setOnline(u => online.has(u)); calls.setApp(() => true)
+  const ringFor = async (mode: string) => { await calls.setRingOn(a, mode); const x = await ring(); await until(() => esl.pending.size); await wait(10); const legs = [esl.leg(desk), esl.leg(app)]; esl.drop(x.uuid); await x.done; await until(() => !esl.pending.size); await closeAll(); return [!!legs[0], !!legs[1]] }
+  assert.deepEqual(await ringFor('auto'), [true, false]); assert.deepEqual(await ringFor('app'), [false, true]); assert.deepEqual(await ringFor('desk'), [true, false]); assert.deepEqual(await ringFor('both'), [true, true])
+  assert.equal(calls.canRing(a, false), true); await calls.setRingOn(a, 'app'); assert.equal(calls.canRing(a, false), false, 'app only, and the app is closed'); await calls.setRingOn(a, 'desk'); assert.equal(calls.canRing(a, true), true)
+  // Both at once, the desk phone answers: the call goes on with the phone's leg, and the app stops ringing.
+  await calls.setRingOn(a, 'both'); const x = await ring(); await until(() => esl.leg(desk) && esl.leg(app)); const appLeg = esl.leg(app)!, deskLeg = await esl.answer(desk); await x.done; await until(() => cur()?.state === 'active'); assert.ok(esl.sent.includes(`uuid_bridge ${x.uuid} ${deskLeg}`)); assert.ok(!esl.pending.has(appLeg), 'the app stopped ringing'); assert.equal(cur()!.onDesk, true)
+  esl.drop(deskLeg); await until(async () => (await lastIn()).ended_at); assert.equal((await lastIn()).status, 'answered', 'hanging up on the desk phone ends the call')
+  await calls.setRingOn(a, 'auto'); esl.fire('CUSTOM', '', { 'Event-Subclass': 'sofia::unregister', 'profile-name': 'phones', 'from-user': login }); await until(() => !calls.hasDesk(a)); await t.admin('delete from devices'); online = new Set(co.users); calls.setOnline(u => online.has(u)); await closeAll()
+})
+
+test('wrong desk phone passwords: ten from one address in ten minutes, and it is blocked once; offices are never blocked', () => {
+  const e = new FakeEsl(), banned: string[] = []; let t = 0; watchPhoneLogins(e, ip => banned.push(ip), () => t)
+  const fail = (ip: string, profile = 'phones') => e.fire('CUSTOM', '', { 'Event-Subclass': 'sofia::register_failure', 'profile-name': profile, 'network-ip': ip })
+  for (let i = 0; i < 9; i++) fail('203.0.113.9'); assert.deepEqual(banned, []); fail('203.0.113.9', 'browser'); assert.deepEqual(banned, []); fail('203.0.113.9'); assert.deepEqual(banned, ['203.0.113.9']); fail('203.0.113.9'); assert.equal(banned.length, 1)
+  for (let i = 0; i < 9; i++) { fail('198.51.100.7'); t += 120_000 } assert.equal(banned.length, 1, 'slow failures, like a phone with an old password, are not an attack'); for (let i = 0; i < 12; i++) fail('192.168.1.20'); assert.equal(banned.length, 1)
 })

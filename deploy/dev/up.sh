@@ -37,10 +37,14 @@ conf() { # name, source dir
   mkdir -p "$RUN/$1"/{db,log,run,certs,conf}; cp -r "$2/." "$RUN/$1/conf/"
 }
 conf core "$REPO/deploy/freeswitch"
-{ echo '<include>'; for p in "domain_name=$DOMAIN" "public_ip=$IP" "esl_password=$ESL_PASSWORD" "directory_secret=$DIRECTORY_SECRET" "bulkvs_proxy=$IP:5090" bulkvs_user=none bulkvs_password=none "fallback_number=19545550188" "sounds=$RUN/sounds" "recordings=$RUN/rec"; do echo "<X-PRE-PROCESS cmd=\"set\" data=\"$p\"/>"; done; echo '</include>'; } > "$RUN/core/conf/secrets.xml"
+# A certificate of its own for desk phones; the pretend desk phone does not check it.
+[ -f "$RUN/tls/agent.pem" ] || { mkdir -p "$RUN/tls"; openssl req -x509 -newkey rsa:2048 -nodes -keyout "$RUN/tls/self.key" -out "$RUN/tls/self.crt" -days 3650 -subj "/CN=$DOMAIN" 2>/dev/null; cat "$RUN/tls/self.crt" "$RUN/tls/self.key" > "$RUN/tls/agent.pem"; cp "$RUN/tls/agent.pem" "$RUN/tls/cafile.pem"; }
+{ echo '<include>'; for p in "domain_name=$DOMAIN" "public_ip=$IP" "esl_password=$ESL_PASSWORD" "directory_secret=$DIRECTORY_SECRET" "bulkvs_proxy=$IP:5090" bulkvs_user=none bulkvs_password=none "fallback_number=19545550188" "sounds=$RUN/sounds" "recordings=$RUN/rec" "phone_certs=$RUN/tls"; do echo "<X-PRE-PROCESS cmd=\"set\" data=\"$p\"/>"; done; echo '</include>'; } > "$RUN/core/conf/secrets.xml"
 echo "<configuration name=\"acl.conf\"><network-lists><list name=\"carriers\" default=\"deny\"><node type=\"allow\" cidr=\"$IP/32\"/></list></network-lists></configuration>" > "$RUN/core/conf/autoload_configs/acl.conf.xml"
 conf carrier "$REPO/deploy/dev/carrier"
-printf '<include>\n<X-PRE-PROCESS cmd="set" data="public_ip=%s"/>\n<X-PRE-PROCESS cmd="set" data="rec=%s"/>\n</include>\n' "$IP" "$RUN/carrier-rec" > "$RUN/carrier/conf/vars.xml"
+printf '<include>\n<X-PRE-PROCESS cmd="set" data="public_ip=%s"/>\n<X-PRE-PROCESS cmd="set" data="rec=%s"/>\n<X-PRE-PROCESS cmd="set" data="certs=%s"/>\n</include>\n' "$IP" "$RUN/carrier-rec" "$RUN/tls" > "$RUN/carrier/conf/vars.xml"
+# The pretend desk phone signs in only after a check has given it a login.
+printf '<include>\n<X-PRE-PROCESS cmd="set" data="desk_user=none"/>\n<X-PRE-PROCESS cmd="set" data="desk_pass=none"/>\n<X-PRE-PROCESS cmd="set" data="desk_register=false"/>\n</include>\n' > "$RUN/carrier/conf/desk.xml"
 fs() { spawn "$1" "$FS" -nc -nf -nonat -conf "$RUN/$1/conf" -log "$RUN/$1/log" -db "$RUN/$1/db" -run "$RUN/$1/run" -certs "$RUN/$1/certs"; }
 fs carrier; fs core
 
@@ -63,6 +67,7 @@ TURN_SECRET=$TURN_SECRET
 APP_SECRET=$APP_SECRET
 BACKUP_STATUS=$RUN/backup.json
 WATCH_STATE=$RUN/watch.json
+BAN_FILE=$RUN/ban.list
 NODE_EXTRA_CA_CERTS=
 E
 sleep 4

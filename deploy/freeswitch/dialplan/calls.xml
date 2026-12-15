@@ -1,6 +1,15 @@
 <include>
   <!-- Browsers never dial. The call service places every call after checking the rules. -->
   <context name="browser"><extension name="refuse"><condition><action application="hangup" data="CALL_REJECTED"/></condition></extension></context>
+  <!-- A desk phone dialled: the call service checks the same rules as in the app. Without it, nothing is dialled. -->
+  <context name="phones">
+    <extension name="dial"><condition field="destination_number" expression="^[0-9*#+]{2,20}$">
+      <action application="set" data="hangup_after_bridge=true"/><action application="set" data="continue_on_fail=true"/>
+      <action application="socket" data="127.0.0.1:8084 async full"/>
+      <action application="hangup" data="TEMPORARY_FAILURE"/>
+    </condition></extension>
+    <extension name="refuse"><condition><action application="hangup" data="UNALLOCATED_NUMBER"/></condition></extension>
+  </context>
   <context name="from-carrier">
     <extension name="incoming"><condition field="destination_number" expression="^\+?1?([2-9]\d{2}[2-9]\d{6})$">
       <action application="set" data="media_timeout=120000"/><action application="set" data="hangup_after_bridge=true"/><action application="set" data="continue_on_fail=true"/>

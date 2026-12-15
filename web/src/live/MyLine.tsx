@@ -6,7 +6,7 @@ import { api } from './api'
 import { WeekHours, WORKWEEK, type Week } from './DeptEditor'
 import { VoiceText } from './Sounds'
 
-interface Line { shift: Week | null; ringSecs: number; hours: Week | null; greeting: string; missedTo: string | null; mobile: string; mobileMode: 'off' | 'missed' | 'both'; numbers: string[]; tz: string; defaultGreeting: string }
+interface Line { ringOn: 'auto' | 'app' | 'desk' | 'both'; hasDesk: boolean; shift: Week | null; ringSecs: number; hours: Week | null; greeting: string; missedTo: string | null; mobile: string; mobileMode: 'off' | 'missed' | 'both'; numbers: string[]; tz: string; defaultGreeting: string }
 /** When this person works. Outside these hours department calls skip them, the same as "Off shift". */
 export function MyShift() {
   const [d, setD] = useState<Line>(), [w, setW] = useState<Week | null>(null), [err, setErr] = useState(''), [busy, setBusy] = useState(false)
@@ -28,7 +28,8 @@ export function MyLine() {
     setBusy(true); setErr('')
     try { take(await api<Line>('/me/line', { ringSecs: d.ringSecs, hours: d.hours, greeting: d.greeting, missedTo: d.missedTo, mobile: d.mobile, mobileMode: d.mobileMode }, 'PATCH')); setDirty(false); toast('Saved.') } catch (e) { setErr((e as Error).message) } finally { setBusy(false) }
   }
-  return <><p>{d.numbers.length ? <>Customers reach you directly at <b>{d.numbers.map(fmtPhone).join(', ')}</b>.</> : 'You have no number of your own yet. An admin can give you one. These settings already apply when a colleague transfers a call to you.'}</p>
+  const ring = async (ringOn: Line['ringOn']) => { setErr(''); try { take(await api<Line>('/me/line', { ringOn }, 'PATCH')); toast('Saved.') } catch (e) { setErr((e as Error).message) } }
+  return <>{d.hasDesk && <section className="panel pad stack"><h2>Where my calls ring</h2><div className="seg" role="group" aria-label="Where my calls ring">{([['auto', 'Desk phone while it is on'], ['desk', 'Only the desk phone'], ['app', 'Only the app'], ['both', 'Both at once']] as const).map(([k, l]) => <button type="button" key={k} aria-pressed={d.ringOn === k} onClick={() => void ring(k)}>{l}</button>)}</div><small>{{ auto: 'When your desk phone is off, calls ring in the app.', desk: 'The app never rings. When the desk phone is off, you get no department calls.', app: 'The desk phone stays quiet, but you can still dial out on it.', both: 'Whichever you answer first takes the call. The other stops ringing.' }[d.ringOn]}</small></section>}<p>{d.numbers.length ? <>Customers reach you directly at <b>{d.numbers.map(fmtPhone).join(', ')}</b>.</> : 'You have no number of your own yet. An admin can give you one. These settings already apply when a colleague transfers a call to you.'}</p>
     <section className="panel pad stack"><h2>When it rings</h2><div className="seg" role="group" aria-label="Hours"><button type="button" aria-pressed={!d.hours} onClick={() => set({ hours: null })}>Always</button><button type="button" aria-pressed={!!d.hours} onClick={() => set({ hours: WORKWEEK })}>On a schedule</button></div>{d.hours && <WeekHours value={d.hours} tz={d.tz} onChange={hours => set({ hours })} />}
       <Field label={`Ring me for ${d.ringSecs} seconds`}><input type="range" min={10} max={45} step={5} value={d.ringSecs} onChange={e => set({ ringSecs: +e.target.value })} /></Field></section>
     <section className="panel pad stack"><h2>My mobile</h2><Field label="Forward calls"><select value={d.mobileMode} onChange={e => set({ mobileMode: e.target.value as Line['mobileMode'] })}><option value="off">Never</option><option value="missed">When I do not answer here or the app is closed</option><option value="both">Always ring my mobile as well</option></select></Field>

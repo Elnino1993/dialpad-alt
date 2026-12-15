@@ -6,6 +6,7 @@ import { contactName, ensureContact, trackCallback } from './crm.ts'
 import { cost, destination, isEmergency, isOpen, normalize, refuse, type Hours, type Refusal } from './rules.ts'
 import { clockOf } from './tasks.ts'
 import { Digits, type Dialed } from './digits.ts'
+import { deskUser, deviceOf } from './devices.ts'
 import { DEFAULT_TEXT, type Speak } from './voice.ts'
 import type { Status } from './watch.ts'
 
@@ -47,7 +48,7 @@ export interface MonitorView { id: string; agentId: string; mode: MonitorMode; r
 /** Keys understood by FreeSWITCH's eavesdrop when it is attached to the agent's leg: 0 silent, 2 only the agent hears, 3 everyone hears. */
 const MODE_KEY: Record<MonitorMode, string> = { listen: '0', whisper: '2', join: '3' }
 interface Desk { id: string; later: boolean; areas: { codes: string[]; deptId: string }[]; ring: number; mode: RingMode; wait: number; waitText: string; members: string[]; lastCall: Map<string, number>; hours: Hours; closedTo: string | null; greeting: string; closedText: string; menuText: string; menu: { key: string; deptId: string | null; skill?: string }[]; open: boolean; skills: Map<string, string[]>; skillWait: number | null }
-export interface CallView { id: string; dir: 'in' | 'out'; customer: string; line: string; state: LiveState | 'ended'; startedAt: number; answeredAt?: number; recording: boolean; status?: string; mine: boolean; onMobile?: boolean; third?: { userId?: string; phone?: string; name: string; state: Third['state'] }; /** A promised call back: the customer is dialled after someone takes it. */ offer?: boolean; /** This person was only brought in by someone else. */ guest?: boolean; by?: string; news?: string; need?: string; /** A colleague on the other end, no customer. */ intercom?: boolean; /** Everyone else in a group call. */ room?: MemberView[] }
+export interface CallView { id: string; dir: 'in' | 'out'; customer: string; line: string; state: LiveState | 'ended'; startedAt: number; answeredAt?: number; recording: boolean; status?: string; mine: boolean; onMobile?: boolean; third?: { userId?: string; phone?: string; name: string; state: Third['state'] }; /** A promised call back: the customer is dialled after someone takes it. */ offer?: boolean; /** This person was only brought in by someone else. */ guest?: boolean; by?: string; news?: string; need?: string; /** The person talks on their desk phone, so the microphone buttons of the app do nothing. */ onDesk?: boolean; /** A colleague on the other end, no customer. */ intercom?: boolean; /** Everyone else in a group call. */ room?: MemberView[] }
 export class CallError extends Error { refusal: Refusal; constructor(refusal: Refusal) { super(refusal.message); this.refusal = refusal } }
 
 export const sipUser = (userId: string) => 'u' + userId.replace(/-/g, '')
@@ -71,6 +72,14 @@ export class Calls extends EventEmitter {
   private lastCall = new Map<string, number>()
   private parked: Parked[] = []
   private intercoms = new Map<string, Intercom>()
+  /** Desk phones that are signed in, by person; and the legs that ring one. */
+  private desks = new Map<string, string>()
+  private deskLegs = new Set<string>()
+  /** Where each person wants calls: only people with a desk phone have a choice. */
+  private ringOn = new Map<string, string>()
+  /** A second leg that rings at the same time: the desk phone next to the app. */
+  private alt = new Map<string, string>()
+  private app: (userId: string) => boolean = () => true
   /** Who was rung last in departments that ring strictly in turn. */
   private turn = new Map<string, string>()
   private db: Db
@@ -81,8 +90,26 @@ export class Calls extends EventEmitter {
     super()
     this.db = db; this.esl = esl; this.cfg = cfg
     esl.on('event', (e: Headers) => { if (e['Event-Name'] === 'CHANNEL_HANGUP_COMPLETE') { this.onHangup(e['Unique-ID'], e['Hangup-Cause'] ?? ''); for (const m of this.monitors.values()) if (m.uuid === e['Unique-ID']) this.endMonitor(m); for (const i of this.intercoms.values()) if (i.a === e['Unique-ID'] || (i.b === e['Unique-ID'] && i.answeredAt)) this.endIntercom(i) } })
-    esl.on('up', () => void this.reconcile().catch(e => console.error('reconcile:', e.message)))
+    esl.on('up', () => { void this.reconcile().catch(e => console.error('reconcile:', e.message)); void this.loadDesks() })
+    esl.on('event', (e: Headers) => { if (e['Event-Name'] !== 'CUSTOM' || e['profile-name'] !== 'phones') return; const id = deviceOf(e['from-user'] ?? e['user'] ?? ''); if (id) void this.deskEvent(id, e['Event-Subclass'] === 'sofia::register').catch(err => console.error('desk phone:', err.message)) })
   }
+
+  // ---------- desk phones
+  hasDesk(userId: string) { return this.desks.has(userId) }
+  setApp(fn: (userId: string) => boolean) { this.app = fn }
+  async setRingOn(userId: string, mode: string) { this.ringOn.set(userId, mode) }
+  /** Whether a person can be rung at all, given where they want their calls. */
+  canRing(userId: string, appUp: boolean) { const m = this.ringOn.get(userId) ?? 'auto', desk = this.desks.has(userId); return m === 'app' ? appUp : m === 'desk' ? desk : appUp || desk }
+  deskOnline(deviceId: string) { return [...this.desks.values()].includes(deviceId) }
+  private async deskEvent(deviceId: string, up: boolean) {
+    const d = up ? (await this.db.system('select * from device_login($1)', [deviceId]))[0] : undefined
+    for (const [u, dev] of this.desks) if (dev === deviceId) { this.desks.delete(u); this.emit('desk', d?.tenant_id ?? '', u) }
+    if (d?.user_id) { this.desks.set(d.user_id, deviceId); this.ringOn.set(d.user_id, d.ring_on); this.emit('desk', d.tenant_id, d.user_id) }
+  }
+  /** The phone was given to someone else, removed or got a new password: it has to sign in again. */
+  async deskChanged(deviceId: string) { await this.deskEvent(deviceId, false); await this.quiet(`sofia profile phones flush_inbound_reg ${deskUser(deviceId)}@${this.cfg.sipDomain} reboot`) }
+  /** After a restart FreeSWITCH still knows which phones are signed in. */
+  private async loadDesks() { const r = await this.quiet('sofia status profile phones reg'); for (const m of r.matchAll(/User:\s+(d[0-9a-f]{32})@/g)) { const id = deviceOf(m[1]); if (id) await this.deskEvent(id, true).catch(() => {}) } }
 
   /** Who can take calls right now: signed in, browser open, not away. */
   setOnline(fn: (userId: string) => boolean) { this.online = fn }
@@ -98,7 +125,7 @@ export class Calls extends EventEmitter {
     const room = c.room?.members.map(m => ({ key: m.key, userId: m.userId, phone: m.phone, name: m.name, state: m.state, muted: m.muted })), guest = c.room?.members.find(m => m.userId === userId)
     if (guest && c.userId !== userId) return { id: c.id, dir: 'in', customer: c.customer, line: c.line, state: status ? 'ended' : guest.state === 'ringing' ? 'ringing' : 'active', startedAt: c.startedAt, answeredAt: guest.answeredAt, recording: c.recording, status, mine: false, guest: true, by: c.userId, room }
     if (c.third?.userId === userId && c.userId !== userId) return { id: c.id, dir: 'in', customer: c.customer, line: c.line, state: status ? 'ended' : c.third.state === 'ringing' ? 'ringing' : 'active', startedAt: c.startedAt, answeredAt: c.third.answeredAt, recording: c.recording, status, mine: false, guest: true, by: c.userId }
-    return { id: c.id, dir: c.offer && c.userId !== userId ? 'in' : c.dir, ...(c.offer ? { offer: true } : {}), customer: c.customer, line: c.line, state: status ? 'ended' : c.state, startedAt: c.startedAt, answeredAt: c.answeredAt, recording: c.recording, status, mine: c.userId === userId, ...(c.onMobile ? { onMobile: true } : {}), ...(c.third ? { third: { userId: c.third.userId, phone: c.third.phone, name: c.third.name, state: c.third.state } } : {}), ...(c.news ? { news: c.news } : {}), ...(c.need ? { need: c.need } : {}), ...(room ? { room } : {}) }
+    return { id: c.id, dir: c.offer && c.userId !== userId ? 'in' : c.dir, ...(c.offer ? { offer: true } : {}), customer: c.customer, line: c.line, state: status ? 'ended' : c.state, startedAt: c.startedAt, answeredAt: c.answeredAt, recording: c.recording, status, mine: c.userId === userId, ...(c.onMobile ? { onMobile: true } : {}), ...(c.agentUuid && this.deskLegs.has(c.agentUuid) && c.userId === userId ? { onDesk: true } : {}), ...(c.third ? { third: { userId: c.third.userId, phone: c.third.phone, name: c.third.name, state: c.third.state } } : {}), ...(c.news ? { news: c.news } : {}), ...(c.need ? { need: c.need } : {}), ...(room ? { room } : {}) }
   }
   private people(c: Live) { return [...(c.userId ? [c.userId] : c.legs.keys()), ...(c.third?.userId ? [c.third.userId] : []), ...(c.room?.members.flatMap(m => m.userId ? [m.userId] : []) ?? [])] }
   private tell(c: Live, users = this.people(c), status?: string) { for (const u of users) this.emit('call', u, this.view(c, u, status)) }
@@ -106,10 +133,12 @@ export class Calls extends EventEmitter {
     return this.db.tenant(c.tenantId, q => q('insert into call_events (tenant_id, call_id, event, detail) values ($1,$2,$3,$4)', [c.tenantId, c.id, event, JSON.stringify(detail)])).catch(e => console.error('call event:', e.message))
   }
   private async quiet(cmd: string) { try { return await this.esl.api(cmd) } catch (e) { console.error(cmd.split(' ')[0] + ':', (e as Error).message); return '-ERR' } }
-  private kill(uuid: string | undefined, cause = 'NORMAL_CLEARING') { return uuid ? this.quiet(`uuid_kill ${uuid} ${cause}`) : Promise.resolve('') }
+  private kill(uuid: string | undefined, cause = 'NORMAL_CLEARING') { const second = uuid && this.alt.get(uuid); if (second) void this.quiet(`uuid_kill ${second} ${cause}`); return uuid ? this.quiet(`uuid_kill ${uuid} ${cause}`) : Promise.resolve('') }
+  /** When a person's desk phone and app ring together, the answer says which of the two legs is in the call now. */
+  private adopt(uuid: string, reply: string) { const real = /^\+OK\s+(\S+)/.exec(reply)?.[1]; if (!real || real === uuid) return uuid; const id = this.byLeg.get(uuid); if (id) { this.byLeg.delete(uuid); this.byLeg.set(real, id) } return real }
 
   // ---------- outgoing
-  async dial(user: { id: string; tenantId: string }, input: string, opts: { from?: string; overrideReason?: string } = {}): Promise<CallView> {
+  async dial(user: { id: string; tenantId: string }, input: string, opts: { from?: string; overrideReason?: string } = {}, /** A desk phone that dialled: its leg is up already. */ deskLeg?: string): Promise<CallView> {
     if (isEmergency(input)) throw new CallError({ code: 'emergency', message: 'This system cannot reach 911 yet. Use a mobile phone now.' })
     const to = normalize(input), reason = opts.overrideReason?.trim().slice(0, 200)
     if (!to) throw new CallError({ code: 'number', message: 'Enter a 10-digit US number.' })
@@ -133,9 +162,9 @@ export class Calls extends EventEmitter {
       if (reason) await q("insert into audit_log (tenant_id, user_id, action, detail) values ($1,$2,'call_outside_hours',$3)", [user.tenantId, user.id, JSON.stringify({ call: row.id, reason })])
       return { id: row.id as string, line: line.e164 as string, carrier: line.carrier as string }
     })
-    const c: Live = { ...made, tenantId: user.tenantId, dir: 'out', customer: to, state: 'connecting', startedAt: Date.now(), userId: user.id, agentUuid: randomUUID(), customerUuid: randomUUID(), legs: new Map(), over: false, recording: false, extraCost: 0 }
-    this.live.set(c.id, c); this.byLeg.set(c.agentUuid!, c.id); this.byLeg.set(c.customerUuid, c.id)
-    this.runOutgoing(c).catch(e => { console.error('outgoing call:', e.message); return this.end(c, 'failed', 'INTERNAL') })
+    const c: Live = { ...made, tenantId: user.tenantId, dir: 'out', customer: to, state: 'connecting', startedAt: Date.now(), userId: user.id, agentUuid: deskLeg ?? randomUUID(), customerUuid: randomUUID(), legs: new Map(), over: false, recording: false, extraCost: 0 }
+    this.live.set(c.id, c); this.byLeg.set(c.agentUuid!, c.id); this.byLeg.set(c.customerUuid, c.id); if (deskLeg) this.deskLegs.add(deskLeg)
+    ;(deskLeg ? this.reachCustomer(c) : this.runOutgoing(c)).catch(e => { console.error('outgoing call:', e.message); return this.end(c, 'failed', 'INTERNAL') })
     this.tell(c)
     return this.view(c, user.id)
   }
@@ -144,12 +173,30 @@ export class Calls extends EventEmitter {
     if (from) return (await q('select e164, carrier from numbers where e164 = $1 and active and (user_id is null or user_id = $2)', [from, userId]))[0]
     return (await q('select e164, carrier from numbers where active and (user_id is null or user_id = $2) order by (substr(e164,3,3) = $1) desc, user_id nulls last, local_pool, e164 limit 1', [to.slice(2, 5), userId]))[0]
   }
+  /** Rings the person's desk phone if it is signed in, otherwise their browser. A desk phone gets a little longer, because a handset has to be picked up. */
   private agentLeg(c: { id: string; customer: string; dir: string; offer?: boolean }, uuid: string, userId: string, timeout: number, app = '&park()', extra: Record<string, string | number | boolean> = {}) {
+    const desk = this.desks.get(userId), mode = this.ringOn.get(userId) ?? 'auto', browser = `sofia/browser/${sipUser(userId)}%${this.cfg.sipDomain}`, forget = (u: string) => setTimeout(() => this.deskLegs.delete(u), 4 * 3600_000).unref()
+    if (!desk || mode === 'app') return this.originate(c, uuid, browser, timeout, app, extra)
+    const phone = `sofia/phones/${deskUser(desk)}%${this.cfg.sipDomain}`, t = Math.max(timeout, 30)
+    if (mode !== 'both' || !this.app(userId)) { this.deskLegs.add(uuid); return this.originate(c, uuid, phone, t, app, extra).finally(() => forget(uuid)) }
+    // Both at once: the first that answers wins, the other stops ringing. The caller learns which leg it got from the answer.
+    const second = randomUUID(); this.alt.set(uuid, second); this.deskLegs.add(second)
+    return new Promise<string>(resolve => {
+      let left = 2, won = false
+      const one = (leg: string, other: string, p: Promise<string>) => p.catch(() => '-ERR UNKNOWN').then(r => {
+        if (won) { if (r.startsWith('+OK')) void this.quiet(`uuid_kill ${leg} LOSE_RACE`); return }
+        if (r.startsWith('+OK')) { won = true; this.alt.delete(uuid); void this.quiet(`uuid_kill ${other} LOSE_RACE`); return resolve(`+OK ${leg}`) }
+        if (!--left) { this.alt.delete(uuid); resolve(r) }
+      })
+      void one(uuid, second, this.originate(c, uuid, browser, timeout, app, extra)); void one(second, uuid, this.originate(c, second, phone, t, app, extra).finally(() => forget(second)))
+    })
+  }
+  private originate(c: { id: string; customer: string; dir: string; offer?: boolean }, uuid: string, to: string, timeout: number, app: string, extra: Record<string, string | number | boolean>) {
     const vars = { origination_uuid: uuid, originate_timeout: timeout, ignore_early_media: true, origination_caller_id_number: c.customer, origination_caller_id_name: c.customer, 'sip_h_X-Switchyard-Call': c.id, 'sip_h_X-Switchyard-Answer': c.dir === 'out' && !c.offer ? 'auto' : 'ask', media_timeout: 20000, media_hold_timeout: 1800000, hangup_after_bridge: true, ...extra }
-    return this.esl.bgapi(`originate {${Object.entries(vars).map(([k, v]) => `${k}=${v}`).join(',')}}sofia/browser/${sipUser(userId)}%${this.cfg.sipDomain} ${app}`)
+    return this.esl.bgapi(`originate {${Object.entries(vars).map(([k, v]) => `${k}=${v}`).join(',')}}${to} ${app}`)
   }
   private async runOutgoing(c: Live) {
-    const a = await this.agentLeg(c, c.agentUuid!, c.userId!, 15)
+    const a = await this.agentLeg(c, c.agentUuid!, c.userId!, 15); c.agentUuid = this.adopt(c.agentUuid!, a)
     if (c.over) return void await this.kill(c.agentUuid)
     if (!a.startsWith('+OK')) return this.end(c, 'failed', causeOf(a) === 'USER_NOT_REGISTERED' ? 'BROWSER_OFFLINE' : causeOf(a))
     return this.reachCustomer(c)
@@ -174,6 +221,7 @@ export class Calls extends EventEmitter {
   // ---------- incoming
   async incoming(i: InboundCall): Promise<void> {
     if (!/^[0-9a-f-]{36}$/i.test(i.uuid)) return
+    if (i.profile === 'phones') return this.fromDesk(i)
     const line = normalize(i.to), customer = normalize(i.from) ?? 'anonymous'
     const n = line && (await this.db.system('select * from number_lookup($1)', [line]))[0]
     if (!n) return void await this.kill(i.uuid, 'UNALLOCATED_NUMBER')
@@ -359,10 +407,10 @@ export class Calls extends EventEmitter {
       const tries = [...c.legs].map(async ([u, uuid]) => {
         const r = await this.agentLeg(c, uuid, u, seconds, '&park()', asked ? { 'sip_h_X-Switchyard-Answer': 'auto' } : {}).catch(() => '-ERR UNKNOWN'), up = r.startsWith('+OK')
         if (up && !c.over && !c.userId) { // first answer wins: no await between this check and the claim
-          this.claim(c, u, uuid); return resolve(true)
+          this.claim(c, u, this.adopt(uuid, r)); return resolve(true)
         }
         this.byLeg.delete(uuid)
-        if (up) void this.kill(uuid, 'LOSE_RACE')
+        if (up) void this.kill(this.adopt(uuid, r), 'LOSE_RACE')
         if (c.legs.delete(u)) this.tell(c, [u], 'missed')
       })
       void Promise.all(tries).then(() => resolve(!!c.userId && !c.over))
@@ -373,6 +421,23 @@ export class Calls extends EventEmitter {
     c.userId = userId; c.agentUuid = uuid; c.legs.clear(); c.mobile = undefined
     for (const [x, leg] of losers) { void this.kill(leg, 'LOSE_RACE'); if (x !== userId) this.tell(c, [x], 'answered-elsewhere') }
     if (mobile && mobile.uuid !== uuid) void this.kill(mobile.uuid, 'LOSE_RACE')
+  }
+
+  /** Someone dialled on a desk phone: a colleague's extension or a customer. The same rules apply as in the app; what is refused is said aloud. */
+  private async fromDesk(i: InboundCall) {
+    const id = deviceOf(i.user ?? ''), d = id ? (await this.db.system('select * from device_login($1)', [id]))[0] : undefined
+    if (!d?.user_id) return void await this.kill(i.uuid, 'CALL_REJECTED')
+    const user = { id: d.user_id as string, tenantId: d.tenant_id as string }, input = i.to.replace(/[^\d+*#]/g, '')
+    const refuse = async (text: string) => { await this.quiet(`uuid_answer ${i.uuid}`); await this.play(i.uuid, await this.cfg.speak(text)); await this.kill(i.uuid) }
+    try {
+      if (isEmergency(input)) return await refuse('This phone cannot reach nine one one. Use a mobile phone now.')
+      if (/^\d{3,5}$/.test(input)) {
+        const to = (await this.db.tenant(user.tenantId, q => q('select id from users where extension = $1 and active', [input])))[0]?.id
+        if (!to) return await refuse('There is no one with this extension.')
+        await this.quiet(`uuid_answer ${i.uuid}`); this.deskLegs.add(i.uuid); await this.callColleague(user, to, i.uuid); return
+      }
+      await this.quiet(`uuid_answer ${i.uuid}`); await this.dial(user, input, {}, i.uuid)
+    } catch (e) { if (e instanceof CallError) return refuse(e.refusal.message + (e.refusal.code === 'hours' ? ' To call anyway, use the app and give a reason.' : '')); console.error('desk phone call:', (e as Error).message); await this.kill(i.uuid) }
   }
 
   // ---------- a person's own number
@@ -619,10 +684,11 @@ export class Calls extends EventEmitter {
     void (async () => {
       const r = m.userId ? await this.agentLeg({ id: c.id, customer: c.customer, dir: 'in' }, uuid, m.userId, 25, `&conference(${room.name}@sy)`)
         : await this.esl.bgapi(`originate {origination_uuid=${uuid},originate_timeout=40,ignore_early_media=true,origination_caller_id_number=${c.line.slice(1)},origination_caller_id_name=${c.line.slice(1)},media_timeout=120000}sofia/gateway/${c.carrier}/${m.phone!.slice(1)} &park()`)
-      if (c.over || !room.members.includes(m)) return void await this.kill(uuid)
+      if (r.startsWith('+OK')) m.uuid = this.adopt(uuid, r)
+      if (c.over || !room.members.includes(m)) return void await this.kill(m.uuid)
       if (!r.startsWith('+OK')) { room.members = room.members.filter(x => x !== m); this.byLeg.delete(uuid); c.news = `${m.name} did not answer.`; this.tell(c); c.news = undefined; return }
       m.answeredAt = Date.now()
-      if (m.phone) { await this.say(c, DEFAULT_TEXT.notice, uuid); if (c.over || !room.members.includes(m)) return; await this.quiet(`uuid_transfer ${uuid} conference:${room.name}@sy inline`) } // everyone on a recorded call has to know
+      if (m.phone) { await this.say(c, DEFAULT_TEXT.notice, m.uuid); if (c.over || !room.members.includes(m)) return; await this.quiet(`uuid_transfer ${m.uuid} conference:${room.name}@sy inline`) } // everyone on a recorded call has to know
       m.state = 'in'; this.tell(c)
     })().catch(e => { console.error('group call:', e.message); this.leaveRoom(c, m) })
   }
@@ -644,6 +710,7 @@ export class Calls extends EventEmitter {
   private async reach(c: Live, k: Third) {
     const r = k.userId ? await this.agentLeg({ id: c.id, customer: c.customer, dir: 'in' }, k.uuid, k.userId, 25)
       : await this.esl.bgapi(`originate {origination_uuid=${k.uuid},originate_timeout=40,ignore_early_media=true,origination_caller_id_number=${c.line.slice(1)},origination_caller_id_name=${c.line.slice(1)},media_timeout=120000}sofia/gateway/${c.carrier}/${k.phone!.slice(1)} &park()`)
+    if (r.startsWith('+OK')) k.uuid = this.adopt(k.uuid, r)
     if (c.over || c.third !== k) return void await this.kill(k.uuid)
     if (!r.startsWith('+OK')) return this.backToCustomer(c, k, `${k.name} did not answer.`)
     k.answeredAt = Date.now()
@@ -736,15 +803,15 @@ export class Calls extends EventEmitter {
     if (!this.intercoms.delete(i.id)) return; void this.kill(i.a); void this.kill(i.b)
     this.emit('call', i.from, this.intercomView(i, i.from, true, i.answeredAt ? undefined : declined ? `${i.names[i.to]} cannot talk right now.` : undefined)); this.emit('call', i.to, this.intercomView(i, i.to, true, i.answeredAt || declined ? undefined : `${i.names[i.from]} tried to call you.`))
   }
-  async callColleague(user: { id: string; tenantId: string }, to: string) {
+  async callColleague(user: { id: string; tenantId: string }, to: string, /** A desk phone that dialled the extension. */ deskLeg?: string) {
     const names = Object.fromEntries((await this.db.tenant(user.tenantId, q => q('select id, name from users where id = any($1) and active', [[user.id, to]]))).map(r => [r.id, r.name])); if (!names[to] || to === user.id) throw new CallError({ code: 'target', message: 'Choose another person.' })
     if (!this.esl.ready) throw new CallError({ code: 'offline', message: 'The phone system is restarting. Try again in a moment.' })
     if (this.busy(user.id)) throw new CallError({ code: 'busy', message: 'Finish the current call first.' }); if (!this.online(to) || this.busy(to)) throw new CallError({ code: 'target', message: `${names[to]} cannot take a call right now.` })
-    const i: Intercom = { id: randomUUID(), tenantId: user.tenantId, from: user.id, to, names, a: randomUUID(), b: randomUUID(), startedAt: Date.now() }, on = () => this.intercoms.has(i.id); this.intercoms.set(i.id, i); this.emit('call', i.from, this.intercomView(i, i.from))
+    const i: Intercom = { id: randomUUID(), tenantId: user.tenantId, from: user.id, to, names, a: deskLeg ?? randomUUID(), b: randomUUID(), startedAt: Date.now() }, on = () => this.intercoms.has(i.id); this.intercoms.set(i.id, i); this.emit('call', i.from, this.intercomView(i, i.from))
     void (async () => {
-      const a = await this.agentLeg({ id: i.id, customer: '0', dir: 'out' }, i.a, i.from, 15); if (!on()) return void await this.kill(i.a); if (!a.startsWith('+OK')) return this.endIntercom(i)
+      const a = deskLeg ? '+OK' : await this.agentLeg({ id: i.id, customer: '0', dir: 'out' }, i.a, i.from, 15); i.a = this.adopt(i.a, a); if (!on()) return void await this.kill(i.a); if (!a.startsWith('+OK')) return this.endIntercom(i)
       void this.quiet(`uuid_broadcast ${i.a} ${RINGBACK} aleg`); this.emit('call', i.to, this.intercomView(i, i.to))
-      const b = await this.agentLeg({ id: i.id, customer: '0', dir: 'in' }, i.b, i.to, 30); if (!on()) return void await this.kill(i.b); if (!b.startsWith('+OK')) { const news = `${names[to]} did not answer.`; this.emit('call', i.from, { ...this.intercomView(i, i.from), news }); return this.endIntercom(i) }
+      const b = await this.agentLeg({ id: i.id, customer: '0', dir: 'in' }, i.b, i.to, 30); i.b = this.adopt(i.b, b); if (!on()) return void await this.kill(i.b); if (!b.startsWith('+OK')) { const news = `${names[to]} did not answer.`; this.emit('call', i.from, { ...this.intercomView(i, i.from), news }); return this.endIntercom(i) }
       i.answeredAt = Date.now(); await this.quiet(`uuid_break ${i.a} all`); if (!await this.bridge(i.a, i.b)) return this.endIntercom(i); for (const u of [i.from, i.to]) this.emit('call', u, this.intercomView(i, u))
     })().catch(e => { console.error('colleague call:', e.message); this.endIntercom(i) })
     return this.intercomView(i, i.from)
@@ -767,6 +834,7 @@ export class Calls extends EventEmitter {
     this.monitors.set(user.id, m); await this.auditMonitor(user, m); this.emit('monitor', user.id, this.monitorOf(user.id))
     const first: Record<string, string | boolean> = { eavesdrop_enable_dtmf: true, ...(mode !== 'listen' ? { eavesdrop_whisper_bleg: true } : {}), ...(mode === 'join' ? { eavesdrop_whisper_aleg: true } : {}) }
     void this.agentLeg({ id: m.id, customer: c.customer, dir: 'out' }, m.uuid, user.id, 15, `&eavesdrop(${c.agentUuid})`, first).then(r => {
+      m.uuid = this.adopt(m.uuid, r)
       if (!r.startsWith('+OK') || this.monitors.get(user.id) !== m) { this.endMonitor(m); return void this.kill(m.uuid) }
       m.ready = true; this.emit('monitor', user.id, this.monitorOf(user.id))
     }).catch(() => this.endMonitor(m))

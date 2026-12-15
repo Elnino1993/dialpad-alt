@@ -1,0 +1,6 @@
+[Unit]
+Description=Switchyard: certificate for desk phones
+After=caddy.service freeswitch.service
+[Service]
+Type=oneshot
+ExecStart=/opt/switchyard/bin/phone-cert.sh

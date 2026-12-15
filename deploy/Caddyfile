@@ -15,6 +15,10 @@
 			flush_interval -1
 		}
 	}
+	# Desk phones fetch their settings here. The address carries the company's key.
+	handle /prov/* {
+		reverse_proxy 127.0.0.1:8080
+	}
 	handle /sip {
 		@foreign not header Origin https://{$DOMAIN}
 		respond @foreign 403

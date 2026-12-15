@@ -7,6 +7,8 @@ export type CallState = 'ringing-in' | 'dialing' | 'active' | 'held' | 'ended'
 export interface LiveCall {
   /** The person took this call on their mobile, so microphone buttons here do nothing. */
   onMobile?: boolean
+  /** The person talks on their desk phone; the app only shows and steers the call. */
+  onDesk?: boolean
   /** Someone brought into this call. */
   third?: { userId?: string; phone?: string; name: string; state: 'ringing' | 'talking' | 'together' }
   /** A colleague brought this person in and still owns the call. */

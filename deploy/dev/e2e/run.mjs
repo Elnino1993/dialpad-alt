@@ -409,6 +409,31 @@ const tests = {
       ok(Object.values(four).every(x => Object.values(x).every(v => v > 25)), 'not everyone hears everyone'); ok(muted.annHearsBob < 25 && muted.annHearsCustomer > 25, 'muting did not work'); ok(heardAll.ann > 100 && heardAll.bob > 100 && heardAll.outside > 100, 'the customer did not hear everyone'); ok(rec.level > 100, 'the recording misses the group')
     } catch (e) { await a.p.screenshot({ path: RUN + '/failed-a.png' }).catch(() => {}); throw e } finally { await a.b.close(); await z.b.close() }
   },
+  'desk phone: signs in over TLS with its own login, takes a customer, calls out, and rings together with the app': async () => {
+    const ask = (p, path, method = 'GET', body) => p.evaluate(async ([path, method, body]) => { const r = await fetch('/api' + path, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body && JSON.stringify(body) }); return r.json() }, [path, method, body])
+    const desk = (user, pass, on) => { writeFileSync(RUN + '/carrier/conf/desk.xml', `<include>\n<X-PRE-PROCESS cmd="set" data="desk_user=${user}"/>\n<X-PRE-PROCESS cmd="set" data="desk_pass=${pass}"/>\n<X-PRE-PROCESS cmd="set" data="desk_register=${on}"/>\n</include>\n`); carrier('reloadxml'); carrier('sofia profile desk killgw desk'); carrier('sofia profile desk rescan') }
+    const ann_ = sql("select id from users where email = 'ann@e2e.test'"); let id
+    try {
+      id = (await ask(ann.p, '/admin/devices', 'POST', { mac: '80:5e:c0:e2:e2:01', model: 'yealink', name: 'E2E desk', userId: ann_ })).id; ok(id, 'not added'); const list = await ask(ann.p, '/admin/devices'), login = await ask(ann.p, `/admin/devices/${id}/login`)
+      const file = execSync(`curl -fsSk ${list.url}805ec0e2e201.cfg`).toString(); ok(file.includes(`account.1.password = ${login.password}`), 'settings file')
+      desk(login.user, login.password, 'true'); await until(() => /REGED/.test(carrier('sofia status gateway desk::desk')), 'the desk phone signs in', 30000); await until(async () => (await ask(ann.p, '/admin/devices')).devices[0]?.online, 'shown as online', 10000)
+      await ask(ann.p, '/me/line', 'PATCH', { ringOn: 'desk' })
+      // A customer calls: the desk phone rings, not the app, and both sides hear each other.
+      const file1 = `${RUN}/carrier-rec/desk-in.wav`, u = ringIn('13055550169', `'set:RECORD_STEREO=true,record_session:${file1},playback:${RUN}/customer.wav' inline`); await until(() => sql("select count(*) from calls where customer = '+13055550169' and answered_at is not null and started_at > now() - interval '1 minute'") === '1', 'the desk phone answered', 25000); ok(!/Answer/.test(await strip(ann.p)), 'the app rang'); await sleep(4000); carrier('uuid_kill ' + u); await quiet()
+      const c1 = last("where customer = '+13055550169'"), heardDesk = tone(file1, 1300).level, inRec = tone(`${RUN}/rec/${c1.tenant_id}/${c1.id}.wav`, 1300, 1).level, deskFile = readdirSync(RUN + '/carrier-rec').filter(f => f.startsWith('desk-')).map(f => `${RUN}/carrier-rec/${f}`).sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0], deskHeard = tone(deskFile, 440).level
+      console.log('    incoming on the desk phone:', JSON.stringify({ status: c1.status, customerHearsDesk: heardDesk, deskHearsCustomer: deskHeard, recorded: inRec })); ok(c1.status === 'answered' && c1.user_id === ann_ && heardDesk > 200 && deskHeard > 200 && inRec > 200, 'incoming on the desk phone')
+      const s = ann.p.getByRole('button', { name: 'Skip' }); if (await s.count()) await s.click()
+      // The desk phone dials a customer itself.
+      const day = ['America/New_York', 'Pacific/Honolulu', 'Asia/Tokyo', 'Europe/London', 'Asia/Kolkata'].find(z => { const h = Number(new Intl.DateTimeFormat('en-GB', { timeZone: z, hour: '2-digit', hourCycle: 'h23' }).format(new Date())); return h >= 9 && h < 20 }); sql(`insert into contacts (tenant_id, name, phone, tz) select id, 'Desk test', '+13055550170', '${day}' from tenants where name = 'E2E' on conflict (tenant_id, phone) do update set tz = excluded.tz`) // calling hours follow the customer's clock
+      execSync(`sox -n -r 8000 -c 1 -b 16 ${RUN}/desk-tone.wav synth 60 sine 1300 vol 0.4`)
+      const before = heard('13055550170'), out = crypto.randomUUID(); spawn('/opt/freeswitch/bin/fs_cli', ['-H', '127.0.0.1', '-P', '8022', '-p', 'carrier-test', '-x', `originate {origination_uuid=${out}}sofia/gateway/desk/3055550170 &playback(${RUN}/desk-tone.wav)`], { stdio: 'ignore' })
+      await until(() => heard('13055550170') !== before, 'the customer is called', 25000); await sleep(5000); carrier('uuid_kill ' + out); await quiet(); const c2 = last("where customer = '+13055550170'"), far = heard('13055550170'); console.log('    dialled from the desk phone:', JSON.stringify({ status: c2.status, direction: c2.direction, customerHearsDesk: tone(far, 1300).level })); ok(c2.direction === 'out' && c2.status === 'answered' && c2.user_id === ann_ && tone(far, 1300).level > 200, 'outgoing from the desk phone')
+      if (await s.count()) await s.click()
+      // Both at once: the app rings too, the desk phone answers first, and the app stops ringing.
+      await ask(ann.p, '/me/line', 'PATCH', { ringOn: 'both' }); let rang = false; const u3 = ringIn('13055550171'); for (let i = 0; i < 100 && !rang; i++) { rang = /Answer/.test(await strip(ann.p)); await sleep(100) }
+      await until(() => sql("select count(*) from calls where customer = '+13055550171' and answered_at is not null and started_at > now() - interval '1 minute'") === '1', 'answered', 25000); await until(async () => !/Answer/.test(await strip(ann.p)), 'the app stopped ringing', 8000); console.log('    both at once: the app rang', rang); ok(rang, 'the app did not ring'); carrier('uuid_kill ' + u3); await quiet(); if (await s.count()) await s.click()
+    } finally { await ask(ann.p, '/me/line', 'PATCH', { ringOn: 'auto' }); desk('none', 'none', 'false'); if (id) await ask(ann.p, `/admin/devices/${id}`, 'DELETE') }
+  },
 }
 let failed = 0
 for (const [name, fn] of Object.entries(tests)) {

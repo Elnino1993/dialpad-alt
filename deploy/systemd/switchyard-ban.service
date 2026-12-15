@@ -1,0 +1,5 @@
+[Unit]
+Description=Switchyard: block addresses that guess desk phone passwords
+[Service]
+Type=oneshot
+ExecStart=/opt/switchyard/bin/ban.sh

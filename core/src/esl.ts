@@ -27,7 +27,7 @@ export function parseHeaders(text: string): Headers {
   return h
 }
 export interface Esl extends EventEmitter { readonly ready: boolean; api(cmd: string): Promise<string>; bgapi(cmd: string): Promise<string> }
-const EVENTS = 'CHANNEL_ANSWER CHANNEL_HANGUP_COMPLETE CHANNEL_BRIDGE CHANNEL_PARK PLAYBACK_STOP DTMF BACKGROUND_JOB'
+const EVENTS = 'CHANNEL_ANSWER CHANNEL_HANGUP_COMPLETE CHANNEL_BRIDGE CHANNEL_PARK PLAYBACK_STOP DTMF BACKGROUND_JOB CUSTOM sofia::register sofia::unregister sofia::expire sofia::register_failure'
 
 export class EslClient extends EventEmitter implements Esl {
   ready = false
@@ -82,7 +82,7 @@ export class EslClient extends EventEmitter implements Esl {
     })
   }
 }
-export interface InboundCall { uuid: string; to: string; from: string }
+export interface InboundCall { uuid: string; to: string; from: string; /** Set for calls from a desk phone: its login and the profile it came in on. */ user?: string; profile?: string }
 /** FreeSWITCH connects here for each incoming call. If nobody listens, its dialplan continues with the fallback route. */
 export function inboundServer(onCall: (c: InboundCall) => void): net.Server {
   return net.createServer(s => {
@@ -91,7 +91,8 @@ export function inboundServer(onCall: (c: InboundCall) => void): net.Server {
     s.on('data', (d: Buffer) => { try { for (const f of frames.push(d)) {
       // The reply to "connect" carries the channel data either as headers or as a body, depending on version.
       const h = { ...parseHeaders(f.body), ...f.headers }, uuid = h['Unique-ID'] ?? h['Channel-Call-UUID']
-      if (!told && uuid) { told = true; onCall({ uuid, to: h['Caller-Destination-Number'] ?? '', from: h['Caller-Caller-ID-Number'] ?? '' }) }
+      if (!told && uuid) { told = true; // The login FreeSWITCH checked the password of. The From of a call can say anything.
+      const user = h['variable_sip_auth_username'] ?? h['variable_sip_from_user'], profile = h['variable_sofia_profile_name']; onCall({ uuid, to: h['Caller-Destination-Number'] ?? '', from: h['Caller-Caller-ID-Number'] ?? '', ...(user ? { user } : {}), ...(profile ? { profile } : {}) }) }
     } } catch { s.destroy() } })
   })
 }

@@ -2,6 +2,7 @@
 <!-- Pretend BulkVS for tests. The "customer" answers with a 440 Hz tone and records what it hears. -->
 <document type="freeswitch/xml">
   <X-PRE-PROCESS cmd="include" data="vars.xml"/>
+  <X-PRE-PROCESS cmd="include" data="desk.xml"/>
   <section name="configuration">
     <configuration name="modules.conf"><modules><load module="mod_logfile"/><load module="mod_event_socket"/><load module="mod_commands"/><load module="mod_dptools"/><load module="mod_dialplan_xml"/><load module="mod_sndfile"/><load module="mod_tone_stream"/><load module="mod_sofia"/></modules></configuration>
     <configuration name="switch.conf"><settings><param name="max-sessions" value="200"/><param name="sessions-per-second" value="50"/><param name="rtp-start-port" value="30000"/><param name="rtp-end-port" value="31000"/><param name="loglevel" value="warning"/></settings></configuration>
@@ -10,7 +11,16 @@
     <configuration name="acl.conf"><network-lists/></configuration>
     <configuration name="sofia.conf"><profiles><profile name="carrier"><settings>
       <param name="sip-ip" value="$${public_ip}"/><param name="sip-port" value="5090"/><param name="rtp-ip" value="$${public_ip}"/><param name="context" value="customer"/><param name="dialplan" value="XML"/><param name="auth-calls" value="false"/><param name="enable-chat" value="false"/><param name="inbound-codec-prefs" value="PCMU"/><param name="outbound-codec-prefs" value="PCMU"/>
-    </settings></profile></profiles></configuration>
+    </settings></profile>
+      <!-- A pretend desk phone: signs in over TLS like a Yealink would, answers after a second and speaks with a 1300 Hz tone. -->
+      <profile name="desk"><gateways><gateway name="desk">
+        <param name="username" value="$${desk_user}"/><param name="password" value="$${desk_pass}"/><param name="realm" value="phone.test"/><param name="from-domain" value="phone.test"/>
+        <param name="proxy" value="$${public_ip}:5061;transport=tls"/><param name="register-proxy" value="$${public_ip}:5061;transport=tls"/><param name="register" value="$${desk_register}"/><param name="register-transport" value="tls"/><param name="expire-seconds" value="120"/><param name="retry-seconds" value="5"/>
+      </gateway></gateways><settings>
+        <param name="sip-ip" value="$${public_ip}"/><param name="sip-port" value="5094"/><param name="tls" value="true"/><param name="tls-sip-port" value="5095"/><param name="tls-cert-dir" value="$${certs}"/>
+        <param name="rtp-ip" value="$${public_ip}"/><param name="context" value="deskphone"/><param name="dialplan" value="XML"/><param name="auth-calls" value="false"/><param name="enable-chat" value="false"/><param name="inbound-codec-prefs" value="PCMU"/><param name="outbound-codec-prefs" value="PCMU"/>
+      </settings></profile>
+    </profiles></configuration>
   </section>
   <section name="dialplan"><context name="customer">
     <extension name="busy"><condition field="destination_number" expression="^13055550199$"><action application="hangup" data="USER_BUSY"/></condition></extension>
@@ -21,5 +31,9 @@
       <action application="ring_ready"/><action application="sleep" data="800"/><action application="answer"/>
       <action application="record_session" data="$${rec}/${destination_number}-${caller_id_number}-${uuid}.wav"/><action application="playback" data="tone_stream://%(1000,0,440);loops=-1"/>
     </condition></extension>
-  </context></section>
+  </context>
+  <context name="deskphone"><extension name="ring"><condition field="destination_number" expression="^.*$">
+    <action application="ring_ready"/><action application="sleep" data="1000"/><action application="answer"/>
+    <action application="record_session" data="$${rec}/desk-${uuid}.wav"/><action application="playback" data="tone_stream://%(1000,0,1300);loops=-1"/>
+  </condition></extension></context></section>
 </document>

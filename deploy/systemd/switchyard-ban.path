@@ -1,0 +1,6 @@
+[Unit]
+Description=Switchyard: watch for addresses to block
+[Path]
+PathModified=/var/lib/switchyard/ban/list
+[Install]
+WantedBy=multi-user.target
