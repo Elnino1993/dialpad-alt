@@ -96,6 +96,9 @@ export class FakePayments implements Payments {
   /** Invoice → what paid it, and charge → customer, as tests set them. */
   payments: Record<string, string> = {}
   charges: Record<string, string> = {}
+  /** Subscription → trial end, in seconds. */
+  trials: Record<string, number> = {}
+  async trialEnd(subscription: string) { this.note('trialEnd', subscription); const t = this.trials[subscription]; return t ? new Date(t * 1000) : null }
   async paymentOf(invoice: string) { this.note('paymentOf', invoice); return this.payments[invoice] ?? null }
   async chargeCustomer(charge: string) { this.note('chargeCustomer', charge); return this.charges[charge] ?? null }
   async coupon(subscription: string, percentOff: number, months: number) { this.note('coupon', subscription, percentOff, months) }

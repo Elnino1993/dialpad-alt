@@ -28,6 +28,8 @@ export interface Payments {
   paymentOf(invoice: string): Promise<string | null>
   /** Disputes name only the charge. */
   chargeCustomer(charge: string): Promise<string | null>
+  /** Null when the subscription never had a trial. Invoices do not say it. */
+  trialEnd(subscription: string): Promise<Date | null>
   coupon(subscription: string, percentOff: number, months: number): Promise<void>
   /** Throws on a bad signature. */
   event(raw: Buffer, signature: string): StripeEvent
@@ -54,7 +56,7 @@ export function stripePayments(secret: string, webhookSecret: string, host?: { h
     },
     async checkout(o) {
       const pr = prices(o.plan), s = await stripe.checkout.sessions.create({
-        mode: 'subscription', client_reference_id: o.ref, success_url: o.successUrl, cancel_url: o.cancelUrl, ...(o.metadata ? { metadata: o.metadata } : {}), ...(o.customer ? { customer: o.customer } : { customer_email: o.customerEmail }),
+        mode: 'subscription', allowed_payment_method_types: ['card'], client_reference_id: o.ref, success_url: o.successUrl, cancel_url: o.cancelUrl, ...(o.metadata ? { metadata: o.metadata } : {}), ...(o.customer ? { customer: o.customer } : { customer_email: o.customerEmail }),
         line_items: [{ price: pr.seat, quantity: o.seats }, ...(o.numbers > 0 ? [{ price: pr.number, quantity: o.numbers }] : [])],
         ...(o.trialDays > 0 ? { subscription_data: { trial_period_days: o.trialDays } } : {}),
       })
@@ -79,6 +81,7 @@ export function stripePayments(secret: string, webhookSecret: string, host?: { h
       const p = (await stripe.invoices.retrieve(invoice, { expand: ['payments'] })).payments?.data.find(x => x.status === 'paid' && x.amount_paid && x.amount_paid > 0)?.payment
       const id = p?.payment_intent ?? p?.charge; return id ? (typeof id === 'string' ? id : id.id) : null
     },
+    async trialEnd(subscription) { const t = (await stripe.subscriptions.retrieve(subscription)).trial_end; return t ? new Date(t * 1000) : null },
     async chargeCustomer(charge) { const c = (await stripe.charges.retrieve(charge)).customer; return c ? (typeof c === 'string' ? c : c.id) : null },
     async coupon(subscription, percentOff, months) {
       const c = await stripe.coupons.create({ percent_off: percentOff, duration: 'repeating', duration_in_months: months })

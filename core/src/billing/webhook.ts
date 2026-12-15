@@ -6,7 +6,8 @@ import { billableMinutes } from './minutes.ts'
 import type { Payments } from './payments.ts'
 import { createFromCheckout } from './signup.ts'
 
-const STATES: Record<string, string> = { trialing: 'trial', active: 'active', past_due: 'past_due', unpaid: 'past_due', canceled: 'cancelled', incomplete_expired: 'cancelled' }
+/** A paused subscription is a trial that ended without a card; incomplete, a first payment that did not go through: both overdue, so access ends on the usual clock. */
+const STATES: Record<string, string> = { trialing: 'trial', active: 'active', past_due: 'past_due', unpaid: 'past_due', paused: 'past_due', incomplete: 'past_due', canceled: 'cancelled', incomplete_expired: 'cancelled' }
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const idOf = (x: string | { id: string } | null | undefined) => x == null ? null : typeof x === 'string' ? x : x.id
 const at = (secs: number) => new Date(secs * 1000)
@@ -36,7 +37,8 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
 
   async function checkout(s: Stripe.Checkout.Session) {
     const customer = idOf(s.customer), subscription = idOf(s.subscription), invoice = idOf(s.invoice), email = s.customer_details?.email ?? s.customer_email, ref = s.client_reference_id ?? ''
-    if (s.mode !== 'subscription' || !customer || !subscription) return
+    // Only cards are offered, but a session completed without money (a delayed method) must not make or activate a company.
+    if (s.mode !== 'subscription' || !customer || !subscription || !['paid', 'no_payment_required'].includes(s.payment_status)) return
     if (s.metadata?.signup) {
       if ((await createFromCheckout(db, s.metadata.signup, s.metadata.plan, customer, subscription)).outcome !== 'duplicate') return
       const refunded = await undo(subscription, invoice)
@@ -64,7 +66,9 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
     const prices = new Set(t.seat_prices), seats = i.lines.data.filter(l => !isProration(l) && prices.has(priceOf(l)!)).reduce((n, l) => n + (l.quantity ?? 0), 0)
     // Without seats every minute would look like overage: Stripe is told to try again and the log says why.
     if (!seats) throw new Error(`invoice ${i.id} has no seat line for ${[...prices].join(', ')}`)
-    const used = await db.tenant(t.tenant, q => billableMinutes(q, at(i.period_start), at(i.period_end))), included = t.package * seats, over = Math.max(0, used.talk - included)
+    // Minutes of a free trial are free, the package included.
+    const sub = subscriptionOf(i), trial = sub ? await pay!.trialEnd(sub) : null, free = !!trial && i.period_end * 1000 <= trial.getTime()
+    const used = free ? { talk: 0, ai: 0 } : await db.tenant(t.tenant, q => billableMinutes(q, at(i.period_start), at(i.period_end))), included = t.package * seats, over = Math.max(0, used.talk - included)
     const overCents = centsUp(over, t.over_milli), aiCents = t.ai_milli === null ? 0 : centsUp(used.ai, t.ai_milli), tax = Math.floor(((i.subtotal + overCents + aiCents) * t.tax_bp + 5000) / 10000)
     const line = async (cents: number, what: string, description: string) => { if (cents > 0) await pay!.addLine({ customer: idOf(i.customer)!, invoice: i.id!, cents, description, key: `${i.id}:${what}` }) }
     await line(overCents, 'overage', `${over} minutes over the ${included} included`)
@@ -84,7 +88,7 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
   async function dispute(e: Stripe.Event, d: Stripe.Dispute) {
     const charge = idOf(d.charge), customer = charge ? await pay!.chargeCustomer(charge) : null, t = customer ? await find(e.id, customer, null) : undefined
     if (!t) { console.error(`dispute ${d.id}: no company for charge ${charge}`); return }
-    await db.system('select billing_dispute($1,$2)', [t.tenant, JSON.stringify({ dispute: d.id, charge, cents: d.amount, reason: d.reason })])
+    await db.system('select billing_dispute($1,$2,$3)', [t.tenant, at(e.created), JSON.stringify({ dispute: d.id, charge, cents: d.amount, reason: d.reason })])
     tell(operatorMail, `Payment dispute: ${t.name}`, `${t.name} disputed a payment of $${(d.amount / 100).toFixed(2)} (reason: ${d.reason}). Their outgoing calls are on hold until a payment goes through.\n\nDispute ${d.id} is in Stripe.`)
   }
 
@@ -105,8 +109,11 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
     if (!pay) return reply.code(503).send({ code: 'billing-off', message: 'Payments are not set up on this server.' })
     let e: Stripe.Event
     try { e = pay.event(req.body as Buffer, String(req.headers['stripe-signature'] ?? '')) } catch { return reply.code(400).send({ code: 'signature', message: 'The signature does not match.' }) }
-    if (!(await db.system('select billing_event_take($1,$2) ok', [e.id, e.type]))[0].ok) return { received: true }
-    try { await handle(e) } catch (x) {
+    const taken = (await db.system('select billing_event_take($1,$2) r', [e.id, e.type]))[0].r
+    if (taken === 'done') return { received: true }
+    if (taken === 'busy') return reply.code(409).send({ code: 'busy', message: 'This event is being handled. Try again later.' })
+    // Done is written only after handling: a process that dies halfway leaves the event to be taken again. Handlers can run twice safely.
+    try { await handle(e); await db.system('select billing_event_done($1)', [e.id]) } catch (x) {
       await db.system('select billing_event_drop($1)', [e.id]).catch(() => {})
       console.error(`stripe event ${e.id} (${e.type}):`, (x as Error).message); return reply.code(500).send({ code: 'server', message: 'Try again.' })
     }
