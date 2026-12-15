@@ -28,7 +28,7 @@ import { claude, grade, insightNext, question, Unavailable, Unusable, type Answe
 import { dialogue, hideNumbers, transcribeNext, type Hear } from '../src/transcribe.ts'
 import { mailer, MemoryMailer } from '../src/mail.ts'
 import { FakeEsl, FakePayments, fakeSpeak, testDb, until, wait } from './helpers.ts'
-import { createFromCheckout } from '../src/billing/signup.ts'
+import { createFromCheckout, ipKey } from '../src/billing/signup.ts'
 
 const CUSTOMER = '+13055550123', LINE = '+19545550140', why = { overrideReason: 'test' }
 let t: Awaited<ReturnType<typeof testDb>>, co: Awaited<ReturnType<typeof t.company>>, other: typeof co, esl: FakeEsl, calls: Calls, seen: [string, CallView][], online: Set<string>
@@ -840,27 +840,43 @@ test('signup: a company signs up on its own, pays through Checkout and gets the 
   const post = (a: typeof app, url: string, payload: object, ip = '10.0.0.1') => a.inject({ method: 'POST', url, payload, headers: { origin: ORIGIN, 'x-forwarded-for': ip } })
   const [plan] = await t.admin("insert into plans (name, public, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, trial_days, new_days, new_calls, new_spend, new_people, new_numbers, stripe_product, stripe_seat_price, stripe_number_price) values ('Starter', true, 2000, 500, 3, 500, 14, 14, 2, 5, 3, 1, 'prod_s', 'price_s1', 'price_n1') returning *")
   const [old] = await t.admin("insert into plans (name, public, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, stripe_product, stripe_seat_price, stripe_number_price, archived_at) values ('Old', true, 1000, 100, 3, 500, 'prod_o', 'price_s0', 'price_n0', now()) returning *")
-  const plans = (await app.inject('/api/plans')).json(); assert.deepEqual(plans.map((p: any) => p.id), [plan.id]); assert.equal(plans[0].seatCents, 2000); assert.equal(plans[0].trialDays, 14)
+  const [team] = await t.admin("insert into plans (name, public, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, new_calls, new_people, stripe_product, stripe_seat_price, stripe_number_price) values ('Team', true, 3000, 500, 3, 500, 4, 5, 'prod_t', 'price_s2', 'price_n2') returning *")
+  const plans = (await app.inject('/api/plans')).json(); assert.deepEqual(plans.map((p: any) => p.id), [plan.id, team.id]); assert.equal(plans[0].seatCents, 2000); assert.equal(plans[0].trialDays, 14)
   const who = { company: 'Harbor Movers', name: 'Dana' }
   let r = await post(app, '/api/signup/start', { ...who, email: 'ANN@example.com' }, '10.0.0.2'); assert.equal(r.statusCode, 200); assert.deepEqual(r.json(), { ok: true }); assert.equal(mail.sent.length, 0, 'a used address gets no mail and no hint')
   r = await post(app, '/api/signup/start', { ...who, email: 'x@mailinator.com' }, '10.0.0.3'); assert.equal(r.statusCode, 400); assert.equal(r.json().code, 'mail')
   r = await post(app, '/api/signup/start', { ...who, email: 'x@eu.mailinator.com' }, '10.0.0.3'); assert.equal(r.json().code, 'mail', 'subdomains too')
   for (let i = 0; i < 3; i++) assert.equal((await post(app, '/api/signup/start', { ...who, email: `try${i}@harbor.test` }, '10.0.0.4')).statusCode, 200)
   r = await post(app, '/api/signup/start', { ...who, email: 'try3@harbor.test' }, '10.0.0.4'); assert.equal(r.statusCode, 429)
+  assert.equal(ipKey('2001:db8:1:2:3::9'), ipKey('2001:DB8:1:2:ffff::1')); assert.notEqual(ipKey('2001:db8:1:2::1'), ipKey('2001:db8:1:3::1')); assert.equal(ipKey('::ffff:10.0.0.9'), '10.0.0.9'); assert.equal(ipKey('10.0.0.9'), '10.0.0.9')
+  for (let i = 0; i < 3; i++) assert.equal((await post(app, '/api/signup/start', { ...who, email: `six${i}@harbor.test` }, `2001:db8:5:6::${i + 1}`)).statusCode, 200)
+  assert.equal((await post(app, '/api/signup/start', { ...who, email: 'six3@harbor.test' }, '2001:db8:5:6:abcd::99')).statusCode, 429, 'one /64 is one client')
+  mail.sent.length = 0; const flood = (ip: string) => post(app, '/api/signup/start', { ...who, email: 'flood@harbor.test' }, ip), floods = () => mail.sent.filter(m => m.to === 'flood@harbor.test').length
+  await flood('10.1.0.1'); assert.deepEqual((await flood('10.1.0.2')).json(), { ok: true }); assert.equal(floods(), 1, 'one mail in 10 minutes')
+  await t.admin("update signups set created_at = now() - interval '11 minutes' where email = 'flood@harbor.test'"); await flood('10.1.0.3'); assert.equal(floods(), 2)
+  await t.admin("update signups set created_at = now() - interval '1 hour' where email = 'flood@harbor.test'"); await t.admin("insert into signups (email, company, name, token_hash, created_at) select 'flood@harbor.test', 'F', 'F', 'flood' || g, now() - interval '1 hour' from generate_series(1, 3) g")
+  await flood('10.1.0.4'); assert.equal(floods(), 2, 'five a day at most'); await t.admin("update signups set created_at = now() - interval '25 hours' where token_hash = 'flood1'"); await flood('10.1.0.5'); assert.equal(floods(), 3)
   mail.sent.length = 0; r = await post(app, '/api/signup/start', { ...who, email: 'dana@harbor.test' }); assert.deepEqual(r.json(), { ok: true }); assert.equal(mail.sent.length, 1); assert.equal(mail.sent[0].to, 'dana@harbor.test')
   const token = /https:\/\/phone\.test\/start\.html#([\w-]+)/.exec(mail.sent[0].text)?.[1]; assert.ok(token, mail.sent[0].text)
   const [su] = await t.admin('select * from signups where email = $1', ['dana@harbor.test']); assert.notEqual(su.token_hash, token, 'only the hash is kept'); assert.equal(su.ip, '10.0.0.1')
   assert.equal((await post(app, '/api/signup/checkout', { token, planId: plan.id })).statusCode, 400, 'no password yet')
-  assert.equal((await post(app, '/api/signup/confirm', { token, password: 'short' })).statusCode, 400)
+  assert.equal((await post(app, '/api/signup/confirm', { token, password: 'short' })).statusCode, 400); assert.equal((await post(app, '/api/signup/confirm', { token, password: 'elevenchars' })).statusCode, 400, 'as long as an invite password')
   await post(app, '/api/signup/start', { ...who, email: 'late@harbor.test' }, '10.0.0.5'); const lateToken = /#([\w-]+)/.exec(mail.sent.at(-1)!.text)![1]; await t.admin("update signups set created_at = now() - interval '25 hours' where email = 'late@harbor.test'")
   r = await post(app, '/api/signup/confirm', { token: lateToken, password: 'a good long password' }); assert.equal(r.statusCode, 400); assert.equal(r.json().code, 'expired')
-  r = await post(app, '/api/signup/confirm', { token, password: 'a good long password' }); assert.equal(r.statusCode, 200, r.body); assert.deepEqual(r.json().plans.map((p: any) => p.id), [plan.id])
+  r = await post(app, '/api/signup/confirm', { token, password: 'a good long password' }); assert.equal(r.statusCode, 200, r.body); assert.deepEqual(r.json().plans.map((p: any) => p.id), [plan.id, team.id])
   const [done] = await t.admin('select confirmed_at, password_hash from signups where id = $1', [su.id]); assert.ok(done.confirmed_at); assert.match(done.password_hash, /^scrypt\$/)
   assert.equal((await post(app, '/api/signup/checkout', { token, planId: old.id })).statusCode, 400, 'an archived plan is not for sale')
   r = await post(off, '/api/signup/checkout', { token, planId: plan.id }); assert.equal(r.statusCode, 503); assert.equal(r.json().code, 'billing-off')
   r = await post(app, '/api/signup/checkout', { token, planId: plan.id }); assert.equal(r.statusCode, 200, r.body); assert.equal(r.json().url, 'https://checkout.test/' + su.id)
   const c = pay.of('checkout')[0][0] as any; assert.deepEqual([c.customerEmail, c.seats, c.numbers, c.trialDays, c.ref, c.successUrl, c.cancelUrl, c.plan.id], ['dana@harbor.test', 1, 0, 14, su.id, ORIGIN + '/start.html?done=1', `${ORIGIN}/start.html#${token}`, plan.id])
-  const id = await createFromCheckout(t.db, su.id, 'cus_1', 'sub_1'); assert.equal(await createFromCheckout(t.db, su.id, 'cus_1', 'sub_1'), id, 'a repeated event makes no second company')
+  assert.deepEqual(c.metadata, { signup: su.id, plan: plan.id })
+  r = await post(app, '/api/signup/checkout', { token, planId: team.id }); assert.equal(r.statusCode, 200); assert.deepEqual((pay.of('checkout')[1][0] as any).metadata, { signup: su.id, plan: team.id })
+  const [twin] = await t.admin("insert into signups (email, company, name, token_hash, confirmed_at, password_hash) values ('dana@harbor.test', 'Harbor Two', 'Dana', 'twin', now(), 'scrypt$x$y') returning id")
+  // The first session is the one paid: the company gets its plan, not the one chosen last.
+  const made = await createFromCheckout(t.db, su.id, plan.id, 'cus_1', 'sub_1'), id = made.tenantId!; assert.equal(made.outcome, 'created')
+  assert.deepEqual(await createFromCheckout(t.db, su.id, plan.id, 'cus_1', 'sub_1'), { tenantId: id, outcome: 'same' }, 'a repeated event makes no second company')
+  assert.deepEqual(await createFromCheckout(t.db, su.id, team.id, 'cus_1', 'sub_2'), { tenantId: null, outcome: 'duplicate' }, 'a second payment for one sign-up')
+  assert.deepEqual(await createFromCheckout(t.db, twin.id, plan.id, 'cus_3', 'sub_3'), { tenantId: null, outcome: 'duplicate' }, 'another sign-up for a taken address'); assert.equal((await t.admin("select count(*)::int n from tenants where name = 'Harbor Two'"))[0].n, 0)
   assert.equal((await t.admin("select count(*)::int n from tenants where name = 'Harbor Movers'"))[0].n, 1)
   const [co2] = await t.admin('select * from tenants where id = $1', [id])
   assert.deepEqual([co2.plan_id, co2.calls_ceiling, Number(co2.spend_ceiling), Number(co2.ai_ceiling), co2.max_people, co2.max_numbers, co2.stripe_customer, co2.stripe_subscription, co2.sub_seat_price, co2.sub_number_price], [plan.id, 2, 5, 0, 3, 1, 'cus_1', 'sub_1', 'price_s1', 'price_n1'])

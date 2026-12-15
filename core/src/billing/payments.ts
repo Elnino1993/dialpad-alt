@@ -13,7 +13,7 @@ export interface Payments {
   /** Creates new prices when amounts changed, never edits old ones. */
   syncPlan(p: PlanRow): Promise<{ product: string; seatPrice: string; numberPrice: string }>
   /** Returns the Checkout URL; `ref` goes to client_reference_id. */
-  checkout(o: { customerEmail: string; customer?: string; plan: PlanRow; seats: number; numbers: number; trialDays: number; ref: string; successUrl: string; cancelUrl: string }): Promise<string>
+  checkout(o: { customerEmail: string; customer?: string; plan: PlanRow; seats: number; numbers: number; trialDays: number; ref: string; successUrl: string; cancelUrl: string; metadata?: Record<string, string> }): Promise<string>
   portal(customer: string, returnUrl: string): Promise<string>
   /** With proration. */
   setQuantities(subscription: string, seats: number, numbers: number): Promise<void>
@@ -47,7 +47,7 @@ export function stripePayments(secret: string, webhookSecret: string, host?: { h
     },
     async checkout(o) {
       const pr = prices(o.plan), s = await stripe.checkout.sessions.create({
-        mode: 'subscription', client_reference_id: o.ref, success_url: o.successUrl, cancel_url: o.cancelUrl, ...(o.customer ? { customer: o.customer } : { customer_email: o.customerEmail }),
+        mode: 'subscription', client_reference_id: o.ref, success_url: o.successUrl, cancel_url: o.cancelUrl, ...(o.metadata ? { metadata: o.metadata } : {}), ...(o.customer ? { customer: o.customer } : { customer_email: o.customerEmail }),
         line_items: [{ price: pr.seat, quantity: o.seats }, ...(o.numbers > 0 ? [{ price: pr.number, quantity: o.numbers }] : [])],
         ...(o.trialDays > 0 ? { subscription_data: { trial_period_days: o.trialDays } } : {}),
       })
