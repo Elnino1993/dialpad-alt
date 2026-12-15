@@ -6,6 +6,6 @@ export const day = (iso: string | number | Date) => new Date(iso).toLocaleDateSt
 export const HOLD_DAYS = 7
 export const holdDate = (failedAt: string) => new Date(Date.parse(failedAt) + HOLD_DAYS * 864e5)
 export interface PlanInfo { id: string; name: string; seatCents: number; minutesPerSeat: number; overageCentsPerMin: number; numberCents: number; numbersIncluded: number; trialDays: number; aiCentsPerMin?: number | null }
-export function planLines(p: PlanInfo) {
-  return [`${dollars(p.seatCents)} per person a month, with ${p.minutesPerSeat.toLocaleString('en-US')} minutes each`, `Extra minutes ${perMin(p.overageCentsPerMin)}`, `${dollars(p.numberCents)} per phone number a month${p.numbersIncluded ? `, ${p.numbersIncluded} included` : ''}`, ...(p.trialDays ? [`${p.trialDays} days free to start`] : [])]
+export function planLines(p: PlanInfo, trial = true) {
+  return [`${dollars(p.seatCents)} per person a month, with ${p.minutesPerSeat.toLocaleString('en-US')} minutes each`, `Extra minutes ${perMin(p.overageCentsPerMin)}`, `${dollars(p.numberCents)} per phone number a month${p.numbersIncluded ? `, ${p.numbersIncluded} included` : ''}`, ...(trial && p.trialDays ? [`${p.trialDays} days free to start`] : [])]
 }

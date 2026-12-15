@@ -50,7 +50,7 @@ function BillView({ held }: { held?: boolean }) {
     {bill.state === 'cancelled' && <div className="banner"><span>The subscription is cancelled. Ask your phone service provider to start a new one.</span></div>}
     <ErrorText>{bad}</ErrorText>
     <section className="panel pad stack"><div className="row"><h2>{p.name}</h2><Tag tone={tone}>{stateLabel}</Tag></div>
-      <ul style={{ margin: 0, paddingLeft: 18 }}>{planLines(p).map(l => <li key={l}>{l}</li>)}</ul>
+      <ul style={{ margin: 0, paddingLeft: 18 }}>{planLines(p, bill.state === 'none' && !bill.hasCard).map(l => <li key={l}>{l}</li>)}</ul>
       {bill.nextPlan && bill.periodEnd && <p><b>Changes to {bill.nextPlan.name} on {day(bill.periodEnd)}.</b></p>}
       {bill.state === 'trial' && bill.periodEnd && <p>The free trial ends on {day(bill.periodEnd)}. Minutes in the trial are free.</p>}
       {bill.newUntil && Date.parse(bill.newUntil) > Date.now() && <p className="dim">New companies have lower limits until {day(bill.newUntil)}.</p>}</section>
@@ -58,9 +58,9 @@ function BillView({ held }: { held?: boolean }) {
     <p className="dim">The next bill is an estimate: people and numbers for the next month, minutes of this one, and tax.</p>
     <section className="panel pad stack"><h2>Card and invoices</h2>
       {bill.hasCard ? <><p>Update the card, see invoices and download receipts in Stripe.</p><div><Btn kind="primary" disabled={busy} onClick={() => void go(() => leaveFor('/billing/portal'))}>{held || bill.state === 'past_due' ? 'Update card and pay' : 'Card and invoices'}</Btn></div></>
-        : bill.state === 'cancelled' ? <p className="dim">There is no active subscription.</p> : <><p>There is no card yet. {p.trialDays ? 'The free days start when you add one.' : 'You pay from the day you add one.'}</p><div><Btn kind="primary" disabled={busy} onClick={() => void go(() => leaveFor('/billing/card'))}>Add a card</Btn></div></>}</section>
-    {!held && <section className="panel pad stack"><h2>Plan</h2>{bill.owner ? <><p>Another plan starts with your next billing month. Nothing changes before then.</p><div className="row"><Btn disabled={busy} onClick={() => setPick(true)}>Change plan</Btn>{bill.hasCard && <Btn kind="danger" disabled={busy} onClick={() => setAsk(true)}>Cancel subscription</Btn>}</div></> : <p className="dim">Only the owner of the company can change the plan or cancel.</p>}</section>}
-    {pick && <PlanPicker current={p.id} onClose={() => setPick(false)} onPick={id => { setPick(false); void go(() => api('/billing/plan', { planId: id }), 'The plan changes at the start of your next billing month.') }} />}
+        : bill.state === 'cancelled' ? <p className="dim">There is no active subscription.</p> : <><p>There is no card yet. {p.trialDays && bill.state === 'none' ? 'The free days start when you add one.' : 'You pay from the day you add one.'}</p><div><Btn kind="primary" disabled={busy} onClick={() => void go(() => leaveFor('/billing/card'))}>Add a card</Btn></div></>}</section>
+    {!held && <section className="panel pad stack"><h2>Plan</h2>{bill.owner ? <><p>{bill.hasCard ? 'Another plan starts with your next billing month. Nothing changes before then.' : 'Another plan starts at once. You have no card yet, so nothing is charged.'}</p><div className="row"><Btn disabled={busy} onClick={() => setPick(true)}>Change plan</Btn>{bill.hasCard && <Btn kind="danger" disabled={busy} onClick={() => setAsk(true)}>Cancel subscription</Btn>}</div></> : <p className="dim">Only the owner of the company can change the plan or cancel.</p>}</section>}
+    {pick && <PlanPicker current={p.id} onClose={() => setPick(false)} onPick={id => { setPick(false); void go(() => api('/billing/plan', { planId: id }), bill.hasCard ? 'The plan changes at the start of your next billing month.' : 'The plan has changed.') }} />}
     {ask && <Dialog title="Cancel the subscription?" onClose={() => setAsk(false)} foot={<><Btn onClick={() => setAsk(false)}>Keep it</Btn><Btn kind="danger" onClick={() => { setAsk(false); void go(() => api('/billing/cancel', {}), 'The subscription ends with the paid month.') }}>Cancel subscription</Btn></>}><p>Everything keeps working until {bill.periodEnd ? day(bill.periodEnd) : 'the end of the paid month'}. After that your company has no plan.</p></Dialog>}
   </>
 }
