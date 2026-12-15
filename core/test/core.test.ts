@@ -756,3 +756,38 @@ test('settings address: guessing is cut off after a few hundred tries an hour fr
   const app = web(), get = (ip: string) => app.inject({ url: '/prov/AAAAAAAAAAAAAAAAAAAAAAAA/805ec0aabb01.cfg', remoteAddress: ip }); let last = 0
   for (let i = 0; i < 301; i++) last = (await get('203.0.113.77')).statusCode; assert.equal(last, 429); assert.equal((await get('203.0.113.78')).statusCode, 404, 'another office is not affected'); await app.close()
 })
+
+test('billing hold: stops outgoing calls, cannot be lifted by the company, leaves incoming alone', async () => {
+  await t.admin('update tenants set billing_hold = true where id = $1', [co.id])
+  await assert.rejects(calls.dial(me(), CUSTOMER, why), refused('disabled'))
+  const ann = await client(web(), 'ann@example.com'); await role('ann', 'admin')
+  assert.equal((await ann.patch('/api/admin/company', { callingEnabled: true })).statusCode, 200)
+  await assert.rejects(calls.dial(me(), CUSTOMER, why), refused('disabled'))
+  await assert.rejects(t.db.tenant(co.id, q => q('update tenants set billing_hold = false')), /permission denied/, 'the app role cannot touch the hold')
+  online = new Set(co.users); calls.setOnline(u => online.has(u)); await role('bob', 'agent'); await t.admin("update departments set ring_mode = 'all' where id = $1", [co.dept]) // earlier tests leave their own mess
+  const { uuid, done } = await ring(); await until(() => esl.pending.size === 2); await esl.answer(sipUser(co.users[1])); await done
+  esl.drop(uuid); await until(async () => (await lastIn()).ended_at); assert.equal((await lastIn()).direction, 'in'); assert.equal((await lastIn()).status, 'answered')
+  await t.admin('update tenants set billing_hold = false where id = $1', [co.id]); assert.equal((await t.admin('select billing_hold from tenants where id = $1', [co.id]))[0].billing_hold, false)
+})
+test('newcomer caps: refuse the next person and number, never remove existing ones', async () => {
+  const app = web(), ann = await client(app, 'ann@example.com'), people = async () => (await t.admin('select count(*)::int n from users where tenant_id = $1 and active', [co.id]))[0].n, nums = async () => (await t.admin('select count(*)::int n from numbers where tenant_id = $1 and active', [co.id]))[0].n
+  await role('ann', 'admin'); await t.admin('update tenants set can_add_numbers = true where id = $1', [co.id])
+  const person = { name: 'Dee', email: 'dee@example.com', role: 'agent', deptIds: [co.dept] }, before = await people()
+  await t.admin('update tenants set max_people = $2 where id = $1', [co.id, before])
+  let r = await ann.post('/api/admin/people', person); assert.equal(r.statusCode, 403); assert.equal(r.json().code, 'plan-limit'); assert.match(r.json().message, new RegExp(`allows ${before} people`)); assert.equal(await people(), before, 'nobody was added')
+  r = await ann.post('/api/admin/people/import', { people: [{ name: 'Dee', email: 'dee@example.com', role: 'agent', department: (await t.admin('select name from departments where id = $1', [co.dept]))[0].name }] }); assert.equal(r.statusCode, 403); assert.equal(r.json().code, 'plan-limit')
+  await ann.post('/api/admin/people', { ...person, email: 'x@example.com' }); assert.equal(await people(), before)
+  const gone = (await t.admin("select id from users where tenant_id = $1 and email = 'bob@example.com'", [co.id]))[0].id
+  await t.admin('update tenants set max_people = null where id = $1', [co.id]); assert.equal((await ann.patch('/api/admin/people/' + gone, { active: false })).statusCode, 200)
+  await t.admin('update tenants set max_people = $2 where id = $1', [co.id, await people()]); r = await ann.patch('/api/admin/people/' + gone, { active: true }); assert.equal(r.statusCode, 403); assert.equal(r.json().code, 'plan-limit', 'bringing someone back counts too')
+  assert.equal((await ann.patch('/api/admin/people/' + co.users[0], { active: true })).statusCode, 200, 'someone who is already active is not refused')
+  await t.admin('update tenants set max_people = $2 where id = $1', [co.id, before]); assert.equal((await ann.patch('/api/admin/people/' + gone, { active: true })).statusCode, 200); assert.equal(await people(), before)
+  await t.admin('update tenants set max_people = 1 where id = $1', [co.id]); assert.equal(await people(), before, 'lowering the cap removes nobody'); assert.equal((await (await client(app, 'bob@example.com')).get('/api/me')).statusCode, 200, 'both still sign in')
+  const n = { number: '(954) 555-0166', carrier: 'bulkvs', deptId: co.dept, pool: false }, had = await nums()
+  await t.admin('update tenants set max_numbers = $2 where id = $1', [co.id, had]); r = await ann.post('/api/admin/numbers', n); assert.equal(r.statusCode, 403); assert.equal(r.json().code, 'plan-limit'); assert.equal(await nums(), had)
+  await t.admin('update users set operator = true where id = $1', [co.users[0]]); const op = await client(app, 'ann@example.com'); await t.admin("insert into user_totp (user_id, secret, confirmed) values ($1,'x',true) on conflict (user_id) do update set confirmed = true", [co.users[0]]) // signed in before the second step, so no code is asked
+  r = await op.post(`/api/owner/companies/${co.id}/numbers`, { number: '(954) 555-0167', carrier: 'bulkvs', pool: false }); assert.equal(r.statusCode, 403); assert.equal(r.json().code, 'plan-limit'); assert.equal(await nums(), had)
+  await t.admin('update tenants set max_numbers = null, max_people = null where id = $1', [co.id]); assert.equal((await ann.post('/api/admin/numbers', n)).statusCode, 200); assert.equal((await op.post(`/api/owner/companies/${co.id}/numbers`, { number: '(954) 555-0167', carrier: 'bulkvs', pool: false })).statusCode, 200)
+  assert.equal((await ann.post('/api/admin/people', { ...person, email: 'dee2@example.com' })).statusCode, 200, 'no cap: adding works as before')
+  await t.admin('delete from user_totp'); await t.admin('update users set operator = false'); await t.admin('delete from numbers where e164 in ($1,$2)', ['+19545550166', '+19545550167']); await t.admin("delete from users where email in ('dee2@example.com')"); await t.admin('update tenants set can_add_numbers = false where id = $1', [co.id]); await app.close()
+})

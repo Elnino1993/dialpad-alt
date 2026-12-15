@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import type { FastifyInstance } from 'fastify'
 import { hashPassword, sha256, token } from './auth.ts'
+import { requireCapacity } from './billing/caps.ts'
 import type { Person } from './crm.ts'
 import type { Db } from './db.ts'
 import { destination, normalize } from './rules.ts'
@@ -33,7 +34,7 @@ export function ownerRoutes(root: FastifyInstance, db: Db, hooks: { paused(tenan
     })
     app.post<{ Params: { id: string }; Body: { userId: string } }>('/api/owner/companies/:id/invite', { schema: { params: idParams, body: body({ userId: uuid }) } }, async req => { const l = link(); if (!(await db.system('select desk_invite($1,$2,$3,$4,$5) ok', [me(req), req.params.id, req.body.userId, l.hash, l.until]))[0].ok) throw no('Admin not found.', 404); return { invite: l.t, hours: HOURS } })
     app.post<{ Params: { id: string }; Body: { number: string; carrier: string; pool: boolean } }>('/api/owner/companies/:id/numbers', { schema: { params: idParams, body: body({ number: str(30), carrier: { enum: ['bulkvs', 'telnyx'] }, pool: bool }) } }, async req => {
-      const n = normalize(req.body.number); if (!n || destination(n) !== 'ok') throw no('Enter a 10-digit US number.', 400); await db.system('select desk_number($1,$2,$3,$4,$5)', [me(req), req.params.id, n, req.body.carrier, req.body.pool]).catch(taken); hooks.reload(req.params.id); return { ok: true }
+      const n = normalize(req.body.number); if (!n || destination(n) !== 'ok') throw no('Enter a 10-digit US number.', 400); await db.tenant(req.params.id, q => requireCapacity(q, 'numbers')); await db.system('select desk_number($1,$2,$3,$4,$5)', [me(req), req.params.id, n, req.body.carrier, req.body.pool]).catch(taken); hooks.reload(req.params.id); return { ok: true }
     })
     app.delete<{ Params: { id: string; e164: string } }>('/api/owner/companies/:id/numbers/:e164', { schema: { params: { type: 'object', properties: { id: uuid, e164: { type: 'string', pattern: '^\\+1[2-9][0-9]{9}$' } } } } }, async req => { if (!(await db.system('select desk_drop_number($1,$2,$3) ok', [me(req), req.params.id, req.params.e164]))[0].ok) throw no('Number not found.', 404); hooks.reload(req.params.id); return { ok: true } })
   })

@@ -4,6 +4,7 @@ import path from 'node:path'
 import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify'
 import cookie from '@fastify/cookie'
 import { adminRoutes, inviteRoutes } from './admin.ts'
+import { PlanLimit } from './billing/caps.ts'
 import { boardRoutes } from './board.ts'
 import { checkPassword, NOT_FOUND, same, sha256, SipLogins, token, turn } from './auth.ts'
 import { deviceRoutes } from './devices.ts'
@@ -87,6 +88,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   app.register(cookie)
   app.setErrorHandler((e: Error & { statusCode?: number; validation?: unknown }, _req, reply) => {
     if (e instanceof CallError) return reply.code(409).send(e.refusal)
+    if (e instanceof PlanLimit) return reply.code(403).send({ code: 'plan-limit', message: e.message })
     if (e.statusCode && e.statusCode < 500) return reply.code(e.statusCode).send({ code: 'request', message: e.validation ? 'Check the form and try again.' : e.message })
     console.error('request failed:', e.message)
     return reply.code(500).send({ code: 'server', message: 'Something broke on our side. Try again.' })
