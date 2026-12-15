@@ -5,7 +5,7 @@ import type { Person } from './crm.ts'
 import type { Db, Query } from './db.ts'
 import { hoursProblem, hoursSchema } from './line.ts'
 import type { Mailer } from './mail.ts'
-import { inviteMail } from './notices.ts'
+import { inviteMail, sendLater } from './notices.ts'
 import { isOpen, normalize, type Holiday, type Hours } from './rules.ts'
 import { soundProblem } from './sounds.ts'
 import { DEFAULT_TEXT, MAX_TEXT, type Speak } from './voice.ts'
@@ -47,7 +47,7 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks, ma
     app.addHook('preHandler', async (req, reply: FastifyReply) => { if (req.user?.role !== 'admin') return reply.code(403).send({ code: 'role', message: 'Only admins can change company settings.' }) })
     const me = (r: { user?: Person }) => r.user!
     /** After the change is saved. Never awaited and never fails the request: the admin still has the link on screen. */
-    const mailLink = (u: Person, userId: string, t: string) => void db.tenant(u.tenantId, async q => (await q('select u.name, u.email, (select name from tenants) company from users u where u.id = $1', [userId]))[0]).then(p => p && inviteMail(mail, origin, p as { email: string; name: string }, p.company, t, INVITE_HOURS)).catch(e => console.error('invitation mail:', e.message))
+    const mailLink = (u: Person, userId: string, t: string) => sendLater('invitation mail', async () => { const p = (await db.tenant(u.tenantId, q => q('select u.name, u.email, (select name from tenants) company from users u where u.id = $1', [userId])))[0]; if (p) await inviteMail(mail, origin, p as { email: string; name: string }, p.company, t, INVITE_HOURS) })
     /** Every change goes through here: one transaction, one audit entry, then everyone's screen refreshes. */
     const change = async <T>(u: Person, action: string, detail: object, fn: (q: Query) => Promise<T>): Promise<T> => {
       const r = await db.tenant(u.tenantId, async q => {

@@ -5,7 +5,7 @@ import { requireCapacity } from './billing/caps.ts'
 import type { Person } from './crm.ts'
 import type { Db } from './db.ts'
 import type { Mailer } from './mail.ts'
-import { inviteMail } from './notices.ts'
+import { inviteMail, sendLater } from './notices.ts'
 import { destination, normalize } from './rules.ts'
 
 const uuid = { type: 'string', format: 'uuid' }, idParams = { type: 'object', properties: { id: uuid } }, bool = { type: 'boolean' }, HOURS = 72
@@ -20,7 +20,7 @@ export async function operatorOnly(req: FastifyRequest, reply: FastifyReply) { i
 export function ownerRoutes(root: FastifyInstance, db: Db, mail: Mailer, origin: string, hooks: { paused(tenantId: string): void; reload(tenantId: string): void; system(): Promise<{ name: string; ok: boolean; text: string }[]>; live(): number }) {
   root.register(async app => {
     app.addHook('preHandler', operatorOnly)
-    const sent = (to: { email: string; name: string }, company: string, t: string) => void inviteMail(mail, origin, to, company, t, HOURS).catch(e => console.error('invitation mail:', e.message))
+    const sent = (what: string, to: { email: string; name: string }, company: string, t: string) => sendLater(what, () => inviteMail(mail, origin, to, company, t, HOURS))
     const me = (r: { user?: Person }) => r.user!.id, link = () => { const t = token(); return { t, hash: sha256(t), until: new Date(Date.now() + HOURS * 3600_000) } }
     const taken = (e: { code?: string; constraint?: string }): never => { if (e.code === '23505') throw no(e.constraint === 'numbers_pkey' ? 'This number already belongs to a company.' : 'This email is already in use.'); if (e.code === '23503') throw no('Company not found.', 404); throw e }
     app.get('/api/owner/companies', async req => (await db.system('select * from desk_companies($1)', [me(req)])).map(c => ({ id: c.id, name: c.name, since: c.created_at, pausedAt: c.suspended_at, people: c.people, numbers: c.numbers, maxCalls: c.calls_ceiling, maxSpend: c.spend_ceiling, maxAi: c.ai_ceiling, ownNumbers: c.can_add_numbers, live: c.live, calls: c.calls, minutes: c.minutes, spent: c.spent, spentToday: c.spent_today, ai: c.ai, lastCall: c.last_call, mine: c.id === req.user!.tenantId, planId: c.plan_id, plan: c.plan, billingState: c.billing_state, failedAt: c.failed_at, newUntil: c.new_until })))
@@ -29,7 +29,7 @@ export function ownerRoutes(root: FastifyInstance, db: Db, mail: Mailer, origin:
     app.get('/api/owner/journal', async req => db.system('select * from desk_journal($1)', [me(req)]))
     app.get<{ Params: { id: string } }>('/api/owner/companies/:id', { schema: { params: idParams } }, async req => (await db.system('select * from desk_company($1,$2)', [me(req), req.params.id]))[0])
     app.post<{ Body: { name: string; admin: string; email: string } }>('/api/owner/companies', { schema: { body: body({ name: str(80), admin: str(120), email: { type: 'string', maxLength: 200, pattern: '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$' } }) } }, async req => {
-      const b = req.body, l = link(), r = (await db.system('select desk_add_company($1,$2,$3,$4,$5,$6,$7) id', [me(req), b.name.trim(), b.admin.trim(), b.email.trim(), await hashPassword(token()), l.hash, l.until]).catch(taken))[0]; sent({ email: b.email.trim(), name: b.admin.trim() }, b.name.trim(), l.t); return { id: r.id, invite: l.t, hours: HOURS }
+      const b = req.body, l = link(), r = (await db.system('select desk_add_company($1,$2,$3,$4,$5,$6,$7) id', [me(req), b.name.trim(), b.admin.trim(), b.email.trim(), await hashPassword(token()), l.hash, l.until]).catch(taken))[0]; sent('invitation mail', { email: b.email.trim(), name: b.admin.trim() }, b.name.trim(), l.t); return { id: r.id, invite: l.t, hours: HOURS }
     })
     app.patch<{ Params: { id: string }; Body: { maxCalls: number; maxSpend: number; maxAi: number; ownNumbers: boolean } }>('/api/owner/companies/:id', { schema: { params: idParams, body: body({ maxCalls: { type: 'integer', minimum: 1, maximum: 500 }, maxSpend: { type: 'number', minimum: 0, maximum: 100000 }, maxAi: { type: 'number', minimum: 0, maximum: 10000 }, ownNumbers: bool }) } }, async req => {
       const b = req.body; if (!(await db.system('select desk_limits($1,$2,$3,$4,$5,$6) ok', [me(req), req.params.id, b.maxCalls, b.maxSpend, b.maxAi, b.ownNumbers]))[0].ok) throw no('Company not found.', 404); hooks.reload(req.params.id); return { ok: true }
@@ -39,8 +39,12 @@ export function ownerRoutes(root: FastifyInstance, db: Db, mail: Mailer, origin:
       if (!(await db.system('select desk_suspend($1,$2,$3) ok', [me(req), req.params.id, req.body.paused]))[0].ok) throw no('Company not found.', 404); if (req.body.paused) hooks.paused(req.params.id); return { ok: true }
     })
     app.post<{ Params: { id: string }; Body: { userId: string } }>('/api/owner/companies/:id/invite', { schema: { params: idParams, body: body({ userId: uuid }) } }, async req => { const l = link(); if (!(await db.system('select desk_invite($1,$2,$3,$4,$5) ok', [me(req), req.params.id, req.body.userId, l.hash, l.until]))[0].ok) throw no('Admin not found.', 404)
-      const who = ((await db.system('select * from desk_company($1,$2)', [me(req), req.params.id]))[0]?.admins as { id: string; name: string; email: string }[] | undefined)?.find(a => a.id === req.body.userId), co = (await db.system('select * from desk_companies($1)', [me(req)])).find(c => c.id === req.params.id)
-      if (who && co) sent(who, co.name, l.t); return { invite: l.t, hours: HOURS }
+      const admin = req.body.userId, tenant = req.params.id, by = me(req)
+      sendLater('invitation mail', async () => {
+        const who = ((await db.system('select * from desk_company($1,$2)', [by, tenant]))[0]?.admins as { id: string; name: string; email: string }[] | undefined)?.find(a => a.id === admin), name = (await db.tenant(tenant, q => q('select name from tenants')))[0]?.name
+        if (who && name) await inviteMail(mail, origin, who, name, l.t, HOURS)
+      })
+      return { invite: l.t, hours: HOURS }
     })
     app.post<{ Params: { id: string }; Body: { number: string; carrier: string; pool: boolean } }>('/api/owner/companies/:id/numbers', { schema: { params: idParams, body: body({ number: str(30), carrier: { enum: ['bulkvs', 'telnyx'] }, pool: bool }) } }, async req => {
       const n = normalize(req.body.number); if (!n || destination(n) !== 'ok') throw no('Enter a 10-digit US number.', 400); await db.tenant(req.params.id, q => requireCapacity(q, 'numbers')); await db.system('select desk_number($1,$2,$3,$4,$5)', [me(req), req.params.id, n, req.body.carrier, req.body.pool]).catch(taken); hooks.reload(req.params.id); return { ok: true }
