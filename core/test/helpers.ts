@@ -102,7 +102,9 @@ export class FakePayments implements Payments {
   subscriptions: Record<string, SubscriptionNow> = {}
   async subscriptionNow(subscription: string) { this.note('subscriptionNow', subscription); return this.subscriptions[subscription] ?? null }
   async refund(charge: string, cents?: number, key?: string) { this.note('refund', charge, cents, key) }
-  async cancelNow(subscription: string) { this.note('cancelNow', subscription) }
+  /** Runs inside cancelNow, as when Stripe's deleted event comes before the caller goes on. */
+  onCancel?: (subscription: string, reason?: string) => Promise<unknown>
+  async cancelNow(subscription: string, reason?: string) { this.note('cancelNow', subscription, ...(reason ? [reason] : [])); await this.onCancel?.(subscription, reason) }
   /** Invoice → what paid it, and charge → customer, as tests set them. */
   payments: Record<string, string> = {}
   charges: Record<string, string> = {}

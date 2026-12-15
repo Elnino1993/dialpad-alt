@@ -3,7 +3,7 @@ import type Stripe from 'stripe'
 import type { Db } from '../db.ts'
 import type { Mailer } from '../mail.ts'
 import { billableMinutes } from './minutes.ts'
-import type { Payments } from './payments.ts'
+import { DROP_TO_FREE, type Payments } from './payments.ts'
 import { createFromCheckout } from './signup.ts'
 
 /** A paused subscription is a trial that ended without a card; incomplete, a first payment that did not go through: both overdue, so access ends on the usual clock. */
@@ -75,6 +75,8 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
 
   async function subscriptionChanged(e: Stripe.Event, s: Stripe.Subscription) {
     const t = await find(e.id, null, s.id); if (!t) return
+    // The operator made the company free: nothing to bill, hold or tell, whether or not the plan is gone yet.
+    if (e.type === 'customer.subscription.deleted' && s.cancellation_details?.comment === DROP_TO_FREE) return
     const item: any = s.items?.data?.[0], start = item?.current_period_start ?? (s as any).current_period_start, end = item?.current_period_end ?? (s as any).current_period_end
     if (e.type === 'customer.subscription.deleted' && t.has_plan && start && end) await finalBill(t, s, start, s.ended_at ?? end)
     const pause = (await db.system('select billing_subscription($1,$2,$3,$4,$5) p', [t.tenant, at(e.created), STATES[s.status] ?? null, start ? at(start) : null, end ? at(end) : null]))[0].p as Date | null
@@ -88,7 +90,7 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
     const prices = new Set(t.seat_prices), seats = (s.items?.data ?? []).filter(i => prices.has(idOf(i.price)!)).reduce((n, i) => n + (i.quantity ?? 0), 0)
     if (!seats) throw new Error(`subscription ${s.id} has no seat item for ${[...prices].join(', ')}`)
     const lines = usageLines(t, seats, used, 0)
-    if (lines.length) await pay!.finalInvoice({ customer: idOf(s.customer)!, key: s.id + ':final', lines })
+    if (lines.length) await pay!.finalInvoice({ customer: idOf(s.customer)!, key: s.id + ':final', paymentMethod: idOf(s.default_payment_method), lines })
   }
 
   /** The draft of a new period gets the minutes over the package of the period that ended, AI minutes, then tax on all of it. */

@@ -89,12 +89,13 @@ export function fakeStripe(o) {
     lines.set(s.id, items); return save(sessions, s)
   }
 
-  /** The Pay button: a customer, a subscription and its first invoice (paid, $0 in a trial), then the events in the order Stripe usually sends them: Checkout's last. */
+  /** The Pay button: a customer, a subscription and its first invoice (paid, $0 in a trial), then the events in the order Stripe usually sends them: Checkout's last.
+   * As in Stripe, the card becomes the subscription's default_payment_method, not the customer's invoice default. */
   async function pay(s) {
     if (s.status === 'complete') return []
     const start = now(), trial = s.trial_days, end = start + (trial ? trial * DAY : 30 * DAY)
-    const customer = s.customer ?? save(customers, { id: id('cus'), object: 'customer', email: s.customer_email }).id, email = customers.get(customer)?.email ?? s.customer_email
-    const sub = save(subs, { id: id('sub'), object: 'subscription', customer, status: trial ? 'trialing' : 'active', trial_start: trial ? start : null, trial_end: trial ? end : null, cancel_at_period_end: false, discounts: [], metadata: {},
+    const customer = s.customer ?? save(customers, { id: id('cus'), object: 'customer', email: s.customer_email, invoice_settings: { default_payment_method: null } }).id, email = customers.get(customer)?.email ?? s.customer_email
+    const sub = save(subs, { id: id('sub'), object: 'subscription', customer, status: trial ? 'trialing' : 'active', trial_start: trial ? start : null, trial_end: trial ? end : null, cancel_at_period_end: false, discounts: [], metadata: {}, default_payment_method: id('pm'),
       items: list(lines.get(s.id).map(l => ({ id: id('si'), object: 'subscription_item', price: l.price, quantity: l.quantity, current_period_start: start, current_period_end: end }))) })
     const inv = invoice(sub, 'paid', 'subscription_create', trial ? 0 : undefined); sub.latest_invoice = inv.id
     Object.assign(s, { status: 'complete', payment_status: inv.amount_paid > 0 ? 'paid' : 'no_payment_required', customer, customer_details: { email }, subscription: sub.id, invoice: inv.id })
@@ -127,7 +128,7 @@ export function fakeStripe(o) {
     ['POST', /^\/v1\/billing_portal\/sessions$/, (b, m, base) => { need(customers, b.customer, 'customer'); if (b.configuration) need(configs, b.configuration, 'configuration'); return { id: id('bps'), object: 'billing_portal.session', customer: b.customer, configuration: b.configuration, return_url: b.return_url, url: `${base}/portal?back=${encodeURIComponent(b.return_url ?? '')}` } }],
     ['GET', /^\/v1\/subscriptions\/([^/]+)$/, (q, [s]) => { const x = need(subs, s, 'subscription'); return Object.values(q.expand ?? {}).includes('latest_invoice') ? { ...x, latest_invoice: invoices.get(x.latest_invoice) ?? null } : x }],
     ['POST', /^\/v1\/subscriptions\/([^/]+)$/, (b, [s]) => update(need(subs, s, 'subscription'), b)],
-    ['DELETE', /^\/v1\/subscriptions\/([^/]+)$/, (b, [s]) => { const x = need(subs, s, 'subscription'); x.status = 'canceled'; x.canceled_at = now(); return x }],
+    ['DELETE', /^\/v1\/subscriptions\/([^/]+)$/, (b, [s]) => { const x = need(subs, s, 'subscription'); x.status = 'canceled'; x.canceled_at = now(); x.cancellation_details = { comment: b.cancellation_details?.comment ?? null, feedback: null, reason: 'cancellation_requested' }; return x }],
     ['POST', /^\/v1\/invoiceitems$/, b => {
       need(customers, b.customer, 'customer'); const item = { id: id('ii'), object: 'invoiceitem', customer: b.customer, invoice: b.invoice ?? null, amount: Number(b.amount), currency: b.currency, description: b.description }
       if (!b.invoice) return save(pending, item) // waits for the customer's next invoice
@@ -135,16 +136,27 @@ export function fakeStripe(o) {
       if (i.status !== 'draft') throw new Fail(400, 'Only a draft invoice takes new items.')
       i.lines.data.push({ id: id('il'), object: 'line_item', amount: item.amount, quantity: 1, description: item.description, pricing: null, parent: { type: 'invoice_item_details', invoice_item_details: { invoice_item: item.id, proration: false } } }); i.subtotal += item.amount; i.total += item.amount; i.amount_due += item.amount; return item
     }],
+    ['GET', /^\/v1\/invoices$/, q => list([...invoices.values()].filter(i => !q.customer || i.customer === q.customer))],
     ['GET', /^\/v1\/invoices\/([^/]+)$/, (b, [i]) => need(invoices, i, 'invoice')],
     /** A one-off invoice; it takes the customer's waiting items only when asked to, as in Stripe. */
     ['POST', /^\/v1\/invoices$/, b => {
       need(customers, b.customer, 'customer'); const mine = b.pending_invoice_items_behavior === 'include' ? [...pending.values()].filter(x => x.customer === b.customer) : [], amount = mine.reduce((n, x) => n + x.amount, 0)
       for (const x of mine) pending.delete(x.id)
-      const i = save(invoices, { id: id('in'), object: 'invoice', customer: b.customer, charge: null, status: 'draft', billing_reason: 'manual', collection_method: b.collection_method ?? 'charge_automatically', auto_advance: b.auto_advance === 'true', currency: 'usd', amount_due: amount, amount_paid: 0, subtotal: amount, total: amount, parent: null,
+      const i = save(invoices, { id: id('in'), object: 'invoice', customer: b.customer, charge: null, status: 'draft', billing_reason: 'manual', collection_method: b.collection_method ?? 'charge_automatically', auto_advance: b.auto_advance === 'true', default_payment_method: b.default_payment_method ?? null, currency: 'usd', amount_due: amount, amount_paid: 0, subtotal: amount, total: amount, parent: null,
         lines: list(mine.map(x => ({ id: id('il'), object: 'line_item', amount: x.amount, quantity: 1, description: x.description, pricing: null, parent: { type: 'invoice_item_details', invoice_item_details: { invoice_item: x.id, proration: false } } }))), payments: list([]) })
       for (const x of mine) x.invoice = i.id; return i
     }],
-    ['POST', /^\/v1\/invoices\/([^/]+)\/finalize$/, (b, [i]) => { const x = need(invoices, i, 'invoice'); if (x.status !== 'draft') throw new Fail(400, 'This invoice is already finalized.'); x.status = 'open'; return x }],
+    /** A charge_automatically invoice is charged at once here (Stripe waits about an hour): to its own card, else the customer's invoice default. Without either it stays open, unpaid. */
+    ['POST', /^\/v1\/invoices\/([^/]+)\/finalize$/, (b, [i]) => {
+      const x = need(invoices, i, 'invoice'); if (x.status !== 'draft') throw new Fail(400, 'This invoice is already finalized.'); x.status = 'open'
+      const card = x.default_payment_method ?? customers.get(x.customer)?.invoice_settings?.default_payment_method
+      if (x.collection_method === 'charge_automatically' && x.auto_advance && x.amount_due > 0) {
+        x.attempted = true; if (!card) return x
+        const c = save(charges, { id: id('ch'), object: 'charge', amount: x.amount_due, amount_refunded: 0, customer: x.customer, payment_intent: id('pi'), payment_method: card, currency: 'usd' })
+        Object.assign(x, { status: 'paid', charge: c.id, amount_paid: x.amount_due, payments: list([{ id: id('inpay'), object: 'invoice_payment', status: 'paid', amount_paid: x.amount_due, payment: { type: 'payment_intent', payment_intent: c.payment_intent } }]) })
+      }
+      return x
+    }],
     ['GET', /^\/v1\/charges\/([^/]+)$/, (b, [c]) => need(charges, c, 'charge')],
     ['POST', /^\/v1\/refunds$/, b => {
       const c = b.charge ? need(charges, b.charge, 'charge') : [...charges.values()].find(x => x.payment_intent === b.payment_intent); if (!c) throw new Fail(404, `No such payment_intent: '${b.payment_intent}'`)

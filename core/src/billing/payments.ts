@@ -24,14 +24,14 @@ export interface Payments {
   /** Without proration, so the new prices count from the next period. */
   moveToPrices(subscription: string, plan: PlanRow): Promise<void>
   addLine(o: { customer: string; invoice: string; cents: number; description: string; key: string }): Promise<void>
-  /** A one-off invoice of these lines, charged to the customer's card. `key` makes a retry a no-op. */
-  finalInvoice(o: { customer: string; key: string; lines: { what: string; cents: number; description: string }[] }): Promise<void>
+  /** A one-off invoice of these lines, charged to `paymentMethod` (the ended subscription's card: Checkout keeps it there), else to the customer's default. `key` makes a retry a no-op. */
+  finalInvoice(o: { customer: string; key: string; paymentMethod?: string | null; lines: { what: string; cents: number; description: string }[] }): Promise<void>
   /** Events can reach us before the company exists; this is read once it does. */
   subscriptionNow(subscription: string): Promise<SubscriptionNow | null>
   /** `charge` may also be a PaymentIntent id (pi_…). `key` makes a retried refund a no-op. */
   refund(charge: string, cents?: number, key?: string): Promise<void>
-  /** Ends the subscription at once, without proration. */
-  cancelNow(subscription: string): Promise<void>
+  /** Ends the subscription at once, without proration. `reason` goes to cancellation_details.comment and comes back on the deleted event. */
+  cancelNow(subscription: string, reason?: string): Promise<void>
   /** What paid the invoice, for a refund: a PaymentIntent or charge id; null when nothing was charged (a trial). */
   paymentOf(invoice: string): Promise<string | null>
   /** Disputes name only the charge. */
@@ -52,6 +52,8 @@ export interface Payments {
  * A lost connection, a 5xx, a rate limit or a request still running may have gone through. */
 export const refusedByStripe = (e: unknown) => { const x = e as { type?: string; statusCode?: number }; return x?.type === 'StripeInvalidRequestError' || x?.type === 'StripeCardError' || (!!x?.statusCode && x.statusCode >= 400 && x.statusCode < 500 && x.statusCode !== 409 && x.statusCode !== 429) }
 const PORTAL = 'card-and-invoices-v1'
+/** The comment of a subscription the operator ended by making the company free: its end is never billed. */
+export const DROP_TO_FREE = 'switchyard:drop-to-free'
 type Kind = 'seat' | 'number'
 const kind = (i: Stripe.SubscriptionItem) => i.price.metadata.kind as Kind | undefined
 const prices = (p: PlanRow) => { if (!p.stripe_seat_price || !p.stripe_number_price) throw new Error(`Plan ${p.name} is not in Stripe yet.`); return { seat: p.stripe_seat_price, number: p.stripe_number_price } }
@@ -114,7 +116,7 @@ export function stripePayments(secret: string, webhookSecret: string, host?: { h
     async addLine(o) { await stripe.invoiceItems.create({ customer: o.customer, invoice: o.invoice, amount: Math.round(o.cents), currency: 'usd', description: o.description }, { idempotencyKey: o.key }) },
     async finalInvoice(o) {
       for (const l of o.lines) await stripe.invoiceItems.create({ customer: o.customer, amount: Math.round(l.cents), currency: 'usd', description: l.description }, { idempotencyKey: `${o.key}:${l.what}` })
-      const i = await stripe.invoices.create({ customer: o.customer, pending_invoice_items_behavior: 'include', collection_method: 'charge_automatically', auto_advance: true }, { idempotencyKey: o.key })
+      const i = await stripe.invoices.create({ customer: o.customer, pending_invoice_items_behavior: 'include', collection_method: 'charge_automatically', auto_advance: true, ...(o.paymentMethod ? { default_payment_method: o.paymentMethod } : {}) }, { idempotencyKey: o.key })
       await stripe.invoices.finalizeInvoice(i.id!, {}, { idempotencyKey: o.key + ':finalize' })
     },
     async subscriptionNow(subscription) {
@@ -122,7 +124,7 @@ export function stripePayments(secret: string, webhookSecret: string, host?: { h
       return { status: s.status, start: when(item?.current_period_start), end: when(item?.current_period_end), invoice: !i ? null : typeof i === 'string' ? { id: i, paidCents: 0 } : { id: i.id!, paidCents: i.status === 'paid' ? i.amount_paid : 0 } }
     },
     async refund(charge, cents, key) { await stripe.refunds.create({ ...(charge.startsWith('pi_') ? { payment_intent: charge } : { charge }), ...(cents === undefined ? {} : { amount: cents }) }, key ? { idempotencyKey: key } : undefined) },
-    async cancelNow(subscription) { await stripe.subscriptions.cancel(subscription, {}, { idempotencyKey: 'cancel:' + subscription }) },
+    async cancelNow(subscription, reason) { await stripe.subscriptions.cancel(subscription, reason ? { cancellation_details: { comment: reason } } : {}, { idempotencyKey: 'cancel:' + subscription + (reason ? ':' + reason : '') }) },
     async paymentOf(invoice) {
       const p = (await stripe.invoices.retrieve(invoice, { expand: ['payments'] })).payments?.data.find(x => x.status === 'paid' && x.amount_paid && x.amount_paid > 0)?.payment
       const id = p?.payment_intent ?? p?.charge; return id ? (typeof id === 'string' ? id : id.id) : null

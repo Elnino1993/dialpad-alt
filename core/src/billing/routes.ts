@@ -4,7 +4,7 @@ import type { Db, Query } from '../db.ts'
 import type { Mailer } from '../mail.ts'
 import { operatorOnly } from '../owner.ts'
 import { billableMinutes } from './minutes.ts'
-import { refusedByStripe, type Payments, type PlanRow } from './payments.ts'
+import { DROP_TO_FREE, refusedByStripe, type Payments, type PlanRow } from './payments.ts'
 
 const uuid = { type: 'string', format: 'uuid' }, idParams = { type: 'object', properties: { id: uuid } }
 const body = (properties: object) => ({ type: 'object', additionalProperties: false, required: Object.keys(properties), properties })
@@ -90,8 +90,10 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
     app.post<{ Params: { id: string }; Body: { planId: string | null } }>('/api/owner/companies/:id/plan', { schema: { params: idParams, body: body({ planId: { type: ['string', 'null'], format: 'uuid' } }) } }, async (req, reply) => {
       const by = me(req), id = req.params.id, c = await company(by, id); if (!c) return reply.code(404).send(missing)
       if (req.body.planId === null) {
-        // Back to free at once, without a refund.
-        if (c.live) { if (!o.pay) return reply.code(503).send(off); try { await o.pay.cancelNow(c.subscription!) } catch (e) { return stripeSays(reply, e) } }
+        // Back to free at once, without a refund. The plan goes first: Stripe's event of the end may come before desk_drop_plan, and a free company is never billed.
+        if (c.live && !o.pay) return reply.code(503).send(off)
+        await db.system('select desk_plan_off($1,$2)', [by, id])
+        if (c.live) try { await o.pay!.cancelNow(c.subscription!, DROP_TO_FREE) } catch (e) { return stripeSays(reply, e) }
         await db.system('select desk_drop_plan($1,$2)', [by, id]); o.reload(id); return { ok: true }
       }
       const p = (await db.system('select * from desk_plans($1)', [by])).find(x => x.id === req.body.planId && !x.archived_at) as PlanRow | undefined
