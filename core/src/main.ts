@@ -6,6 +6,9 @@ import { EslClient, inboundServer } from './esl.ts'
 import { build, buildDirectory } from './server.ts'
 import { deskDirectory, watchPhoneLogins } from './devices.ts'
 import { housekeeping } from './housekeeping.ts'
+import { mailer } from './mail.ts'
+import { paymentsFromEnv } from './billing/payments.ts'
+import { billingClock } from './billing/clock.ts'
 import { withSounds } from './sounds.ts'
 import { lateTasks } from './tasks.ts'
 import { Vault } from './totp.ts'
@@ -20,7 +23,13 @@ const calls = new Calls(db, esl, { sipDomain: domain, soundsDir: env('SOUNDS_DIR
 const stale = (await db.system('select close_stale_calls() n'))[0].n
 if (stale) console.log(`${stale} unfinished calls closed after a restart`)
 const vault = new Vault(env('APP_SECRET'))
-const web = build(db, calls, logins, { origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault })
+// Billing runs only where Stripe is set up.
+const pay = (() => { try { return paymentsFromEnv() } catch (e) { console.error((e as Error).message); process.exit(1) } })()
+// With payments on, sign-up links and payment warnings must reach people.
+if (!process.env.MAIL_URL && pay) { console.error('Missing MAIL_URL in the environment: with STRIPE_SECRET set, mail must really be sent'); process.exit(1) }
+if (!process.env.MAIL_URL) console.warn('MAIL_URL is empty: mail is only written to the log')
+const mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${domain}>`)
+const web = build(db, calls, logins, { origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, mail, operatorMail: process.env.OPERATOR_MAIL || undefined })
 const dir = buildDirectory(logins, env('DIRECTORY_SECRET'), () => calls.status(), (tenantId, callId) => calls.emit('saved', tenantId, callId), (tenantId, contactId) => calls.emit('contact', tenantId, contactId), (user, asked) => deskDirectory(db, vault, domain, user, asked))
 const inbound = inboundServer(c => void calls.incoming(c).catch(e => console.error('incoming call:', e.message)))
 await dir.listen({ host: '127.0.0.1', port: 8081 })
@@ -33,6 +42,8 @@ watchPhoneLogins(esl, ip => { console.log('blocking the phone port for', ip, 'af
 console.log('Call service is running')
 const tidy = () => housekeeping(db, recordingsDir).then(r => { if (r.removed || r.recovered) console.log(`recordings: ${r.removed} expired, ${r.recovered} recovered`) }).catch(e => console.error('housekeeping:', e.message))
 setTimeout(tidy, 60_000).unref(); setInterval(tidy, 3600_000).unref()
+const bill = () => billingClock(db, pay, mail).then(r => { if (r.held || r.suspended || r.graduated) console.log(`billing: ${r.held} held, ${r.suspended} paused, ${r.graduated} graduated`) }).catch(e => console.error('billing clock:', e.message))
+setTimeout(bill, 90_000).unref(); setInterval(bill, 3600_000).unref()
 const late = () => lateTasks(db, (t, ids) => calls.emit('tasks', t, ids)).catch(e => console.error('tasks:', e.message))
 setInterval(late, 60_000).unref()
 const stop = () => {

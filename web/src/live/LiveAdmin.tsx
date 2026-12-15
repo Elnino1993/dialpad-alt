@@ -15,6 +15,7 @@ import { ApiPage, CrmPage } from './Links'
 import { RatingPage, ScreensPage } from './Screens'
 import { CallRules, ImportPeople, InviteLink, UsagePage } from './AdminTools'
 import { DeskPhonesPage } from './DeskPhones'
+import { BillingPage } from './Billing'
 import { DeptEditor, emptyDept, hoursText, type Dept } from './DeptEditor'
 
 interface Person { id: string; name: string; email: string; role: string; active: boolean; deptIds: string[]; totp?: boolean; officeId: string | null; extension: string; skills: string[]; teamOnly: boolean; owner: boolean }
@@ -30,7 +31,7 @@ const navGroups: [string, [string, string][]][] = [
   ['Incoming calls', [['departments', 'Departments'], ['holidays', 'Holidays and time zone'], ['numbers', 'Phone numbers'], ['phones', 'Desk phones'], ['sounds', 'Recordings for callers'], ['rating', 'Rating after a call'], ['blocked', 'Blocked callers']]],
   ['Outgoing calls', [['calling', 'Calling rules'], ['limits', 'Calling limits'], ['dnc', 'Do not call'], ['message', 'Voicemail message']]],
   ['After the call', [['transcription', 'Transcription'], ['summaries', 'Call summaries'], ['rules', 'Automatic tasks']]],
-  ['Costs and screens', [['usage', 'Usage and costs'], ['screens', 'Wall screens']]],
+  ['Costs and screens', [['usage', 'Usage and costs'], ['billing', 'Billing'], ['screens', 'Wall screens']]],
   ['Connections', [['crm', 'CRM'], ['api', 'API and webhooks']]],
 ]
 export const liveAdminNav: [string, string][] = navGroups.flatMap(g => g[1])
@@ -150,7 +151,7 @@ function Audit({ d }: Props) {
   const rows = d.audit.filter(x => !q || [x.who, ACTION[x.action] ?? x.action, about(x)].some(s => String(s).toLowerCase().includes(q.toLowerCase())))
   return <Page title="Audit log" intro="Who changed settings, opened recordings or called outside hours. The last 500 entries. Nobody can edit it here."><div><SearchBox placeholder="Person or action" value={q} onChange={setQ} /></div><Table rows={rows} cols={[{ key: 'at', label: 'When', sort: x => x.at, render: x => dayTime(Date.parse(x.at)) }, { key: 'who', label: 'Person', sort: x => x.who, render: x => x.detail.by === 'service operator' ? 'Service operator' : x.who }, { key: 'a', label: 'Action', render: x => ACTION[x.action] ?? x.action }, { key: 'd', label: 'Details', render: about }]} /></Page>
 }
-const PAGES: Record<string, (p: Props) => ReactNode> = { people: People, company: CompanyPage, offices: OfficesPage, rules: AutomationsPage, departments: Departments, holidays: Holidays, sounds: SoundsPage, message: Message, rating: RatingPage, screens: ScreensPage, numbers: Numbers, limits: Limits, calling: CallRules, phones: DeskPhonesPage, usage: UsagePage, dnc: Dnc, blocked: BlockedPage, transcription: Transcription, summaries: Summaries, crm: CrmPage, api: ApiPage, security: Security, audit: Audit }
+const PAGES: Record<string, (p: Props) => ReactNode> = { people: People, company: CompanyPage, offices: OfficesPage, rules: AutomationsPage, departments: Departments, holidays: Holidays, sounds: SoundsPage, message: Message, rating: RatingPage, screens: ScreensPage, numbers: Numbers, limits: Limits, calling: CallRules, phones: DeskPhonesPage, usage: UsagePage, billing: BillingPage, dnc: Dnc, blocked: BlockedPage, transcription: Transcription, summaries: Summaries, crm: CrmPage, api: ApiPage, security: Security, audit: Audit }
 
 export default function LiveAdmin() {
   const { section = 'people' } = useParams(), [d, setD] = useState<Data>(), [err, setErr] = useState(''), changed = useStore(s => s.reloads), P = PAGES[section]

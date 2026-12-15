@@ -1,8 +1,12 @@
-/** Runs as the database owner: node src/cli.ts migrate | add-company | add-user | add-number | limits | own-numbers | reset-second-step | ai-limit | operator */
+/** Runs as the database owner: node src/cli.ts migrate | add-company | add-user | add-number | limits | own-numbers | reset-second-step | ai-limit | operator | billing-clock */
 import { readdir, readFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline/promises'
 import pg from 'pg'
 import { hashPassword } from './auth.ts'
+import { billingClock } from './billing/clock.ts'
+import { paymentsFromEnv } from './billing/payments.ts'
+import { connect } from './db.ts'
+import { mailer } from './mail.ts'
 import { normalize } from './rules.ts'
 
 const [cmd, ...args] = process.argv.slice(2), c = new pg.Client({ connectionString: process.env.ADMIN_DATABASE_URL })
@@ -66,7 +70,12 @@ async function operator([email, on = 'on']: string[]) {
   const r = await c.query('update users set operator = $2 where lower(email) = lower($1) and active returning id', [email ?? '', on === 'on']); if (!r.rowCount) die('No such person')
   await c.query('delete from sessions where user_id = $1', [r.rows[0].id]); console.log(on === 'on' ? 'Done. They sign in again and must set up the second step first.' : 'Done. This person no longer sees other companies.')
 }
-const commands: Record<string, (a: string[]) => Promise<void>> = { migrate, 'add-company': addCompany, 'add-user': addUser, 'add-number': addNumber, limits, 'own-numbers': ownNumbers, 'reset-second-step': resetSecondStep, 'ai-limit': aiLimit, operator }
+/** One run of the hourly billing clock, with the Stripe and mail settings of the service (STRIPE_*, MAIL_URL). */
+async function clock() {
+  const db = connect(process.env.ADMIN_DATABASE_URL ?? die('ADMIN_DATABASE_URL is not set')), mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${process.env.DOMAIN || 'localhost'}>`)
+  try { console.log(JSON.stringify(await billingClock(db, paymentsFromEnv(), mail))) } finally { await db.close() }
+}
+const commands: Record<string, (a: string[]) => Promise<void>> = { migrate, 'add-company': addCompany, 'add-user': addUser, 'add-number': addNumber, limits, 'own-numbers': ownNumbers, 'reset-second-step': resetSecondStep, 'ai-limit': aiLimit, operator, 'billing-clock': clock }
 try { const run = commands[cmd] ?? die('Commands: ' + Object.keys(commands).join(', ')); await c.connect(); await run(args) }
 catch (e) { console.error((e as Error).message); process.exitCode = 1 }
 finally { await c.end().catch(() => {}) }

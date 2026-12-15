@@ -32,7 +32,10 @@ KEY=$(curl -sk "https://$D/prov/x/1" -o /dev/null -w '%{http_code}'); echo "   u
 for i in $(seq 1 30); do curl -sk -o /dev/null -w "%{http_code} " "https://$D/prov/AAAAAAAAAAAAAAAAAAAAAAAA$i/805ec0aabb$(printf %02d $i).cfg"; done; echo " <- 30 guesses at the settings address"
 for u in /api/state /api/admin /api/owner/companies /api/recordings/00000000-0000-0000-0000-000000000000 /api/v1/calls; do echo "   $u without signing in: $(curl -sk -o /dev/null -w '%{http_code}' "https://$D$u")"; done
 for u in /directory /status /transcribed; do echo "   internal $u from outside: $(curl -s -m 3 -o /dev/null -w '%{http_code}' "http://$IP:8081$u")"; done
+h "Payments"
+echo "   Stripe webhook with a wrong signature: $(curl -sk -o /dev/null -w '%{http_code}' -H 'content-type: application/json' -H 'stripe-signature: t=1,v1=00' -d '{"id":"evt_attack","object":"event","type":"invoice.paid"}' "https://$D/stripe/webhook") (must be 400)"
+for i in 1 2 3 4; do curl -sk -o /dev/null -w "%{http_code} " -H "Origin: https://$D" -H 'content-type: application/json' -d "{\"email\":\"attack$i@e2e.test\",\"company\":\"Attack\",\"name\":\"Attack\"}" "https://$D/api/signup/start"; done; echo " <- four sign-ups from one address (the last must be 429)"
 h "Known problems in the libraries"
 (cd "$REPO/core" && npm audit --omit=dev 2>&1 | tail -3 | sed 's/^/   core: /'); (cd "$REPO/web" && npm audit --omit=dev 2>&1 | tail -3 | sed 's/^/   web: /')
-# The sign-in attack above locked this address out for a while; restart the call service so the end-to-end checks can sign in again.
+# The sign-in and sign-up attacks above locked this address out for a while; restart the call service so the end-to-end checks can sign in again.
 bash "$REPO/deploy/dev/service.sh" restart >/dev/null 2>&1 && echo "   call service restarted to lift the sign-in lock the attack caused"

@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply } from 'fastify'
 import { hashPassword, sha256, token } from './auth.ts'
+import { requireCapacity } from './billing/caps.ts'
 import type { Person } from './crm.ts'
 import type { Db, Query } from './db.ts'
 import { hoursProblem, hoursSchema } from './line.ts'
@@ -82,6 +83,7 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks) {
     app.post<{ Body: { name: string; email: string; role: string; deptIds: string[]; officeId?: string | null; extension?: string; skills?: string[]; teamOnly?: boolean } }>('/api/admin/people', { schema: { body: body(['name', 'email', 'role', 'deptIds'], { name: str(120, 1), email, role, deptIds: ids, officeId: dept, extension: ext, skills, teamOnly: { type: 'boolean' } }) } }, async req => {
       const u = me(req), b = req.body, unusable = await hashPassword(token())
       return change(u, 'person_added', { email: b.email, role: b.role }, async q => {
+        await requireCapacity(q, 'people')
         const id = (await q('insert into users (tenant_id, email, name, role, password_hash) values ($1,$2,$3,$4,$5) returning id', [u.tenantId, b.email.trim(), b.name.trim(), b.role, unusable]))[0].id
         await setDepts(q, u.tenantId, id, b.deptIds); await setOffice(q, 'users', id, b.officeId); await setExt(q, 'users', id, b.extension); if (b.skills) await q('update users set skills = $2 where id = $1', [id, tidySkills(b.skills)]); if (b.teamOnly) await q('update users set team_only = true where id = $1', [id]); return { id, ...await invite(q, id) }
       })
@@ -95,6 +97,7 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks) {
           const name = p.name.trim(), mail = p.email.trim(), r = p.role.trim().toLowerCase() || 'agent', wanted = p.department.split(/[;|]/).map(d => d.trim()).filter(Boolean), unknown = wanted.find(d => !depts.has(d.toLowerCase())), bad = (error: string) => out.push({ name, email: mail, error })
           if (!name) bad('The name is missing.'); else if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(mail)) bad('This is not an email address.'); else if (!['agent', 'supervisor', 'admin'].includes(r)) bad(`Unknown role "${p.role}". Use agent, supervisor or admin.`); else if (unknown) bad(`There is no department "${unknown}".`)
           else {
+            await requireCapacity(q, 'people')
             const id = (await q('insert into users (tenant_id, email, name, role, password_hash) values ($1,$2,$3,$4,$5) on conflict do nothing returning id', [u.tenantId, mail, name, r, unusable]))[0]?.id; if (!id) { bad('This email is already in use.'); continue }
             await setDepts(q, u.tenantId, id, wanted.map(d => depts.get(d.toLowerCase())!)); out.push({ name, email: mail, invite: (await invite(q, id)).invite })
           }
@@ -107,6 +110,7 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks) {
       if (id === u.id && b.active === false) throw new Refused('You cannot remove yourself. Ask another admin.')
       const before = await change(u, b.active === false ? 'person_removed' : b.active ? 'person_restored' : 'person_changed', { id, ...b }, async q => {
         const old = await one(q, 'select name, role, active from users where id = $1', [id], 'Person')
+        if (b.active && !old.active) await requireCapacity(q, 'people')
         await q('update users set name = coalesce($2, name), email = coalesce($3, email), role = coalesce($4, role), active = coalesce($5, active) where id = $1', [id, b.name?.trim() ?? null, b.email?.trim() ?? null, b.role ?? null, b.active ?? null])
         if (b.deptIds) await setDepts(q, u.tenantId, id, b.deptIds); await setOffice(q, 'users', id, b.officeId); await setExt(q, 'users', id, b.active === false ? '' : b.extension) // somebody else may need the extension of a person who left
         if (b.skills) await q('update users set skills = $2 where id = $1', [id, tidySkills(b.skills)])
@@ -161,12 +165,13 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks) {
       return change(u, 'number_added', { number: n, carrier: b.carrier }, async q => {
         // Otherwise an admin could show customers a number the company does not own.
         if (!(await q('select can_add_numbers c from tenants'))[0].c) throw new Refused('Numbers for this company are added by the system operator.', 403)
+        await requireCapacity(q, 'numbers')
         await q('insert into numbers (e164, tenant_id, carrier, department_id, local_pool, user_id) values ($1,$2,$3,$4,$5,$6)', [n, u.tenantId, b.carrier, b.userId ? null : b.deptId, !b.userId && b.pool, b.userId ?? null]); return { ok: true }
       })
     })
     app.patch<{ Params: { e164: string }; Body: { deptId?: string | null; userId?: string | null; pool?: boolean; active?: boolean; skill?: string } }>('/api/admin/numbers/:e164', { schema: { params: e164, body: body([], { deptId: dept, userId: person, pool: { type: 'boolean' }, active: { type: 'boolean' }, skill: str(40) }, 1) } }, async req => {
       const b = req.body
-      return change(me(req), 'number_changed', { number: req.params.e164, ...b }, async q => { if (b.skill !== undefined) await q('update numbers set skill = $2 where e164 = $1', [req.params.e164, b.skill.trim() || null]); return one(q, `update numbers set user_id = case when $6::uuid is not null then $6 when $7 or $3::uuid is not null or $4 then null else user_id end, department_id = case when $6::uuid is not null then null when $2 then $3::uuid else department_id end,
+      return change(me(req), 'number_changed', { number: req.params.e164, ...b }, async q => { if (b.active && (await q('select 1 from numbers where e164 = $1 and not active', [req.params.e164])).length) await requireCapacity(q, 'numbers'); if (b.skill !== undefined) await q('update numbers set skill = $2 where e164 = $1', [req.params.e164, b.skill.trim() || null]); return one(q, `update numbers set user_id = case when $6::uuid is not null then $6 when $7 or $3::uuid is not null or $4 then null else user_id end, department_id = case when $6::uuid is not null then null when $2 then $3::uuid else department_id end,
         local_pool = case when $6::uuid is not null then false else coalesce($4, local_pool) end, active = coalesce($5, active) where e164 = $1 returning e164`, [req.params.e164, b.deptId !== undefined, b.deptId ?? null, b.pool ?? null, b.active ?? null, b.userId ?? null, b.userId === null], 'Number') })
     })
 

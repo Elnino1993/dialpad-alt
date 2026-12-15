@@ -8,9 +8,10 @@ import { WebSocketServer } from 'ws'
 import { SipLogins } from '../src/auth.ts'
 import { Calls } from '../src/calls.ts'
 import { build } from '../src/server.ts'
+import { mailer } from '../src/mail.ts'
 import { withSounds } from '../src/sounds.ts'
 import { Vault } from '../src/totp.ts'
-import { FakeEsl, testDb, until, wait } from './helpers.ts'
+import { FakeEsl, FakePayments, testDb, until, wait } from './helpers.ts'
 
 const t = await testDb(), dir = await mkdtemp(path.join(tmpdir(), 'switchyard-')), esl = new FakeEsl(), co = await t.company('Demo', '+19545550140', ['ann', 'bob'])
 // Second of silence, so that playback can be tried.
@@ -27,7 +28,11 @@ for (const [i, u] of co.users.entries()) {
   await t.admin("update insights set status = 'done', done_at = now(), claimed_at = now(), summary = 'Wants to move a piano and about 40 boxes to Atlanta in March. The pickup is on the second floor without an elevator.', next_step = 'Send a written quote by Friday.', mood = $2, card_name = 'Sales call', checks = $3, score = 67, cost = 0.012 where call_id = $1", [id, i ? 'unhappy' : 'neutral', JSON.stringify([{ item: 'Asked about stairs and large items', result: 'yes', at: 9.8 }, { item: 'Gave a price', result: 'no' }, { item: 'Agreed the next step', result: 'yes' }])])
 } await t.admin('update tenants set can_add_numbers = true')
 const calls = new Calls(t.db, esl, { sipDomain: 'localhost', soundsDir: '/s', recordingsDir: dir, maxCallSeconds: 7200, speak }), logins = new SipLogins('localhost')
-const app = build(t.db, calls, logins, { origin: 'http://localhost:5178', sipDomain: 'localhost', turnHost: 'localhost', turnSecret: 'x', recordingsDir: dir, speak, vault: new Vault('dev') })
+// Billing on a pretend Stripe: two plans for sale, the demo company on one of them with a card, mail printed to the console.
+const [plan] = await t.admin("insert into plans (name, public, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, numbers_included, trial_days, stripe_product, stripe_seat_price, stripe_number_price) values ('Team', true, 2500, 1000, 2, 500, 1, 14, 'prod_t', 'price_ts', 'price_tn') returning id")
+await t.admin("insert into plans (name, public, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, numbers_included, ai_cents_per_min, trial_days, stripe_product, stripe_seat_price, stripe_number_price) values ('Team with AI', true, 3500, 1500, 1.5, 500, 2, 0.4, 14, 'prod_a', 'price_as', 'price_an')")
+await t.admin("update tenants set plan_id = $1, stripe_customer = 'cus_demo', stripe_subscription = 'sub_demo', billing_state = 'active', had_subscription = true, period_start = date_trunc('month', now()), period_end = date_trunc('month', now()) + interval '1 month', sub_seat_price = 'price_ts', sub_number_price = 'price_tn' where id = $2", [plan.id, co.id])
+const app = build(t.db, calls, logins, { origin: 'http://localhost:5178', sipDomain: 'localhost', turnHost: 'localhost', turnSecret: 'x', recordingsDir: dir, speak, vault: new Vault('dev'), pay: new FakePayments(), mail: mailer('log', 'Switchyard <no-reply@localhost>') })
 const start = esl.bgapi.bind(esl)
 esl.bgapi = cmd => { const r = start(cmd), id = /origination_uuid=([^,}]+)/.exec(cmd)![1]; if (cmd.includes('Answer=auto') || cmd.includes('gateway')) void wait(cmd.includes('gateway') ? 2500 : 300).then(() => { const p = esl.pending.get(id); if (p) { esl.pending.delete(id); if (cmd.includes('3055550199')) p.ok('-ERR USER_BUSY'); else { esl.up.add(id); p.ok('+OK ' + id) } } }); return r }
 const api = esl.api.bind(esl); esl.api = async c => { const [n, , , f] = c.split(' '); if (n === 'uuid_record' && f?.startsWith(dir)) { await mkdir(path.dirname(f), { recursive: true }); await writeFile(f, wav) } return api(c) }

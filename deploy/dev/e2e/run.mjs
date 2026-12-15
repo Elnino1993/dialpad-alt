@@ -64,6 +64,24 @@ const ringIn = (from = '13055550123', app = `&playback(${RUN}/customer.wav)`) =>
 const quiet = async () => { await until(() => /^0 total/m.test(core('show channels')), 'all call legs closed', 20000); await until(() => /^0 total/m.test(carrier('show channels')), 'customer side closed', 20000); await sleep(400) } // recordings are complete only after both
 const heard = n => readdirSync(RUN + '/carrier-rec').filter(f => f.startsWith(n)).map(f => `${RUN}/carrier-rec/${f}`).sort((a, b) => statSync(b).birthtimeMs - statSync(a).birthtimeMs)[0]
 
+const CORE = new globalThis.URL('../../../core', import.meta.url).pathname
+/** Like the app's own requests: same origin, the session cookie of that page. */
+const api = (p, path, method = 'GET', body) => p.evaluate(async ([path, method, body]) => { const r = await fetch('/api' + path, { method, headers: body ? { 'content-type': 'application/json' } : {}, body: body && JSON.stringify(body) }); return { status: r.status, body: await r.json().catch(() => null) } }, [path, method, body])
+/** The fake Stripe of the stand (deploy/dev/stripe/fake.mjs) signs the event and sends it to the service, as Stripe would. */
+const stripeEvent = async (type, data) => { const r = await (await fetch('http://127.0.0.1:12111/_test/event', { method: 'POST', body: JSON.stringify({ type, data }) })).json(); ok(r.status === 200, `${type} was answered ${r.status}: ${r.text ?? r.error?.message}`) }
+/** One run of the hourly billing clock with the service's own settings. */
+const billingClock = () => JSON.parse(execSync(`set -a; . ${RUN}/env; set +a; ADMIN_DATABASE_URL="$DATABASE_URL" /opt/node/bin/node src/cli.ts billing-clock`, { cwd: CORE, shell: '/bin/bash' }).toString().trim().split('\n').at(-1))
+const planFor = (name, extra = {}) => ({ name, public: true, seatCents: 2000, minutesPerSeat: 500, overageCentsPerMin: 2, numberCents: 500, ...extra })
+/** Bob as the operator of the service, in a browser of his own. The second step is covered elsewhere, so the session is made directly; his phone session stays. */
+async function asOperator() {
+  sql("insert into user_totp (user_id, secret, confirmed) select id, 'x', true from users where email = 'bob@e2e.test' on conflict (user_id) do update set confirmed = true"); sql("update users set operator = true where email = 'bob@e2e.test'")
+  const { createHash, randomBytes } = await import('node:crypto'), key = randomBytes(32).toString('base64url'), hash = createHash('sha256').update(key).digest('hex'); sql(`insert into sessions values ('${hash}', (select id from users where email = 'bob@e2e.test'), now() + interval '1 hour')`)
+  const b = await chromium.launch({ args: ['--no-sandbox'] }), ctx = await b.newContext({ ignoreHTTPSErrors: true, permissions: [], viewport: { width: 1280, height: 860 } }); await ctx.addCookies([{ name: '__Host-sy', value: key, url: URL, secure: true, httpOnly: true, sameSite: 'Strict' }])
+  const p = await ctx.newPage(); await p.goto(URL); await p.waitForSelector('text=No access to the microphone')
+  return { p, api: (path, method, body) => api(p, path, method, body), async done() { await b.close(); sql("update users set operator = false where email = 'bob@e2e.test'"); sql(`delete from sessions where token_hash = '${hash}'`); sql("delete from user_totp where user_id = (select id from users where email = 'bob@e2e.test')") } }
+}
+const tenantRow = (where, cols) => JSON.parse(sql(`select row_to_json(x) from (select ${cols} from tenants where ${where}) x`) || 'null')
+
 const ann = await open('ann'); let bob
 const tests = {
   'outgoing: both sides hear each other, notice comes first, recording is stereo': async () => {
@@ -435,6 +453,57 @@ const tests = {
       await ask(ann.p, '/me/line', 'PATCH', { ringOn: 'both' }); let rang = false; const u3 = ringIn('13055550171'); for (let i = 0; i < 100 && !rang; i++) { rang = /Answer/.test(await strip(ann.p)); await sleep(100) }
       await until(() => sql("select count(*) from calls where customer = '+13055550171' and answered_at is not null and started_at > now() - interval '1 minute'") === '1', 'answered', 25000); await until(async () => !/Answer/.test(await strip(ann.p)), 'the app stopped ringing', 8000); console.log('    both at once: the app rang', rang); ok(rang, 'the app did not ring'); carrier('uuid_kill ' + u3); await quiet(); if (await s.count()) await s.click()
     } finally { await ask(ann.p, '/me/line', 'PATCH', { ringOn: 'auto' }); desk('none', 'none', 'false'); if (id) await ask(ann.p, `/admin/devices/${id}`, 'DELETE') }
+  },
+  'sign-up: a new company confirms its mail, pays, signs in and is limited as a newcomer': async () => {
+    // The sign-up form takes 3 tries an hour from one address; attack.sh uses them up and then restarts the service, which forgets them.
+    const op = await asOperator(), stamp = Date.now(), name = 'E2E sign-up ' + stamp, mail = `owner${stamp}@signup.test`, pw = 'a long sign-up password', log = RUN + '/log/service.log', from = statSync(log).size
+    const b = await chromium.launch({ args: ['--no-sandbox'] }), p = await (await b.newContext({ ignoreHTTPSErrors: true })).newPage(), bad = []; p.on('pageerror', e => bad.push(e.message)); let plan, t
+    try {
+      const r = await op.api('/owner/plans', 'POST', planFor('E2E Starter ' + stamp, { trialDays: 14 })); ok(r.status === 200 && r.body.inStripe, 'plan: ' + JSON.stringify(r.body)); plan = r.body
+      await p.goto(URL + '/start.html'); await p.getByLabel('Company name').fill(name); await p.getByLabel('Your name').fill('Sam Signup'); await p.getByLabel('Work email').fill(mail); await p.getByRole('button', { name: 'Send me the link' }).click(); await p.waitForSelector('text=Check your mail')
+      const link = await until(() => { const text = readFileSync(log).subarray(from).toString(), i = text.indexOf(`mail to ${mail}:`); return i >= 0 && /https:\/\/phone\.test\/start\.html#[\w-]+/.exec(text.slice(i))?.[0] }, 'the mail with the link in service.log')
+      await p.goto('about:blank'); await p.goto(link); for (const x of await p.locator('input[type=password]').all()) await x.fill(pw); await p.getByRole('button', { name: 'Continue' }).click()
+      await p.locator('section', { hasText: plan.name }).getByRole('button', { name: 'Start free trial' }).click(); await p.waitForURL(/127\.0\.0\.1:12111\/pay\//); await p.getByRole('button', { name: 'Pay' }).click(); await p.waitForSelector('text=Your company is ready')
+      t = tenantRow(`name = '${name}'`, 'id, plan_id, billing_state, calls_ceiling, max_people, max_numbers, new_until > now() as new, stripe_subscription'); ok(t?.plan_id === plan.id && t.billing_state === 'trial' && t.new && t.calls_ceiling === 2 && t.max_people === 3 && t.max_numbers === 1 && /^sub_/.test(t.stripe_subscription), 'company: ' + JSON.stringify(t))
+      await p.getByRole('link', { name: 'Sign in' }).click(); await p.fill('input[type=email]', mail); await p.fill('input[type=password]', pw); await p.click('button[type=submit]'); await p.waitForSelector(`text=${name}`)
+      const dept = sql(`select id from departments where tenant_id = '${t.id}'`), add = n => api(p, '/admin/people', 'POST', { name: 'Person ' + n, email: `p${n}.${stamp}@signup.test`, role: 'agent', deptIds: [dept] })
+      for (const n of [2, 3]) { const x = await add(n); ok(x.status === 200, `person ${n}: ${x.status} ${JSON.stringify(x.body)}`) }
+      const fourth = await add(4); ok(fourth.status === 403 && fourth.body?.code === 'plan-limit', 'the fourth person: ' + JSON.stringify(fourth))
+      const abroad = await api(p, '/calls', 'POST', { to: '8765550123', overrideReason: 'e2e' }); ok(abroad.status === 409 && abroad.body?.code === 'destination', 'a call to Jamaica: ' + JSON.stringify(abroad)); ok(!bad.length, bad.join('; '))
+    } finally { await b.close(); if (t) await op.api(`/owner/companies/${t.id}/plan`, 'POST', { planId: null }); if (plan) await op.api(`/owner/plans/${plan.id}/archive`, 'POST', {}); await op.done() }
+  },
+  'billing: a failed payment warns, holds outgoing calls after a week, and paying lifts it': async () => {
+    const op = await asOperator(), tid = sql("select id from tenants where name = 'E2E'"), state = () => tenantRow(`id = '${tid}'`, 'billing_state, billing_hold, stripe_subscription, failed_at'); let plan
+    // The fake Stripe keeps customers in memory only: one from a run before its last restart is unknown to it.
+    sql(`update tenants set stripe_customer = null where id = '${tid}'`)
+    try {
+      let r = await op.api('/owner/plans', 'POST', planFor('E2E Billing ' + Date.now())); ok(r.status === 200 && r.body.inStripe, 'plan: ' + JSON.stringify(r.body)); plan = r.body
+      r = await op.api(`/owner/companies/${tid}/plan`, 'POST', { planId: plan.id }); ok(r.status === 200, 'set plan: ' + JSON.stringify(r.body))
+      // An admin adds the card on Stripe's page; without a trial it is paid at once.
+      r = await api(ann.p, '/billing/card', 'POST', {}); ok(r.status === 200, 'card: ' + JSON.stringify(r.body)); const paid = await fetch(r.body.url, { method: 'POST', redirect: 'manual' }); ok(paid.status === 303, `pay: ${paid.status} ${await paid.text()}`)
+      let s = state(); ok(s.billing_state === 'active' && /^sub_/.test(s.stripe_subscription) && !s.billing_hold, 'after paying: ' + JSON.stringify(s)); const sub = s.stripe_subscription
+      await stripeEvent('invoice.payment_failed', { subscription: sub }); s = state(); ok(s.billing_state === 'past_due' && s.failed_at && !s.billing_hold, 'after the failure: ' + JSON.stringify(s))
+      const bill = await api(ann.p, '/billing'); ok(bill.body?.failedAt, 'the admin is not warned: ' + JSON.stringify(bill.body));
+      sql(`update tenants set failed_at = failed_at - interval '8 days' where id = '${tid}'`); const clock = billingClock(); console.log('    billing clock:', JSON.stringify(clock)); ok(clock.held >= 1 && state().billing_hold, 'not held after a week: ' + JSON.stringify(state()))
+      const out = await api(ann.p, '/calls', 'POST', { to: '3055550126', overrideReason: 'e2e' }); ok(out.status === 409 && out.body?.code === 'disabled', 'outgoing while held: ' + JSON.stringify(out))
+      const u = ringIn('13055550128'); await until(async () => /Answer/.test(await strip(ann.p)), 'incoming rings while held', 25000); carrier('uuid_kill ' + u); await quiet()
+      await stripeEvent('invoice.paid', { subscription: sub }); s = state(); ok(s.billing_state === 'active' && !s.billing_hold && !s.failed_at, 'after paying: ' + JSON.stringify(s))
+      await dial(ann.p, '3055550126'); await until(async () => /Recording/.test(await strip(ann.p)), 'outgoing works again', 25000); await sleep(1500); await finish(ann.p); await quiet(); ok(last().status === 'answered', last().status)
+    } finally { if (plan) { await op.api(`/owner/companies/${tid}/plan`, 'POST', { planId: null }); await op.api(`/owner/plans/${plan.id}/archive`, 'POST', {}) } await op.done() }
+  },
+  'plans: the operator makes a plan and assigns it to a company without a card; nothing changes for its calls': async () => {
+    const op = await asOperator(), p = op.p, tid = sql("select id from tenants where name = 'E2E'"), name = 'E2E by hand ' + Date.now(), limits = 'plan_id, stripe_subscription, billing_state, billing_hold, calling_enabled, calls_ceiling, max_calls, spend_ceiling, max_people, max_numbers, new_until'
+    const before = tenantRow(`id = '${tid}'`, limits); let id
+    try {
+      await p.evaluate(() => { location.hash = '#/companies' }); await p.getByRole('button', { name: 'Plans', exact: true }).click(); await p.getByRole('button', { name: 'Add plan' }).click()
+      const d = p.locator('dialog'); await d.getByLabel('Name', { exact: true }).fill(name); await d.getByLabel('Per person, dollars a month').fill('20'); await d.getByLabel('Minutes included per person').fill('500'); await d.getByLabel('Extra minute, cents').fill('2'); await d.getByLabel('Per phone number, dollars a month').fill('5')
+      await d.getByRole('button', { name: 'Save plan' }).click(); await p.waitForSelector('text=Plan saved.'); id = sql(`select id from plans where name = '${name}' and stripe_seat_price like 'price_%' and stripe_number_price like 'price_%'`); ok(id, 'the plan is not in Stripe')
+      await p.getByRole('button', { name: 'Companies', exact: true }).click(); await p.locator('input[type=search]').fill('E2E'); await p.getByRole('button', { name: 'E2E', exact: true }).click()
+      await p.getByLabel('Plan', { exact: true }).selectOption({ label: name }); await p.getByRole('button', { name: 'Set plan' }).click(); await p.waitForSelector('text=Plan set.')
+      const after = tenantRow(`id = '${tid}'`, limits); ok(after.plan_id === id && JSON.stringify({ ...after, plan_id: before.plan_id }) === JSON.stringify(before), `changed: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`)
+      const bill = await api(ann.p, '/billing'); ok(bill.body?.plan?.name === name && !bill.body.hasCard, 'the bill: ' + JSON.stringify(bill.body))
+      await dial(ann.p, '3055550129'); await until(async () => /Recording/.test(await strip(ann.p)), 'calls as before', 25000); await sleep(1500); await finish(ann.p); await quiet(); ok(last().status === 'answered', last().status)
+    } finally { if (id) { await op.api(`/owner/companies/${tid}/plan`, 'POST', { planId: null }); await op.api(`/owner/plans/${id}/archive`, 'POST', {}) } await op.done() }
   },
 }
 let failed = 0

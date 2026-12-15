@@ -5,7 +5,7 @@ import '../styles.css'
 import { fmtPhone } from '../lib'
 import { mode } from '../mode'
 import './install'
-import { api, ApiError } from './api'
+import { api, ApiError, onBillingHold } from './api'
 import { AcceptInvite, Login } from './Login'
 import { Enroll } from './SecondStep'
 
@@ -15,11 +15,19 @@ const root = createRoot(document.getElementById('root')!)
 const login = () => root.render(<Login onIn={() => void start()} />)
 const trouble = (message: string) => root.render(<main className="login"><form onSubmit={e => { e.preventDefault(); void start() }}><h1>The server did not answer</h1><p>{message}</p><button type="submit" className="btn primary">Try again</button></form></main>)
 
+// A company paused for non-payment may open nothing but its bill.
+let held = false
+async function billingOnly() {
+  held = true; const { BillingOnly } = await import('./Billing'), signOut = () => void api('/logout', {}).catch(() => {}).finally(() => location.reload())
+  root.render(<BillingOnly onSignOut={signOut} />)
+}
+onBillingHold.fn = () => { if (!held) void billingOnly() }
+
 async function start() {
   const token = /^#\/invite\/([\w-]{20,100})$/.exec(location.hash)?.[1]
   if (token) return root.render(<AcceptInvite token={token} onDone={() => { history.replaceState(null, '', location.pathname); void start() }} />)
   const [{ default: App }, store, { ApiPhone }, { usePhoneClient }] = await Promise.all([import('../App'), import('../store'), import('../stand/ApiPhone'), import('../phone/PhoneClient')])
-  try { await store.loadLive() } catch (e) { if (e instanceof ApiError && e.code === 'enroll') return root.render(<Enroll onDone={() => void start()} onSignOut={() => void api('/logout', {}).catch(() => {}).finally(() => location.reload())} />); return e instanceof ApiError && e.code === 'signin' ? login() : trouble((e as Error).message) }
+  try { await store.loadLive() } catch (e) { if (e instanceof ApiError && e.code === 'billing') return billingOnly(); if (e instanceof ApiError && e.code === 'enroll') return root.render(<Enroll onDone={() => void start()} onSignOut={() => void api('/logout', {}).catch(() => {}).finally(() => location.reload())} />); return e instanceof ApiError && e.code === 'signin' ? login() : trouble((e as Error).message) }
   const phone = new ApiPhone(store.toast, { onPatch: p => store.applyPatch(p as Parameters<typeof store.applyPatch>[0]), onMonitor: monitor => store.set({ monitor }), onReconnect: () => void store.loadLive().catch(() => {}), microphone: () => (store.get().settings['me.mic'] as string) ?? '', ringVolume: () => ({ off: 0, quiet: .04, loud: .3 })[store.get().settings['me.bell'] as string] ?? .12,
     describe: c => c.intercom ? { title: `${store.userName(c.by)} is calling you`, body: 'Your colleague' } : c.offer ? { title: 'A call back is waiting', body: store.byPhone(c.customer)?.name ?? fmtPhone(c.customer) } : { title: 'Incoming call', body: store.byPhone(c.customer)?.name ?? fmtPhone(c.customer) } })
   phone.subscribe(() => { const l = phone.link, o = store.get().link; if (!o || o.server !== l.server || o.phone !== l.phone || o.error !== l.error || o.elsewhere !== l.elsewhere) store.set({ link: l }) })

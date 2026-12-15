@@ -5,6 +5,7 @@ import type { Db, Row } from '../src/db.ts'
 import type { Esl } from '../src/esl.ts'
 import { hashPassword } from '../src/auth.ts'
 import { DEFAULT_TEXT, type Speak } from '../src/voice.ts'
+import { stripePayments, type Payments, type PlanRow, type StripeEvent, type SubscriptionNow } from '../src/billing/payments.ts'
 
 export const wait = (ms = 5) => new Promise<void>(r => setTimeout(r, ms))
 export async function until(fn: () => unknown, what = 'condition') { for (let i = 0; i < 400; i++) { if (await fn()) return; await wait() } throw new Error('timed out: ' + what) }
@@ -75,3 +76,45 @@ export class FakeEsl extends EventEmitter implements Esl {
 
 /** Names files after their text, so tests can see what the caller heard. */
 export const fakeSpeak: Speak = async text => `/s/${Object.entries(DEFAULT_TEXT).find(x => x[1] === text)?.[0] ?? text.replace(/\W+/g, '_')}.wav`
+
+/** Stands in for Stripe. Price ids follow the amounts, so a changed amount gives a new price as in Stripe. Event signatures are checked for real, against `webhookSecret`. */
+export class FakePayments implements Payments {
+  calls: [string, unknown[]][] = []
+  webhookSecret = 'whsec_test'
+  /** Methods whose next call fails, as when Stripe is down. */
+  failing = new Set<string>()
+  /** Methods whose next call Stripe refuses outright, as with a bad request. */
+  refusing = new Set<string>()
+  private note(method: string, ...args: unknown[]) {
+    this.calls.push([method, args]); if (this.failing.delete(method)) throw new Error('Stripe is down.')
+    if (this.refusing.delete(method)) throw Object.assign(new Error('No such charge.'), { type: 'StripeInvalidRequestError', statusCode: 400 })
+  }
+  of(method: string) { return this.calls.filter(c => c[0] === method).map(c => c[1]) }
+  async syncPlan(p: PlanRow) { this.note('syncPlan', p); return { product: p.stripe_product ?? 'prod_' + p.id, seatPrice: `price_seat_${p.id}_${p.seat_cents}`, numberPrice: `price_number_${p.id}_${p.number_cents}` } }
+  async checkout(o: Parameters<Payments['checkout']>[0]) { this.note('checkout', o); return 'https://checkout.test/' + o.ref }
+  async portalConfiguration() { this.note('portalConfiguration'); return 'bpc_cards' }
+  async portal(customer: string, returnUrl: string, configuration: string) { this.note('portal', customer, returnUrl, configuration); return 'https://portal.test/' + customer }
+  async setQuantities(subscription: string, seats: number, numbers: number) { this.note('setQuantities', subscription, seats, numbers) }
+  async moveToPrices(subscription: string, plan: PlanRow) { this.note('moveToPrices', subscription, plan) }
+  async addLine(o: Parameters<Payments['addLine']>[0]) { this.note('addLine', o) }
+  async finalInvoice(o: Parameters<Payments['finalInvoice']>[0]) { this.note('finalInvoice', o) }
+  /** Subscription → what Stripe says of it now, as tests set it; unknown ones read as null. */
+  subscriptions: Record<string, SubscriptionNow> = {}
+  async subscriptionNow(subscription: string) { this.note('subscriptionNow', subscription); return this.subscriptions[subscription] ?? null }
+  async refund(charge: string, cents?: number, key?: string) { this.note('refund', charge, cents, key) }
+  /** Runs inside cancelNow, as when Stripe's deleted event comes before the caller goes on. */
+  onCancel?: (subscription: string, reason?: string) => Promise<unknown>
+  async cancelNow(subscription: string, reason?: string) { this.note('cancelNow', subscription, ...(reason ? [reason] : [])); await this.onCancel?.(subscription, reason) }
+  /** Invoice → what paid it, and charge → customer, as tests set them. */
+  payments: Record<string, string> = {}
+  charges: Record<string, string> = {}
+  /** Subscription → trial end, in seconds. */
+  trials: Record<string, number> = {}
+  async trialEnd(subscription: string) { this.note('trialEnd', subscription); const t = this.trials[subscription]; return t ? new Date(t * 1000) : null }
+  async paymentOf(invoice: string) { this.note('paymentOf', invoice); return this.payments[invoice] ?? null }
+  async chargeCustomer(charge: string) { this.note('chargeCustomer', charge); return this.charges[charge] ?? null }
+  async coupon(subscription: string, percentOff: number, months: number, key?: string) { this.note('coupon', subscription, percentOff, months, key) }
+  async trialUntil(subscription: string, until: Date) { this.note('trialUntil', subscription, until) }
+  async cancelAtEnd(subscription: string) { this.note('cancelAtEnd', subscription) }
+  event(raw: Buffer, signature: string): StripeEvent { this.note('event', raw, signature); return stripePayments('sk_test_offline', this.webhookSecret).event(raw, signature) }
+}
