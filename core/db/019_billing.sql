@@ -4,7 +4,7 @@ create table plans (
   seat_cents int not null check (seat_cents >= 0), minutes_per_seat int not null check (minutes_per_seat >= 0), overage_cents_per_min numeric(8,3) not null check (overage_cents_per_min >= 0),
   number_cents int not null check (number_cents >= 0), numbers_included int not null default 0 check (numbers_included >= 0),
   ai_cents_per_min numeric(8,3), sms_cents numeric(8,3), trial_days int not null default 0 check (trial_days >= 0), tax_percent numeric(5,2) not null default 0 check (tax_percent >= 0),
-  new_days int not null default 0, new_calls int not null default 0, new_spend numeric(10,2) not null default 0, new_people int not null default 0, new_numbers int not null default 0, -- limits while a company is new
+  new_days int not null default 14, new_calls int not null default 2, new_spend numeric(10,2) not null default 5, new_people int not null default 3, new_numbers int not null default 1, -- limits while a company is new
   stripe_product text, stripe_seat_price text, stripe_number_price text, archived_at timestamptz, created_at timestamptz not null default now()
 );
 
