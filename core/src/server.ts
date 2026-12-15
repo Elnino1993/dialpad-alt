@@ -7,6 +7,7 @@ import { adminRoutes, inviteRoutes } from './admin.ts'
 import { PlanLimit } from './billing/caps.ts'
 import type { Payments } from './billing/payments.ts'
 import { planRoutes } from './billing/plans.ts'
+import { billingRoutes } from './billing/routes.ts'
 import { signupRoutes } from './billing/signup.ts'
 import { webhookRoutes } from './billing/webhook.ts'
 import { boardRoutes } from './board.ts'
@@ -188,7 +189,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   const drop = (id: string) => { streams.get(id)?.forEach(r => r.raw.end()) }
   adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick: id => { logins.revoke(sipUser(id)); drop(id) } })
   usageRoutes(app, db); reportRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: t => { for (const [id, u] of who) if (u.tenantId === t) { logins.revoke(sipUser(id)); drop(id) } } })
-  const mail = cfg.mail ?? mailer('log', ''); planRoutes(app, db, cfg.pay ?? null, mail); signupRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail })
+  const mail = cfg.mail ?? mailer('log', ''); planRoutes(app, db, cfg.pay ?? null, mail); billingRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail, reload }); signupRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail })
   // Its own scope: the signature is checked over the exact bytes Stripe sent, so JSON stays unparsed here.
   app.register(async scope => { scope.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, raw, done) => done(null, raw)); webhookRoutes(scope, db, cfg.pay ?? null, mail, cfg.operatorMail) })
   crmRoutes(app, db, { send, waiting: t => calls.waiting(t), parked: t => calls.parkedOf(t), presence: t => db.tenant(t, async q => (await q(`select u.id, u.name, u.email, u.office_id "officeId", coalesce(u.extension, '') extension, coalesce((select min(e164) from numbers n where n.user_id = u.id and n.active), '') number, initcap(u.role) as role, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u where u.active order by u.name`)).map(u => ({ ...u, ...presenceOf(u.id) }))) })

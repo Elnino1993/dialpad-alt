@@ -30,7 +30,12 @@ export interface Payments {
   chargeCustomer(charge: string): Promise<string | null>
   /** Null when the subscription never had a trial. Invoices do not say it. */
   trialEnd(subscription: string): Promise<Date | null>
-  coupon(subscription: string, percentOff: number, months: number): Promise<void>
+  /** `key` makes a retried discount a no-op. */
+  coupon(subscription: string, percentOff: number, months: number, key?: string): Promise<void>
+  /** The trial ends then, without proration. */
+  trialUntil(subscription: string, until: Date): Promise<void>
+  /** Ends the subscription when the paid month ends. */
+  cancelAtEnd(subscription: string): Promise<void>
   /** Throws on a bad signature. */
   event(raw: Buffer, signature: string): StripeEvent
 }
@@ -83,10 +88,13 @@ export function stripePayments(secret: string, webhookSecret: string, host?: { h
     },
     async trialEnd(subscription) { const t = (await stripe.subscriptions.retrieve(subscription)).trial_end; return t ? new Date(t * 1000) : null },
     async chargeCustomer(charge) { const c = (await stripe.charges.retrieve(charge)).customer; return c ? (typeof c === 'string' ? c : c.id) : null },
-    async coupon(subscription, percentOff, months) {
-      const c = await stripe.coupons.create({ percent_off: percentOff, duration: 'repeating', duration_in_months: months })
-      await stripe.subscriptions.update(subscription, { discounts: [{ coupon: c.id }] })
+    async coupon(subscription, percentOff, months, key) {
+      const once = (what: string) => key ? { idempotencyKey: what + key } : undefined
+      const c = await stripe.coupons.create({ percent_off: percentOff, duration: 'repeating', duration_in_months: months }, once('coupon:'))
+      await stripe.subscriptions.update(subscription, { discounts: [{ coupon: c.id }] }, once('discount:'))
     },
+    async trialUntil(subscription, until) { await stripe.subscriptions.update(subscription, { trial_end: Math.floor(until.getTime() / 1000), proration_behavior: 'none' }) },
+    async cancelAtEnd(subscription) { await stripe.subscriptions.update(subscription, { cancel_at_period_end: true }) },
     event: (raw, signature) => stripe.webhooks.constructEvent(raw, signature, webhookSecret),
   }
 }

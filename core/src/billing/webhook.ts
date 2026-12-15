@@ -77,7 +77,8 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
   }
 
   async function paid(e: Stripe.Event, i: Stripe.Invoice) {
-    const t = await findInvoice(e, i); if (t) await db.system('select billing_paid($1,$2,$3)', [t.tenant, at(e.created), i.amount_paid ?? 0])
+    const t = await findInvoice(e, i); if (!t) return
+    await db.system('select billing_paid($1,$2,$3)', [t.tenant, at(e.created), i.amount_paid ?? 0]); await db.system('select billing_last_paid($1,$2,$3,$4)', [t.tenant, at(e.created), i.id, i.amount_paid ?? 0])
   }
 
   async function failed(e: Stripe.Event, i: Stripe.Invoice) {

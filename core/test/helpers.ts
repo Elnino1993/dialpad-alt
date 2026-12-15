@@ -101,6 +101,8 @@ export class FakePayments implements Payments {
   async trialEnd(subscription: string) { this.note('trialEnd', subscription); const t = this.trials[subscription]; return t ? new Date(t * 1000) : null }
   async paymentOf(invoice: string) { this.note('paymentOf', invoice); return this.payments[invoice] ?? null }
   async chargeCustomer(charge: string) { this.note('chargeCustomer', charge); return this.charges[charge] ?? null }
-  async coupon(subscription: string, percentOff: number, months: number) { this.note('coupon', subscription, percentOff, months) }
+  async coupon(subscription: string, percentOff: number, months: number, key?: string) { this.note('coupon', subscription, percentOff, months, key) }
+  async trialUntil(subscription: string, until: Date) { this.note('trialUntil', subscription, until) }
+  async cancelAtEnd(subscription: string) { this.note('cancelAtEnd', subscription) }
   event(raw: Buffer, signature: string): StripeEvent { this.note('event', raw, signature); return stripePayments('sk_test_offline', this.webhookSecret).event(raw, signature) }
 }
