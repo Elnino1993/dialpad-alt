@@ -7,6 +7,7 @@ import { adminRoutes, inviteRoutes } from './admin.ts'
 import { PlanLimit } from './billing/caps.ts'
 import type { Payments } from './billing/payments.ts'
 import { planRoutes } from './billing/plans.ts'
+import { signupRoutes } from './billing/signup.ts'
 import { boardRoutes } from './board.ts'
 import { checkPassword, NOT_FOUND, same, sha256, SipLogins, token, turn } from './auth.ts'
 import { deviceRoutes } from './devices.ts'
@@ -37,7 +38,7 @@ const ENROLL = new Set(['/api/me', '/api/logout', '/api/phone-release', '/api/to
   // A call that is already running must still be possible to finish when the rule is switched on.
   '/api/events', '/api/wrap-up/done', '/api/calls/:id/hangup', '/api/calls/:id/recording', '/api/calls/:id/outcome', '/api/calls/:id/third/:what'])
 /** The only addresses that work without signing in. */
-const OPEN = new Set(['/api/login', '/api/login/code', '/api/health', '/api/invite/check', '/api/invite/accept', '/api/crm/zoho/callback', '/api/board', '/prov/:key/:file'])
+const OPEN = new Set(['/api/login', '/api/login/code', '/api/health', '/api/invite/check', '/api/invite/accept', '/api/crm/zoho/callback', '/api/board', '/prov/:key/:file', '/api/plans', '/api/signup/start', '/api/signup/confirm', '/api/signup/checkout'])
 /** Other programs. They bring a key instead of a session and have no web page of ours as their origin. */
 const isV1 = (url?: string) => !!url?.startsWith('/api/v1/')
 const str = (maxLength: number) => ({ type: 'string', maxLength })
@@ -181,7 +182,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   const drop = (id: string) => { streams.get(id)?.forEach(r => r.raw.end()) }
   adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick: id => { logins.revoke(sipUser(id)); drop(id) } })
   usageRoutes(app, db); reportRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: t => { for (const [id, u] of who) if (u.tenantId === t) { logins.revoke(sipUser(id)); drop(id) } } })
-  planRoutes(app, db, cfg.pay ?? null, cfg.mail ?? mailer('log', ''))
+  const mail = cfg.mail ?? mailer('log', ''); planRoutes(app, db, cfg.pay ?? null, mail); signupRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail })
   crmRoutes(app, db, { send, waiting: t => calls.waiting(t), parked: t => calls.parkedOf(t), presence: t => db.tenant(t, async q => (await q(`select u.id, u.name, u.email, u.office_id "officeId", coalesce(u.extension, '') extension, coalesce((select min(e164) from numbers n where n.user_id = u.id and n.active), '') number, initcap(u.role) as role, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u where u.active order by u.name`)).map(u => ({ ...u, ...presenceOf(u.id) }))) })
   app.post<{ Body: { to: string; from?: string; overrideReason?: string } }>('/api/calls', { schema: { body: body(['to'], { to: str(30), from: str(16), overrideReason: str(200) }) } }, async req => calls.dial(req.user!, req.body.to, req.body))
   app.post<{ Params: { id: string } }>('/api/calls/:id/hangup', { schema: { params: idParams } }, async req => { await calls.hangup(req.user!.id, req.params.id); return { ok: true } })

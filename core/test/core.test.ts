@@ -28,6 +28,7 @@ import { claude, grade, insightNext, question, Unavailable, Unusable, type Answe
 import { dialogue, hideNumbers, transcribeNext, type Hear } from '../src/transcribe.ts'
 import { mailer, MemoryMailer } from '../src/mail.ts'
 import { FakeEsl, FakePayments, fakeSpeak, testDb, until, wait } from './helpers.ts'
+import { createFromCheckout } from '../src/billing/signup.ts'
 
 const CUSTOMER = '+13055550123', LINE = '+19545550140', why = { overrideReason: 'test' }
 let t: Awaited<ReturnType<typeof testDb>>, co: Awaited<ReturnType<typeof t.company>>, other: typeof co, esl: FakeEsl, calls: Calls, seen: [string, CallView][], online: Set<string>
@@ -832,4 +833,43 @@ test('plans: the operator keeps them in Stripe, a new price reaches subscribers 
   assert.equal(pay.event(body, sig).id, 'evt_1'); assert.throws(() => pay.event(body, sig + '0'), /signature/i); assert.throws(() => pay.event(Buffer.from(body.toString().replace(',', ', ')), sig), /signature/i)
   for (const res of [await op2.get('/api/owner/plans'), await op2.post('/api/owner/plans', plan)]) { assert.equal(res.statusCode, 503); assert.equal(res.json().code, 'billing-off') }
   await t.admin('update tenants set plan_id = null, stripe_subscription = null, period_end = null, sub_seat_price = null, sub_number_price = null'); await t.admin('delete from plans'); await t.admin('delete from user_totp'); await t.admin('update users set operator = false, owner = false'); for (const w of ['ann', 'bob', 'eve']) await role(w, 'agent'); await app.close(); await off.close()
+})
+test('signup: a company signs up on its own, pays through Checkout and gets the newcomer limits', async () => {
+  const pay = new FakePayments(), mail = new MemoryMailer(), cfg = { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k'), mail }
+  const app = build(t.db, calls, new SipLogins('phone.test'), { ...cfg, pay }), off = build(t.db, calls, new SipLogins('phone.test'), { ...cfg, pay: null })
+  const post = (a: typeof app, url: string, payload: object, ip = '10.0.0.1') => a.inject({ method: 'POST', url, payload, headers: { origin: ORIGIN, 'x-forwarded-for': ip } })
+  const [plan] = await t.admin("insert into plans (name, public, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, trial_days, new_days, new_calls, new_spend, new_people, new_numbers, stripe_product, stripe_seat_price, stripe_number_price) values ('Starter', true, 2000, 500, 3, 500, 14, 14, 2, 5, 3, 1, 'prod_s', 'price_s1', 'price_n1') returning *")
+  const [old] = await t.admin("insert into plans (name, public, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, stripe_product, stripe_seat_price, stripe_number_price, archived_at) values ('Old', true, 1000, 100, 3, 500, 'prod_o', 'price_s0', 'price_n0', now()) returning *")
+  const plans = (await app.inject('/api/plans')).json(); assert.deepEqual(plans.map((p: any) => p.id), [plan.id]); assert.equal(plans[0].seatCents, 2000); assert.equal(plans[0].trialDays, 14)
+  const who = { company: 'Harbor Movers', name: 'Dana' }
+  let r = await post(app, '/api/signup/start', { ...who, email: 'ANN@example.com' }, '10.0.0.2'); assert.equal(r.statusCode, 200); assert.deepEqual(r.json(), { ok: true }); assert.equal(mail.sent.length, 0, 'a used address gets no mail and no hint')
+  r = await post(app, '/api/signup/start', { ...who, email: 'x@mailinator.com' }, '10.0.0.3'); assert.equal(r.statusCode, 400); assert.equal(r.json().code, 'mail')
+  r = await post(app, '/api/signup/start', { ...who, email: 'x@eu.mailinator.com' }, '10.0.0.3'); assert.equal(r.json().code, 'mail', 'subdomains too')
+  for (let i = 0; i < 3; i++) assert.equal((await post(app, '/api/signup/start', { ...who, email: `try${i}@harbor.test` }, '10.0.0.4')).statusCode, 200)
+  r = await post(app, '/api/signup/start', { ...who, email: 'try3@harbor.test' }, '10.0.0.4'); assert.equal(r.statusCode, 429)
+  mail.sent.length = 0; r = await post(app, '/api/signup/start', { ...who, email: 'dana@harbor.test' }); assert.deepEqual(r.json(), { ok: true }); assert.equal(mail.sent.length, 1); assert.equal(mail.sent[0].to, 'dana@harbor.test')
+  const token = /https:\/\/phone\.test\/start\.html#([\w-]+)/.exec(mail.sent[0].text)?.[1]; assert.ok(token, mail.sent[0].text)
+  const [su] = await t.admin('select * from signups where email = $1', ['dana@harbor.test']); assert.notEqual(su.token_hash, token, 'only the hash is kept'); assert.equal(su.ip, '10.0.0.1')
+  assert.equal((await post(app, '/api/signup/checkout', { token, planId: plan.id })).statusCode, 400, 'no password yet')
+  assert.equal((await post(app, '/api/signup/confirm', { token, password: 'short' })).statusCode, 400)
+  await post(app, '/api/signup/start', { ...who, email: 'late@harbor.test' }, '10.0.0.5'); const lateToken = /#([\w-]+)/.exec(mail.sent.at(-1)!.text)![1]; await t.admin("update signups set created_at = now() - interval '25 hours' where email = 'late@harbor.test'")
+  r = await post(app, '/api/signup/confirm', { token: lateToken, password: 'a good long password' }); assert.equal(r.statusCode, 400); assert.equal(r.json().code, 'expired')
+  r = await post(app, '/api/signup/confirm', { token, password: 'a good long password' }); assert.equal(r.statusCode, 200, r.body); assert.deepEqual(r.json().plans.map((p: any) => p.id), [plan.id])
+  const [done] = await t.admin('select confirmed_at, password_hash from signups where id = $1', [su.id]); assert.ok(done.confirmed_at); assert.match(done.password_hash, /^scrypt\$/)
+  assert.equal((await post(app, '/api/signup/checkout', { token, planId: old.id })).statusCode, 400, 'an archived plan is not for sale')
+  r = await post(off, '/api/signup/checkout', { token, planId: plan.id }); assert.equal(r.statusCode, 503); assert.equal(r.json().code, 'billing-off')
+  r = await post(app, '/api/signup/checkout', { token, planId: plan.id }); assert.equal(r.statusCode, 200, r.body); assert.equal(r.json().url, 'https://checkout.test/' + su.id)
+  const c = pay.of('checkout')[0][0] as any; assert.deepEqual([c.customerEmail, c.seats, c.numbers, c.trialDays, c.ref, c.successUrl, c.cancelUrl, c.plan.id], ['dana@harbor.test', 1, 0, 14, su.id, ORIGIN + '/start.html?done=1', `${ORIGIN}/start.html#${token}`, plan.id])
+  const id = await createFromCheckout(t.db, su.id, 'cus_1', 'sub_1'); assert.equal(await createFromCheckout(t.db, su.id, 'cus_1', 'sub_1'), id, 'a repeated event makes no second company')
+  assert.equal((await t.admin("select count(*)::int n from tenants where name = 'Harbor Movers'"))[0].n, 1)
+  const [co2] = await t.admin('select * from tenants where id = $1', [id])
+  assert.deepEqual([co2.plan_id, co2.calls_ceiling, Number(co2.spend_ceiling), Number(co2.ai_ceiling), co2.max_people, co2.max_numbers, co2.stripe_customer, co2.stripe_subscription, co2.sub_seat_price, co2.sub_number_price], [plan.id, 2, 5, 0, 3, 1, 'cus_1', 'sub_1', 'price_s1', 'price_n1'])
+  assert.ok(Math.abs(new Date(co2.new_until).getTime() - Date.now() - 14 * 86400_000) < 60_000)
+  const [u] = await t.admin('select * from users where tenant_id = $1', [id]); assert.deepEqual([u.email, u.name, u.role, u.owner], ['dana@harbor.test', 'Dana', 'admin', true])
+  assert.deepEqual((await t.admin('select d.name from departments d join department_members m on m.department_id = d.id where m.user_id = $1', [u.id])).map(d => d.name), ['Sales'])
+  assert.equal((await t.admin("select count(*)::int n from audit_log where tenant_id = $1 and action = 'signed_up'", [id]))[0].n, 1)
+  assert.equal((await post(app, '/api/login', { email: 'dana@harbor.test', password: 'a good long password' })).statusCode, 200)
+  assert.equal((await post(app, '/api/signup/confirm', { token, password: 'another long password' })).statusCode, 400, 'a used link is spent')
+  assert.equal((await post(app, '/api/signup/start', { ...who, email: 'dana@harbor.test' }, '10.0.0.6')).statusCode, 200); assert.equal(mail.sent.filter(m => m.to === 'dana@harbor.test').length, 1, 'one address, one company')
+  await t.admin('delete from signups'); await t.admin('update tenants set plan_id = null'); await t.admin('delete from plans'); await app.close(); await off.close()
 })
