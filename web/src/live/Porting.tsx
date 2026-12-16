@@ -4,6 +4,7 @@ import { Btn, Dialog, Field, Page, Seg, Table, Tag } from '../components/ui'
 import { dayTime, fmtPhone } from '../lib'
 import { toast } from '../store'
 import { api, ApiError } from './api'
+import { CarrierOrders, type CarrierOrder } from './CarrierOrders'
 
 interface Address { street: string; unit: string; city: string; state: string; zip: string }
 interface Step { status: string; note: string | null; at: string; who: string; staff?: boolean }
@@ -106,7 +107,7 @@ export function PortingQueue({ seg }: { seg: ReactNode }) {
 }
 
 function QueueItem({ id, onClose }: { id: string; onClose: () => void }) {
-  const [r, setR] = useState<PortRequest & { company: string }>(), [pin, setPin] = useState<string | null>(), [err, setErr] = useState(''), [busy, setBusy] = useState(false), [next, setNext] = useState({ status: 'sent', focDate: '', reason: '', note: '', carrier: 'bulkvs' }), [moved, setMoved] = useState<{ added: string[]; skipped: { number: string; why: string }[] }>()
+  const [r, setR] = useState<PortRequest & { company: string; carrierOn: boolean; orders: CarrierOrder[] }>(), [pin, setPin] = useState<string | null>(), [err, setErr] = useState(''), [busy, setBusy] = useState(false), [next, setNext] = useState({ status: 'sent', focDate: '', reason: '', note: '', carrier: 'bulkvs' }), [moved, setMoved] = useState<{ added: string[]; skipped: { number: string; why: string }[] }>()
   const load = useCallback(() => api<NonNullable<typeof r>>('/owner/porting/' + id).then(x => { setR(x); setNext(n => ({ ...n, status: x.status === 'submitted' ? 'sent' : x.status === 'sent' ? 'scheduled' : x.status === 'scheduled' ? 'done' : n.status, focDate: x.focDate ?? '' })) }).catch(e => setErr(e.message)), [id]); useEffect(() => { void load() }, [load])
   const change = async () => { setBusy(true); setErr(''); try { const x = await api<{ added: string[]; skipped: { number: string; why: string }[] }>(`/owner/porting/${id}/status`, { status: next.status, ...(next.focDate ? { focDate: next.focDate } : {}), ...(next.status === 'rejected' ? { reason: next.reason } : {}), ...(next.status === 'done' ? { carrier: next.carrier } : {}), ...(next.note.trim() ? { note: next.note } : {}) }); if (next.status === 'done') setMoved(x); toast('Status changed. The company got a mail.'); setNext(n => ({ ...n, note: '', reason: '' })); await load() } catch (e) { setErr((e as Error).message) } finally { setBusy(false) } }
   const showPin = async () => { try { setPin((await api<{ pin: string | null }>(`/owner/porting/${id}/pin`, {})).pin ?? '') } catch (e) { setErr((e as Error).message) } }
@@ -122,6 +123,8 @@ function QueueItem({ id, onClose }: { id: string; onClose: () => void }) {
         <div><dt className="dim">Signature</dt><dd>{r.loaSignedAt ? `${r.loaName}, ${dayTime(Date.parse(r.loaSignedAt))}, from ${r.loaIp}` : 'Not signed'}</dd></div>
         <div><dt className="dim">Bill</dt><dd>{r.hasBill ? <a href={`/api/owner/porting/${r.id}/bill`}>Download</a> : 'None'}</dd></div>{r.notes && <div><dt className="dim">Notes from the company</dt><dd>{r.notes}</dd></div>}
       </dl>
+      <CarrierOrders kind="port" on={r.carrierOn} orders={r.orders} canSend={r.status === 'submitted'} done={load}
+        send={async due => { const x = await api<{ attached: boolean }>(`/owner/porting/${id}/carrier`, due ? { due } : {}); return x.attached ? 'Sent to BulkVS with the letter and the bill. The company got a mail.' : 'Sent to BulkVS. The files did not go yet: they are sent with the next hourly check.' }} />
       {!final && <section className="stack"><h3>Change the status</h3>
         <Field label="Status"><select value={next.status} onChange={e => setNext({ ...next, status: e.target.value })}><option value="sent">Sent to the carrier</option><option value="scheduled">Date set</option><option value="done">Done</option><option value="rejected">Rejected</option><option value="cancelled">Cancelled</option></select></Field>
         {['scheduled', 'done'].includes(next.status) && <Field label="Date the numbers move (FOC)"><input type="date" value={next.focDate} onChange={e => setNext({ ...next, focDate: e.target.value })} /></Field>}
