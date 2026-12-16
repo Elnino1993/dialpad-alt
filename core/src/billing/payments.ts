@@ -8,7 +8,7 @@ export interface PlanRow {
 }
 export type StripeEvent = Stripe.Event
 /** A subscription as it is now, with what its latest invoice paid. */
-export interface SubscriptionNow { status: string; start: Date | null; end: Date | null; invoice: { id: string; paidCents: number } | null }
+export interface SubscriptionNow { status: string; start: Date | null; end: Date | null; invoice: { id: string; paidCents: number; /** The invoice as Stripe has it now, to keep it when its own events came before the company existed. */ raw?: any } | null }
 
 /** Everything we ask of Stripe. Minutes over the package and AI minutes are not Stripe prices: they go onto the invoice as lines. */
 export interface Payments {
@@ -121,7 +121,8 @@ export function stripePayments(secret: string, webhookSecret: string, host?: { h
     },
     async subscriptionNow(subscription) {
       const s = await stripe.subscriptions.retrieve(subscription, { expand: ['latest_invoice'] }), item: any = s.items.data[0], i = s.latest_invoice, when = (secs?: number) => secs ? new Date(secs * 1000) : null
-      return { status: s.status, start: when(item?.current_period_start), end: when(item?.current_period_end), invoice: !i ? null : typeof i === 'string' ? { id: i, paidCents: 0 } : { id: i.id!, paidCents: i.status === 'paid' ? i.amount_paid : 0 } }
+      const raw = !i ? null : typeof i === 'string' ? await stripe.invoices.retrieve(i) : i
+      return { status: s.status, start: when(item?.current_period_start), end: when(item?.current_period_end), invoice: !raw ? null : { id: raw.id!, paidCents: raw.status === 'paid' ? raw.amount_paid : 0, raw } }
     },
     async refund(charge, cents, key) { await stripe.refunds.create({ ...(charge.startsWith('pi_') ? { payment_intent: charge } : { charge }), ...(cents === undefined ? {} : { amount: cents }) }, key ? { idempotencyKey: key } : undefined) },
     async cancelNow(subscription, reason) { await stripe.subscriptions.cancel(subscription, reason ? { cancellation_details: { comment: reason } } : {}, { idempotencyKey: 'cancel:' + subscription + (reason ? ':' + reason : '') }) },

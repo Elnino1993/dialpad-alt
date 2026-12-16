@@ -116,6 +116,8 @@ sy operator you@example.com       # роль owner; другие: sy operator th
    - `invoice.paid`
    - `invoice.payment_failed`
    - `invoice.voided`
+   - `invoice.marked_uncollectible`
+   - `charge.refunded`
    - `charge.dispute.created`
 
    После сохранения откройте endpoint и скопируйте Signing secret (начинается с `whsec_`) в `STRIPE_WEBHOOK_SECRET`. Если вписать `STRIPE_SECRET` без `STRIPE_WEBHOOK_SECRET`, сервис не запустится: это сделано специально.

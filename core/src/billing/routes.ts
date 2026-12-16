@@ -95,7 +95,7 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
       const m = (await db.system('select desk_money($1,$2,$3) m', [me(req), from, to]))[0].m as { months: object[]; companies: any[]; invoices: object[] }
       // What each subscribed company will be billed at the end of its month, by the same sum its own billing page shows.
       for (const c of m.companies) c.expectedCents = c.subscribed ? (await db.tenant(c.id, async q => expectedBill(q, await mine(q)))).expected : 0
-      return { from, to, months: m.months, companies: m.companies, invoices: m.invoices, expectedCents: m.companies.reduce((n, c) => n + c.expectedCents, 0), paidCents: m.companies.reduce((n, c) => n + c.paidCents, 0), owedCents: m.companies.reduce((n, c) => n + c.owedCents, 0) }
+      return { from, to, months: m.months, companies: m.companies, invoices: m.invoices, expectedCents: m.companies.reduce((n, c) => n + c.expectedCents, 0), paidCents: m.companies.reduce((n, c) => n + c.paidCents, 0), refundedCents: m.companies.reduce((n, c) => n + c.refundedCents, 0), netCents: m.companies.reduce((n, c) => n + c.netCents, 0), owedCents: m.companies.reduce((n, c) => n + c.owedCents, 0) }
     })
     const missing = { code: 'request', message: 'Company not found.' }, noPlan = { code: 'plan', message: 'This company is not on a plan.' }
 

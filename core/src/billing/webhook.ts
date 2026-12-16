@@ -50,6 +50,7 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
   async function settle(e: Stripe.Event, subscription: string) {
     const t = await find(e.id, null, subscription), now = t ? await pay!.subscriptionNow(subscription) : null; if (!t || !now) return
     await db.system('select billing_subscription($1,$2,$3,$4,$5)', [t.tenant, at(e.created), STATES[now.status] ?? null, now.start, now.end])
+    if (now.invoice?.raw) await record(e, now.invoice.raw, t)
     if (now.invoice?.paidCents) { await db.system('select billing_paid($1,$2,$3)', [t.tenant, at(e.created), now.invoice.paidCents]); await db.system('select billing_last_paid($1,$2,$3,$4)', [t.tenant, at(e.created), now.invoice.id, now.invoice.paidCents]) }
   }
 
@@ -113,8 +114,13 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
   async function record(e: Stripe.Event, i: Stripe.Invoice, t?: Found) {
     t ??= await findInvoice(e, i); if (!t || !i.id || !INVOICE_STATES.includes(i.status as string)) return
     const when = (secs: number | null | undefined) => secs ? at(secs) : null
-    await db.system('select billing_invoice($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)', [t.tenant, at(e.created), i.id, i.number, i.total ?? i.amount_due ?? 0, i.amount_paid ?? 0, i.status, when(i.period_start), when(i.period_end), i.hosted_invoice_url ?? null, when(i.due_date),
+    await db.system('select billing_invoice($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)', [t.tenant, at(e.created), i.id, i.number, i.total ?? i.amount_due ?? 0, i.amount_paid ?? 0, i.status === 'open' ? i.amount_remaining ?? Math.max(0, (i.total ?? 0) - (i.amount_paid ?? 0)) : 0, i.status, when(i.period_start), when(i.period_end), i.hosted_invoice_url ?? null, when(i.due_date),
       i.status === 'paid' ? when(i.status_transitions?.paid_at) ?? at(e.created) : null, when(i.created)])
+  }
+
+  /** What a charge has given back so far; money kept net of it. */
+  async function refunded(e: Stripe.Event, c: Stripe.Charge) {
+    const t = await find(e.id, idOf(c.customer as any), null); if (t && c.amount_refunded > 0) await db.system('select billing_refund($1,$2,$3,$4)', [t.tenant, at(e.created), c.id, c.amount_refunded])
   }
 
   async function paid(e: Stripe.Event, i: Stripe.Invoice) {
@@ -142,7 +148,8 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
       case 'checkout.session.completed': return checkout(e, o)
       case 'customer.subscription.created': case 'customer.subscription.updated': case 'customer.subscription.deleted': return subscriptionChanged(e, o)
       case 'invoice.created': await record(e, o); return bill(e, o)
-      case 'invoice.finalized': case 'invoice.voided': return record(e, o)
+      case 'invoice.finalized': case 'invoice.voided': case 'invoice.marked_uncollectible': return record(e, o)
+      case 'charge.refunded': return refunded(e, o)
       case 'invoice.paid': return paid(e, o)
       case 'invoice.payment_failed': return failed(e, o)
       case 'charge.dispute.created': return dispute(e, o)
