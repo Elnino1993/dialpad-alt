@@ -72,7 +72,7 @@ export class Calls extends EventEmitter {
   private live = new Map<string, Live>()
   private byLeg = new Map<string, string>()
   /** Legs that left their call but have not closed yet: the call and side they had. */
-  private gone = new Map<string, LegRef>()
+  private gone = new Map<string, { ref: LegRef; timer: NodeJS.Timeout }>()
   private monitors = new Map<string, Monitor>()
   private online: (userId: string) => boolean = () => false
   private present: (userId: string) => boolean = u => this.online(u)
@@ -546,12 +546,14 @@ export class Calls extends EventEmitter {
   /** A leg leaves its call before it closes: remember what it was, so its sound quality still lands on that call. */
   private unleg(uuid: string) {
     const ref = this.whose(uuid); this.byLeg.delete(uuid); if (!ref) return
-    this.gone.set(uuid, ref); setTimeout(() => { if (this.gone.get(uuid) === ref) this.gone.delete(uuid) }, 4 * 3600_000).unref()
+    clearTimeout(this.gone.get(uuid)?.timer)
+    const g = { ref, timer: setTimeout(() => { if (this.gone.get(uuid) === g) this.gone.delete(uuid) }, 4 * 3600_000).unref() }; this.gone.set(uuid, g)
   }
   /** Runs before the call reacts to the hangup and forgets the leg. */
   private measure(e: Headers) {
     try {
-      const uuid = e['Unique-ID'], ref = this.whose(uuid) ?? this.gone.get(uuid); this.gone.delete(uuid)
+      const uuid = e['Unique-ID'], g = this.gone.get(uuid), ref = this.whose(uuid) ?? g?.ref
+      if (g) { clearTimeout(g.timer); this.gone.delete(uuid) }
       const q = ref && parseLeg(e); if (ref && q) void saveLeg(this.db, ref, q)
     } catch (err) { console.error('call quality:', (err as Error).message) }
   }

@@ -816,9 +816,9 @@ test('sound quality: grades at 4.0 and 3.6, loss of 3 % and 8 % lowers them, not
   assert.equal(soundGrade(4.0, 0), 'good'); assert.equal(soundGrade(3.99, 0), 'noise'); assert.equal(soundGrade(3.6, null), 'noise'); assert.equal(soundGrade(3.59, 0), 'poor')
   assert.equal(soundGrade(4.4, 2.99), 'good'); assert.equal(soundGrade(4.4, 3), 'noise'); assert.equal(soundGrade(4.4, 7.99), 'noise'); assert.equal(soundGrade(4.4, 8), 'poor'); assert.equal(soundGrade(3.7, 8), 'poor'); assert.equal(soundGrade(3.0, 3), 'poor')
   assert.equal(soundGrade(null, 4), 'noise', 'a codec without MOS is judged by loss'); assert.equal(soundGrade(null, null), null)
-  assert.deepEqual(parseLeg(rtp('4.31', '950', '50')), { mos: 4.31, lossPct: 5, jitterMs: 12.5, rttMs: null, codec: 'PCMU', packets: 950 })
-  assert.equal(parseLeg({}), null); assert.equal(parseLeg(rtp('4.5', '0')), null, 'no packets: the MOS is a default'); assert.equal(parseLeg({ ...rtp('x'), variable_rtp_audio_in_mos: '' })?.mos, null)
-  assert.deepEqual(parseLeg(rtp('0', '200', 'junk')), { mos: null, lossPct: null, jitterMs: 12.5, rttMs: null, codec: 'PCMU', packets: 200 }, 'nonsense is dropped, not taken as Poor')
+  assert.deepEqual(parseLeg(rtp('4.31', '950', '50')), { mos: 4.31, lossPct: null, jitterMs: null, rttMs: null, codec: 'PCMU', packets: 950 }, 'a server leg is judged by its MOS alone')
+  assert.equal(parseLeg({}), null); assert.equal(parseLeg(rtp('4.5', '0')), null, 'no packets: the MOS is a default')
+  for (const m of ['', '0', '0.5', '5.5', 'junk', '-3']) assert.equal(parseLeg(rtp(m, '200')), null, `no usable MOS (${m}): no row rather than a bogus Poor`)
   assert.equal(QUALITY.good, 4); assert.equal(QUALITY.noise, 3.6)
 })
 test('sound quality: the call takes its worst side, the fault is the person’s, the customer’s or both, short talk is not judged', () => {
@@ -829,6 +829,7 @@ test('sound quality: the call takes its worst side, the fault is the person’s,
   assert.deepEqual(verdict([r('customer', 4.3), r('agent', 4.3), r('client', null, 9)], long), { grade: 'poor', fault: 'agent' }, 'the browser’s own view is the person’s connection')
   assert.deepEqual(verdict([r('customer', '3.10' as any), r('agent', 4.3)], long), { grade: 'poor', fault: 'customer' })
   assert.deepEqual(verdict([r('customer', 3.1), r('agent', 3.0)], long), { grade: 'poor', fault: 'both' })
+  assert.deepEqual(verdict([r('customer', 3.1)], long), { grade: 'poor', fault: null }, 'without the person’s side nobody is blamed'); assert.deepEqual(verdict([r('customer', 3.1), r('client', null, 1)], long), { grade: 'poor', fault: 'customer' })
   assert.deepEqual(verdict([r('customer', 3.1), r('agent', 3.0)], 9.9), { grade: 'short', fault: null }); assert.deepEqual(verdict([r('customer', 4.3)], null), { grade: 'short', fault: null })
   assert.equal(verdict([], long), null); assert.equal(verdict([r('customer', null, null)], long), null)
   assert.deepEqual(verdict([r('customer', 4.3), r('agent', 4.3), r('third', 3.0)], long), { grade: 'poor', fault: null }, 'a third person’s line is nobody’s fault here')
@@ -838,8 +839,8 @@ test('sound quality: each leg is kept on the call it ended in, as the customer, 
   // An answered call: both legs, with their values. A leg without measurements adds nothing.
   let x = await talking(); esl.vars.set(x.cust, rtp('4.21', '1000', '40')); esl.vars.set(x.agent, rtp('3.42', '2000', '0', { variable_rtp_use_codec_name: 'opus' }))
   esl.drop(x.cust); await until(async () => (await sound(x.id)).length === 2, 'two rows')
-  assert.deepEqual(await sound(x.id), [{ side: 'agent', user_id: a, mos: 3.42, loss_pct: 0, jitter_ms: 12.5, rtt_ms: null, codec: 'opus', packets: 2000 }, { side: 'customer', user_id: null, mos: 4.21, loss_pct: 3.85, jitter_ms: 12.5, rtt_ms: null, codec: 'PCMU', packets: 1000 }])
-  x = await talking(); esl.vars.set(x.cust, rtp('4.4')); esl.drop(x.cust); await until(async () => (await row(x.id)).ended_at); await until(() => !esl.up.size); await wait(30)
+  assert.deepEqual(await sound(x.id), [{ side: 'agent', user_id: a, mos: 3.42, loss_pct: null, jitter_ms: null, rtt_ms: null, codec: 'opus', packets: 2000 }, { side: 'customer', user_id: null, mos: 4.21, loss_pct: null, jitter_ms: null, rtt_ms: null, codec: 'PCMU', packets: 1000 }])
+  x = await talking(); esl.vars.set(x.cust, rtp('4.4')); esl.vars.set(x.agent, rtp('', '900')); esl.drop(x.cust); await until(async () => (await row(x.id)).ended_at); await until(() => !esl.up.size); await wait(30)
   assert.deepEqual((await sound(x.id)).map(r => r.side), ['customer'])
   // A transfer: the person's leg stays with the first part, the customer's leg goes with the call it ended in.
   x = await talking(); esl.vars.set(x.agent, rtp('4.1')); await calls.transfer(a, x.id, { userId: b }); const bob = await esl.answer(sipUser(b)); await until(() => cur(b)?.state === 'active')
