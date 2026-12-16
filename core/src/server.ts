@@ -15,6 +15,7 @@ import { checkPassword, COOKIE, NOT_FOUND, same, sha256, SipLogins, token, turn 
 import { deviceRoutes } from './devices.ts'
 import { CallError, sipUser, type Calls, type CallView, type MonitorMode, type MonitorView } from './calls.ts'
 import { coachRoutes } from './coach.ts'
+import { hintRoutes } from './live/hints.ts'
 import type { Db } from './db.ts'
 import { linkRoutes, publicApi } from './links.ts'
 import { lineRoutes } from './line.ts'
@@ -111,6 +112,8 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   })
   // Live text: only the agent of the call and the supervisors listening to it, never the whole company.
   calls.on('live', (callId: string, event: string, data: unknown) => { for (const id of calls.audience(callId)) write(id, event, data) })
+  // Hints for the agent and alarms for supervisors: only to people of the call's company.
+  calls.on('live-to', (tenantId: string, ids: string[], event: string, data: unknown) => { for (const id of ids) if (who.get(id)?.tenantId === tenantId) write(id, event, data) })
   calls.on('saved', (tenantId: string, callId: string) => void db.tenant(tenantId, q => callPatch(q, callId)).then(p => send(tenantId, p)).catch(e => console.error('call update:', e.message)))
   app.register(cookie)
   app.setErrorHandler((e: Error & { statusCode?: number; validation?: unknown }, _req, reply) => {
@@ -203,6 +206,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   linkRoutes(app, db, links); publicApi(app, db, links, contactsChanged); calls.on('contact', (t: string, id: string) => contactsChanged(t, [id]))
   taskRoutes(app, db, { send: (t, tasks) => send(t, { tasks }), reload: t => send(t, { reload: true }) }); calls.on('tasks', (t: string, ids: string[]) => void db.tenant(t, q => taskRows(q, 'where t.id = any($1)', [ids])).then(tasks => send(t, { tasks })).catch(e => console.error('tasks:', e.message)))
   coachRoutes(app, db, { reload: t => send(t, { reload: true }), saved: (t, id) => calls.emit('saved', t, id), liveOff: t => void calls.stopLiveText(t).catch(e => console.error('live text:', e.message)) })
+  hintRoutes(app, db)
   soundRoutes(app, db); textRoutes(app, db, t => send(t, { reload: true })); lineRoutes(app, db, cfg.speak, (u, ringOn) => void (ringOn ? calls.setRingOn(u.id, ringOn) : Promise.resolve()).then(() => refresh(u.tenantId)).then(() => showPresence(who.get(u.id))).catch(e => console.error('settings:', e.message))); inviteRoutes(app, db); totpRoutes(app, db, cfg.vault, 'Switchyard')
   const drop = (id: string) => { streams.get(id)?.forEach(r => r.raw.end()) }
   const mail = cfg.mail ?? mailer('log', '')

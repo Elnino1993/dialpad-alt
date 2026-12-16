@@ -8,6 +8,7 @@ import type { Calls } from '../calls.ts'
 import type { Db } from '../db.ts'
 import { clean, hideNumbers } from '../transcribe.ts'
 import { RATE, type LiveAudio, type Phrase, type Who } from './audio.ts'
+import { Hints } from './hints.ts'
 
 export interface LiveLine { callId: string; who: Who; at: number; text: string }
 /** busy: the server has no room for this call, or is behind. engine: the speech engine does not answer. off: the company switched live text off. */
@@ -101,14 +102,16 @@ export class Hearing extends EventEmitter {
   }
 }
 
-/** Connects the company switch, the audio, the speech engine and the people on the call. */
+/** Connects the company switch, the audio, the speech engine, the hint cards and the people on the call. */
 export function wireLive(db: Db, calls: Calls, live: Pick<LiveAudio, 'liveFor' | 'onPhrase' | 'on'>, hearing: Hearing) {
   const words = new Map<string, string>()
   live.liveFor = async tenantId => { const r = (await db.tenant(tenantId, q => q('select live_text, vocabulary from tenants')))[0]; words.set(tenantId, r?.vocabulary ?? ''); return !!r?.live_text }
   live.onPhrase = (callId, p, tenantId) => hearing.add(callId, p, words.get(tenantId ?? '') ?? '')
   live.on('busy', (_t: string, callId: string) => hearing.noRoom(callId))
-  live.on('ended', (callId: string) => hearing.forget(callId))
-  hearing.on('line', (l: LiveLine) => calls.emit('live', l.callId, 'live', l))
+  const hints = new Hints(db, calls)
+  live.on('ended', (callId: string) => { hearing.forget(callId); hints.forget(callId) })
+  // Every line, once cleaned, goes to the people on the call; the customer's are also checked against the hint cards.
+  hearing.on('line', (l: LiveLine) => { calls.emit('live', l.callId, 'live', l); void hints.heard(l).catch(e => console.error('hints:', e.message)) })
   hearing.on('paused', (s: { callId: string; reason: PauseReason }) => calls.emit('live', s.callId, 'live-paused', s))
   hearing.on('resumed', (s: { callId: string }) => calls.emit('live', s.callId, 'live-resumed', s))
 }
