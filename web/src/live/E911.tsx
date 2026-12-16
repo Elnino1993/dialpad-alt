@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom'
 import { Plus } from 'lucide-react'
 import { Btn, Dialog, Field, Page, Table } from '../components/ui'
 import { dayTime } from '../lib'
-import { toast } from '../store'
+import { toast, useStore } from '../store'
 import { api } from './api'
 
 interface Address { id: string; label: string; line1: string; line2: string; city: string; state: string; zip: string }
@@ -15,8 +15,8 @@ const EMPTY = { label: '', line1: '', line2: '', city: '', state: 'FL', zip: '' 
 
 /** Shown to the company owner on every screen until the notice is accepted. Calls are not blocked by it. */
 export function E911Banner() {
-  const [needed, setNeeded] = useState(false)
-  useEffect(() => { void api<{ needed: boolean }>('/admin/e911/status').then(x => setNeeded(x.needed)).catch(() => {}) }, [])
+  const [needed, setNeeded] = useState(false), changed = useStore(s => s.reloads)
+  useEffect(() => { void api<{ needed: boolean }>('/admin/e911/status').then(x => setNeeded(x.needed)).catch(() => {}) }, [changed])
   return needed ? <div className="banner" role="status" style={{ borderRadius: 0 }}><span>Calls to 911 do not work on this service yet. Read the notice and accept it.</span><Link className="btn plain" to="/admin/e911">Open 911 addresses</Link></div> : null
 }
 

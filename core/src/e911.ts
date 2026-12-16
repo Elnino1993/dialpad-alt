@@ -58,6 +58,7 @@ export function e911Routes(root: FastifyInstance, db: Db, reload: (tenantId: str
       const u = me(req); if (req.body.version !== E911_NOTICE.version) throw new Refused('The notice has changed. Reload the page and read it again.')
       return change(u, 'e911_accepted', { version: E911_NOTICE.version, ip: req.ip }, async q => {
         if (!(await q('select 1 from users where id = $1 and owner and active', [u.id])).length) throw new Refused('Only the owner of the company can accept the 911 notice.', 403)
+        const t = (await q('select e911_ack_at at, e911_ack_version v, (select name from users where id = e911_ack_by) by from tenants'))[0]; if (t.v === E911_NOTICE.version) return { ok: true, at: t.at, by: t.by } // the first record stays
         await q('update tenants set e911_ack_at = now(), e911_ack_by = $1, e911_ack_version = $2, e911_ack_ip = $3', [u.id, E911_NOTICE.version, req.ip]); return { ok: true }
       })
     })
