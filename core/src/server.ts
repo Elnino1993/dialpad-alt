@@ -28,8 +28,9 @@ import { callPatch, contactRows, crmRoutes, mayHear, maySql, sees, type Patch, t
 import { ownerRoutes } from './owner.ts'
 import { e911Routes } from './e911.ts'
 import { publicDocumentRoutes, termsRoutes } from './terms.ts'
-import { portingRoutes } from './porting.ts'
-import { tendlcRoutes } from './tendlc.ts'
+import { portingMail, portingRoutes } from './porting.ts'
+import { tendlcMail, tendlcRoutes } from './tendlc.ts'
+import { carrierOrderRoutes, carrierTick } from './carrierWork.ts'
 import { leavingRoutes } from './leaving.ts'
 import { captureRoutes, type Capture } from './capture.ts'
 import { mailer, type Mailer } from './mail.ts'
@@ -42,6 +43,7 @@ import { numberShopRoutes } from './numbers.ts'
 import { resetRoutes } from './reset.ts'
 import { isOpen, type Hours } from './rules.ts'
 
+declare module 'fastify' { interface FastifyInstance { /** BulkVS work: 911 records, the orders staff placed, numbers to give back. */ carrierTick(): Promise<{ e911: number; released: number }> } }
 export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** Null when Stripe is not set up. */ pay?: Payments | null; mail?: Mailer; /** Where disputes are reported. */ operatorMail?: string; /** Null when number buying is not set up. */ carrier?: Carrier | null; /** For tests. */ get?: typeof fetch; /** SIP capture for the operator; without it the routes are not there. */ capture?: Capture }
 declare module 'fastify' { interface FastifyRequest { user?: Person; totp?: boolean; mustEnroll?: boolean; session?: string } }
 
@@ -204,10 +206,13 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   /** A paused or closed company: everyone's phone and screens go. */
   const stopCompany = (t: string) => { for (const [id, u] of who) if (u.tenantId === t) kick(id) }
   adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick }, mail, cfg.origin); resetRoutes(app, db, mail, cfg.origin, kick)
-  usageRoutes(app, db); reportRoutes(app, db); qualityRoutes(app, db, (t, id) => calls.resend(t, id)); reportScheduleRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, mail, cfg.origin, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: stopCompany })
-  e911Routes(app, db, reload); termsRoutes(app, db, reload); publicDocumentRoutes(app, db)
-  portingRoutes(app, db, { vault: cfg.vault, mail, origin: cfg.origin, recordingsDir: cfg.recordingsDir, reload })
-  tendlcRoutes(app, db, { mail, origin: cfg.origin }); numberShopRoutes(app, db, cfg.carrier ?? null, reload)
+  usageRoutes(app, db); reportRoutes(app, db); qualityRoutes(app, db, (t, id) => calls.resend(t, id)); reportScheduleRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, mail, cfg.origin, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: stopCompany, carrier: cfg.carrier ?? null })
+  e911Routes(app, db, reload, cfg.carrier ?? null); termsRoutes(app, db, reload); publicDocumentRoutes(app, db)
+  portingRoutes(app, db, { vault: cfg.vault, mail, origin: cfg.origin, recordingsDir: cfg.recordingsDir, reload, carrier: cfg.carrier ?? null })
+  tendlcRoutes(app, db, { mail, origin: cfg.origin, carrier: cfg.carrier ?? null }); numberShopRoutes(app, db, cfg.carrier ?? null, reload); carrierOrderRoutes(app, db)
+  // The hourly carrier work, run by main.ts (and by tests when they choose).
+  const follow = { recordingsDir: cfg.recordingsDir, reload, portMail: portingMail(db, mail, cfg.origin), tendlcMail: tendlcMail(db, mail, cfg.origin) }
+  app.decorate('carrierTick', () => carrierTick(db, cfg.carrier ?? null, follow))
   if (cfg.capture) captureRoutes(app, db, cfg.capture)
   leavingRoutes(app, db, { origin: cfg.origin, recordingsDir: cfg.recordingsDir, pay: cfg.pay ?? null, mail, reload, paused: stopCompany, hangUp: t => calls.endCompany(t) })
   planRoutes(app, db, cfg.pay ?? null, mail); billingRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail, reload }); signupRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail })

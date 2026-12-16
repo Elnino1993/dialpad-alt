@@ -6,7 +6,7 @@ import type { Esl } from '../src/esl.ts'
 import { hashPassword } from '../src/auth.ts'
 import { DEFAULT_TEXT, type Speak } from '../src/voice.ts'
 import { stripePayments, type Payments, type PlanRow, type StripeEvent, type SubscriptionNow } from '../src/billing/payments.ts'
-import { CarrierRefused, type Available, type Carrier } from '../src/carrier.ts'
+import { CarrierRefused, type AddressCheck, type Attachment, type Available, type CampaignOrder, type Carrier, type PortLine, type PortOrder, type Street } from '../src/carrier.ts'
 
 export const wait = (ms = 5) => new Promise<void>(r => setTimeout(r, ms))
 export async function until(fn: () => unknown, what = 'condition') { for (let i = 0; i < 400; i++) { if (await fn()) return; await wait() } throw new Error('timed out: ' + what) }
@@ -124,14 +124,33 @@ export class FakePayments implements Payments {
 }
 
 /** A carrier with numbers for sale in 305, as tests set them; one in the fictional 555 exchange, which is never offered. `failing`: the next purchase gets no clear answer;
- * `refusing`: the next one is refused; `onBuy` runs while the carrier sells, as when something changes meanwhile. */
+ * `refusing`: the next one is refused; `onBuy` runs while the carrier sells, as when something changes meanwhile.
+ * The rest as BulkVS's API would: `fail` makes the next call of that method unclear ('unclear') or refused ('refused'); every call is in `log`. */
 export class FakeCarrier implements Carrier {
-  stock: Available[] = [...Array.from({ length: 7 }, (_, i) => ({ e164: `+1305200019${i}`, city: 'Miami', state: 'FL' })), { e164: '+13055550199', city: 'Miami', state: 'FL' }]
+  stock: Available[] = [...Array.from({ length: 7 }, (_, i) => ({ e164: `+1305200019${i}`, city: 'Miami', state: 'FL', mrc: 0.05, nrc: 0 })), { e164: '+13055550199', city: 'Miami', state: 'FL', mrc: 0.05, nrc: 0 }, { e164: '+13052000180', city: 'Miami', state: 'FL', mrc: 0.05, nrc: 1 }]
   searched: string[] = []; bought: string[] = []; failing = false; refusing = false; onBuy?: (e164: string) => Promise<unknown>
+  log: [string, unknown][] = []; fail: Record<string, 'unclear' | 'refused'> = {}
+  /** What the carrier holds: 911 records by number, port orders and their lines, campaigns by TCR id, numbers it said it released, numbers it says are not portable, addresses it cannot find (by street). */
+  e911 = new Map<string, { name: string; address: string }>(); ports = new Map<string, { order: PortOrder; lines: PortLine[]; files: Attachment[] }>(); campaigns = new Map<string, boolean>(); released: string[] = []; notPortable = new Set<string>(); badStreets = new Set<string>()
+  private n = 0
+  private step(method: string, arg: unknown) { this.log.push([method, arg]); const f = this.fail[method]; delete this.fail[method]; if (f === 'refused') throw new CarrierRefused(`${method}: refused by the carrier`); if (f === 'unclear') throw new Error('socket hang up') }
   async searchNumbers(o: { areaCode: string; limit?: number }) { this.searched.push(o.areaCode); return this.stock.filter(n => n.e164.startsWith('+1' + o.areaCode)).slice(0, o.limit ?? 20) }
   async buyNumber(e164: string) {
     if (this.refusing) { this.refusing = false; throw new CarrierRefused('Telephone Number not available to Purchase') }
     if (this.failing) { this.failing = false; throw new Error('socket hang up') }
     await this.onBuy?.(e164); this.bought.push(e164); this.stock = this.stock.filter(n => n.e164 !== e164); return { ok: true as const }
   }
+  async releaseNumber(e164: string) { this.step('releaseNumber', e164); if (this.released.includes(e164)) return 'gone' as const; this.released.push(e164); return 'released' as const }
+  async validateAddress(a: Street): Promise<AddressCheck> { this.step('validateAddress', a); return this.badStreets.has(a.street) ? { valid: false, reason: 'INVALID ADDRESS' } : { valid: true, id: 'A' + [a.street, a.unit ?? '', a.city, a.state, a.zip].join('|') } }
+  async setE911(e164: string, name: string, id: string) { this.step('setE911', [e164, name, id]); this.e911.set(e164, { name, address: id }) }
+  async removeE911(e164: string) { this.step('removeE911', e164); this.e911.delete(e164) }
+  async portability(e164: string) { this.step('portability', e164); return { portable: !this.notPortable.has(e164) } }
+  /** Runs while the carrier takes a port order, as when something changes meanwhile. */
+  onPortIn?: () => Promise<unknown>
+  async portIn(order: PortOrder) { this.step('portIn', order); await this.onPortIn?.(); const id = 'P' + ++this.n; this.ports.set(id, { order, lines: order.numbers.map(e164 => ({ e164, status: 'SUBMITTED' })), files: [] }); return { orderId: id } }
+  async portAttach(orderId: string, _note: string, files: Attachment[]) { this.step('portAttach', orderId); this.ports.get(orderId)!.files.push(...files) }
+  async portStatus(orderId: string) { this.step('portStatus', orderId); return this.ports.get(orderId)?.lines ?? [] }
+  async registerCampaign(o: CampaignOrder) { this.step('registerCampaign', o); return { orderId: 'C' + ++this.n, status: 'PENDING', feeCents: 3600 } }
+  async campaignApproved(tcr: string) { this.step('campaignApproved', tcr); return this.campaigns.has(tcr) ? this.campaigns.get(tcr)! : null }
+  calls(method: string) { return this.log.filter(l => l[0] === method).map(l => l[1]) }
 }

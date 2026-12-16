@@ -5,6 +5,8 @@ import type { Mailer } from './mail.ts'
 import { PRODUCT, sendLater } from './notices.ts'
 import { operatorIs } from './owner.ts'
 import { normalize } from './rules.ts'
+import { CarrierRefused, type Carrier, type Street } from './carrier.ts'
+import { journal, ordersOf } from './carrierWork.ts'
 
 const STATUS: Record<string, string> = { draft: 'Draft', submitted: 'Sent', approved: 'Approved', rejected: 'Rejected' }
 export const USE_CASES: Record<string, string> = { customer_care: 'Customer care', account_notification: 'Account notifications', marketing: 'Marketing', mixed: 'Mixed', low_volume: 'Low volume' }
@@ -31,23 +33,25 @@ const staffBrand = (r: Row) => ({ ...brandShape(r), events: r.events })
 const staffCampaign = (r: Row) => ({ ...campaignShape(r), events: r.events })
 const OPEN = ['draft', 'rejected']
 
+/** To the company's owner and to whoever sent the form. After the answer; a failure is logged. */
+export const tendlcMail = (db: Db, mail: Mailer, origin: string) => (tenantId: string, campaignId: string | null) => sendLater('10DLC mail', async () => {
+  const found = await db.tenant(tenantId, async q => {
+    const r = (campaignId ? await q('select use_case label, status, reason from tendlc_campaigns where id = $1', [campaignId]) : await q('select legal_name label, status, reason from tendlc_brands'))[0]
+    if (!r) return null
+    const last = (await q('select note, by_user from tendlc_events where campaign_id is not distinct from $1 order by id desc limit 1', [campaignId]))[0], sender = (await q("select by_user from tendlc_events where campaign_id is not distinct from $1 and status = 'submitted' order by id desc limit 1", [campaignId]))[0]
+    return { r, note: last?.note as string | null, to: await q('select email, name from users where active and (owner or id = any($1))', [[sender?.by_user].filter(Boolean)]) }
+  })
+  if (!found) return; const { r, note } = found, what = campaignId ? `campaign "${USE_CASES[r.label] ?? r.label}"` : 'brand'
+  const says = r.status === 'approved' ? `The ${what} is approved.` : r.status === 'rejected' ? `The ${what} was rejected. The reason: ${r.reason}\nYou can change it and send it again.` : `We received your ${what} and will check it.`
+  for (const u of found.to) await mail.send(u.email, `Text messaging registration: ${what} ${STATUS[r.status].toLowerCase()}`, `Hi ${u.name},\n\n${says}${note ? `\n\nNote from us: ${note}` : ''}\n\nFollow it here:\n${origin}/app.html#/admin/tendlc\n\nYou get this mail because you are the owner of the company or sent this form.`).catch(e => console.error('10DLC mail:', e.message))
+})
+
 /** Registering to send business texts in the US (10DLC): the company's admins fill the brand and the campaigns and send them; staff of the service (owner, support) answer. Texting itself waits for the carrier; this only collects the data and tracks the status. */
-export function tendlcRoutes(root: FastifyInstance, db: Db, cfg: { mail: Mailer; origin: string }) {
+export function tendlcRoutes(root: FastifyInstance, db: Db, cfg: { mail: Mailer; origin: string; /** Null when BulkVS is not set up: staff send by hand. */ carrier?: Carrier | null }) {
   const me = (r: { user?: Person }) => r.user!
   const audit = (q: Query, u: Person, action: string, detail: object) => q('insert into audit_log (tenant_id, user_id, action, detail) values ($1,$2,$3,$4)', [u.tenantId, u.id, action, JSON.stringify(detail)])
 
-  /** To the company's owner and to whoever sent the form. After the answer; a failure is logged. */
-  const tell = (tenantId: string, campaignId: string | null) => sendLater('10DLC mail', async () => {
-    const found = await db.tenant(tenantId, async q => {
-      const r = (campaignId ? await q('select use_case label, status, reason from tendlc_campaigns where id = $1', [campaignId]) : await q('select legal_name label, status, reason from tendlc_brands'))[0]
-      if (!r) return null
-      const last = (await q('select note, by_user from tendlc_events where campaign_id is not distinct from $1 order by id desc limit 1', [campaignId]))[0], sender = (await q("select by_user from tendlc_events where campaign_id is not distinct from $1 and status = 'submitted' order by id desc limit 1", [campaignId]))[0]
-      return { r, note: last?.note as string | null, to: await q('select email, name from users where active and (owner or id = any($1))', [[sender?.by_user].filter(Boolean)]) }
-    })
-    if (!found) return; const { r, note } = found, what = campaignId ? `campaign "${USE_CASES[r.label] ?? r.label}"` : 'brand'
-    const says = r.status === 'approved' ? `The ${what} is approved.` : r.status === 'rejected' ? `The ${what} was rejected. The reason: ${r.reason}\nYou can change it and send it again.` : `We received your ${what} and will check it.`
-    for (const u of found.to) await cfg.mail.send(u.email, `Text messaging registration: ${what} ${STATUS[r.status].toLowerCase()}`, `Hi ${u.name},\n\n${says}${note ? `\n\nNote from us: ${note}` : ''}\n\nFollow it here:\n${cfg.origin}/app.html#/admin/tendlc\n\nYou get this mail because you are the owner of the company or sent this form.`).catch(e => console.error('10DLC mail:', e.message))
-  })
+  const tell = tendlcMail(db, cfg.mail, cfg.origin)
 
   // The company's side: admins only. The EIN is not secret, but only they and staff see it.
   root.register(async app => {
@@ -139,7 +143,25 @@ export function tendlcRoutes(root: FastifyInstance, db: Db, cfg: { mail: Mailer;
   })
   root.get<{ Params: { id: string } }>('/api/owner/tendlc/:id', { ...staff, schema: { params: idParams } }, async req => {
     const r = (await db.system('select desk_tendlc_company($1,$2) c', [me(req).id, req.params.id]))[0].c; if (!r) throw new Refused('Company not found.', 404)
-    return { tenantId: r.tenantId, company: r.company, brand: r.brand && staffBrand(r.brand), campaigns: (r.campaigns as Row[]).map(staffCampaign) }
+    return { tenantId: r.tenantId, company: r.company, brand: r.brand && staffBrand(r.brand), campaigns: (r.campaigns as Row[]).map(staffCampaign), carrierOn: !!cfg.carrier, orders: await ordersOf(db, me(req).id, r.tenantId, 'tendlc') }
+  })
+  // Staff send a campaign the company sent, with its brand, to BulkVS, which files both at The Campaign Registry. The order number and the fee are kept; once staff enter the campaign's
+  // id from BulkVS, the server asks every hour whether it is approved. The company's form stays 'Sent' until then.
+  const CARRIER: Record<string, [string, number]> = { missing: ['Campaign not found.', 404], closed: ['This company is closed. Nothing more can change.', 409], status: ['Only a campaign the company sent and nobody answered goes to the carrier.', 409], brand: ['The company has not sent its brand.', 409], open: ['This campaign is with the carrier already.', 409] }
+  root.post<{ Params: { id: string }; Body: { campaignId: string } }>('/api/owner/tendlc/:id/carrier', { ...staff, schema: { params: idParams, body: body(['campaignId'], { campaignId: uuid }) } }, async (req, reply) => {
+    const c = cfg.carrier; if (!c) return reply.code(503).send({ code: 'carrier-off', message: 'BulkVS is not set up on this server. Register the campaign by hand and set its status.' })
+    const by = me(req).id, s = (await db.system('select desk_carrier_start($1,$2,$3,$4) o', [by, 'tendlc', req.params.id, req.body.campaignId]))[0].o; if (s.outcome !== 'ok') throw new Refused(...CARRIER[s.outcome])
+    const b = s.brand as Row, k = s.item as Row, result = (state: string, x?: { orderId: string; feeCents: number | null; status: string }) => db.system('select desk_carrier_result($1,$2,$3,$4,$5,$6)', [by, s.order, state, x?.orderId ?? null, x?.feeCents ?? null, x?.status ?? null])
+    let placed
+    try {
+      placed = await c.registerCampaign({ reference: k.id, legalName: b.legal_name, entityType: b.entity_type, ein: b.ein, address: tidy(b.address) as unknown as Street, contactName: b.contact_name, contactPhone: b.contact_phone, contactEmail: b.contact_email, website: b.website,
+        description: k.description, optIn: k.opt_in, samples: k.sample_messages, help: k.help_message, optOutKeywords: k.opt_out_keywords })
+    } catch (e) {
+      if (e instanceof CarrierRefused) { await result('failed'); await journal(db, s.tenant, 'tendlc_carrier_refused', { campaign: k.id, error: (e as Error).message }); throw new Refused('BulkVS refused the registration. Its reason is in the journal.', 409) }
+      await result('unknown'); await journal(db, s.tenant, 'tendlc_carrier_unknown', { campaign: k.id, error: (e as Error).message })
+      return reply.code(502).send({ code: 'carrier', message: 'BulkVS did not answer clearly, so the registration may have been filed and paid. Look for it in BulkVS, then say here what you found.' })
+    }
+    await result('pending', placed); return { ok: true, orderId: placed.orderId }
   })
   const OUTCOME: Record<string, [string, number]> = { missing: ['Nothing sent to answer.', 404], sent: ['This form is not waiting for an answer.', 409], reason: ['Write why it was rejected.', 400], brand: ['Approve the brand first.', 409], closed: ['This company is closed. Nothing more can change.', 409] }
   root.post<{ Params: { id: string }; Body: { kind: 'brand' | 'campaign'; campaignId?: string; status: string; reason?: string; note?: string } }>('/api/owner/tendlc/:id/status', { ...staff, schema: { params: idParams, body: body(['kind', 'status'], { kind: { enum: ['brand', 'campaign'] }, campaignId: uuid, status: { enum: ['approved', 'rejected'] }, reason: str(500), note: str(1000) }) } }, async req => {
