@@ -3,7 +3,8 @@ import { createReadStream } from 'node:fs'
 import { mkdir, stat, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import type { FastifyInstance, FastifyReply } from 'fastify'
-import { same } from './auth.ts'
+import { COOKIE, same, sha256 } from './auth.ts'
+import { PlanLimit, requireCapacity } from './billing/caps.ts'
 import { contactName, type Person } from './crm.ts'
 import type { Db, Query, Row } from './db.ts'
 import type { Mailer } from './mail.ts'
@@ -32,6 +33,8 @@ interface Form { numbers?: string[]; carrier?: string; accountNumber?: string; p
 interface Address { street: string; unit: string; city: string; state: string; zip: string }
 /** A typed name matches when it is the same apart from case and spaces. */
 const sameName = (a: string, b: string) => { const n = (s: string) => s.trim().replace(/\s+/g, ' ').toLowerCase(); return !!n(a) && n(a) === n(b) }
+/** The address in one order of fields, trimmed, so the same address compares equal. */
+const tidy = (a: Record<string, string> = {}) => Object.fromEntries(['street', 'unit', 'city', 'state', 'zip'].map(k => [k, (a[k] ?? '').trim()]))
 const inside = (root: string, p: string) => { const f = path.resolve(root, p); return f.startsWith(path.resolve(root) + path.sep) ? f : null }
 const day = (d: string) => new Date(d + 'T12:00:00Z').toLocaleDateString('en-US', { timeZone: 'UTC', month: 'long', day: 'numeric', year: 'numeric' })
 
@@ -40,7 +43,7 @@ const shape = (r: Row) => ({ id: r.id, numbers: r.numbers, carrier: r.carrier, a
   billType: r.bill_type, hasBill: r.has_bill, hasPin: r.has_pin, status: r.status, focDate: r.foc_date, reason: r.reason, notes: r.notes, createdAt: r.created_at, updatedAt: r.updated_at })
 const COLS = `id, numbers, carrier, account_number, authorized_name, service_address, loa_name, loa_signed_at, loa_ip, bill_type, status, to_char(foc_date, 'YYYY-MM-DD') foc_date, reason, notes, created_at, updated_at, pin_encrypted is not null has_pin, bill_file is not null has_bill`
 
-export interface PortingConfig { vault: Vault; mail: Mailer; origin: string; recordingsDir: string }
+export interface PortingConfig { vault: Vault; mail: Mailer; origin: string; recordingsDir: string; /** Everyone in the company fetches fresh data. */ reload(tenantId: string): void }
 /** Moving numbers to us, both sides: the company's admins fill and send a request; staff of the service (owner, support) work the queue. Leaving: the account number and the port-out PIN. */
 export function portingRoutes(root: FastifyInstance, db: Db, cfg: PortingConfig) {
   const me = (r: { user?: Person }) => r.user!, folder = path.resolve(cfg.recordingsDir)
@@ -75,12 +78,15 @@ export function portingRoutes(root: FastifyInstance, db: Db, cfg: PortingConfig)
       const all = [...new Set(good as string[])].sort(), ours = (await q('select e164 from numbers where e164 = any($1)', [all])).map(n => n.e164 as string); if (ours.length) throw new Refused(`Already yours here: ${ours.map(contactName).join(', ')}`)
       return all
     }
-    /** Sets what the form sends. Anything but the notes takes the signature away, as the letter no longer says what was signed. */
-    const fill = async (q: Query, id: string, b: Form) => {
-      const sets: string[] = [], p: unknown[] = [id], put = (col: string, v: unknown) => { p.push(v); sets.push(`${col} = $${p.length}`) }
-      if (b.numbers) put('numbers', await numbers(q, b.numbers)); if (b.carrier !== undefined) put('carrier', b.carrier.trim()); if (b.accountNumber !== undefined) put('account_number', b.accountNumber.trim())
-      if (b.pin !== undefined) put('pin_encrypted', seal(b.pin)); if (b.authorizedName !== undefined) put('authorized_name', b.authorizedName.trim()); if (b.address) put('service_address', JSON.stringify(Object.fromEntries(Object.entries(b.address).map(([k, v]) => [k, v.trim()]))))
-      if (b.notes !== undefined) put('notes', b.notes.trim()); if (sets.some(s => !s.startsWith('notes'))) sets.push('loa_name = null, loa_signed_at = null, loa_ip = null')
+    /** Sets what the form sends, compared with the stored draft. A real change to anything but the notes takes the signature away, as the letter no longer says what was signed; the same values sent again keep it. */
+    const fill = async (q: Query, r: Row, b: Form) => {
+      const sets: string[] = [], p: unknown[] = [r.id], put = (col: string, v: unknown) => { p.push(v); sets.push(`${col} = $${p.length}`) }
+      const text = (col: string, v?: string) => { if (v !== undefined && v.trim() !== r[col]) put(col, v.trim()) }
+      if (b.numbers) { const n = await numbers(q, b.numbers); if (JSON.stringify(n) !== JSON.stringify(r.numbers)) put('numbers', n) }
+      text('carrier', b.carrier); text('account_number', b.accountNumber); text('authorized_name', b.authorizedName)
+      if (b.pin !== undefined && b.pin !== (r.pin_encrypted ? cfg.vault.open(r.pin_encrypted).toString() : '')) put('pin_encrypted', seal(b.pin))
+      if (b.address && JSON.stringify(tidy(b.address)) !== JSON.stringify(tidy(r.service_address))) put('service_address', JSON.stringify(tidy(b.address)))
+      const changed = sets.length; text('notes', b.notes); if (changed) sets.push('loa_name = null, loa_signed_at = null, loa_ip = null')
       if (sets.length) await q(`update port_requests set ${sets.join(', ')} where id = $1`, p)
     }
     const read = async (q: Query, id: string) => {
@@ -94,11 +100,11 @@ export function portingRoutes(root: FastifyInstance, db: Db, cfg: PortingConfig)
     app.get<{ Params: { id: string } }>('/api/admin/porting/:id', { schema: { params: idParams } }, async req => db.tenant(me(req).tenantId, q => read(q, req.params.id)))
     app.post<{ Body: Form }>('/api/admin/porting', { schema: { body: form } }, async req => {
       const u = me(req); return change(u, 'port_request_created', {}, async q => {
-        const id = (await q('insert into port_requests (tenant_id, created_by) values ($1,$2) returning id', [u.tenantId, u.id]))[0].id as string; await fill(q, id, req.body); await step(q, u, id, 'draft'); return { id }
+        const r = (await q('insert into port_requests (tenant_id, created_by) values ($1,$2) returning *', [u.tenantId, u.id]))[0], id = r.id as string; await fill(q, r, req.body); await step(q, u, id, 'draft'); return { id }
       })
     })
     app.patch<{ Params: { id: string }; Body: Form }>('/api/admin/porting/:id', { schema: { params: idParams, body: { ...form, minProperties: 1 } } }, async req => {
-      const u = me(req); return change(u, 'port_request_changed', { request: req.params.id }, async q => { await draft(q, req.params.id); await fill(q, req.params.id, req.body); return { ok: true } })
+      const u = me(req); return change(u, 'port_request_changed', { request: req.params.id }, async q => { await fill(q, await draft(q, req.params.id), req.body); return { ok: true } })
     })
     // The letter of authorisation: the authorised person's name typed again and a tick. The time and address it came from are kept.
     app.post<{ Params: { id: string }; Body: { name: string; agree: boolean } }>('/api/admin/porting/:id/sign', { schema: { params: idParams, body: body(['name', 'agree'], { name: str(120, 1), agree: { const: true } }) } }, async req => {
@@ -109,6 +115,12 @@ export function portingRoutes(root: FastifyInstance, db: Db, cfg: PortingConfig)
     })
     // The latest bill from the current carrier: the raw file as the body, at most 10 MB. Stored under a random name, never the one it had on the computer.
     app.register(async part => {
+      // Before the body is read: nobody but a signed-in admin makes the server take in 10 MB. The usual session check still runs after.
+      part.addHook('onRequest', async (req, reply) => {
+        const t = req.cookies[COOKIE], u = t && (await db.system('select role from session_lookup($1)', [sha256(t)]))[0]
+        if (!u) return reply.code(401).send({ code: 'signin', message: 'Sign in again.' })
+        if (u.role !== 'admin') return reply.code(403).send({ code: 'role', message: 'Only admins can move numbers.' })
+      })
       part.addContentTypeParser(Object.keys(KINDS), { parseAs: 'buffer', bodyLimit: BILL_MAX }, (_r, b, done) => done(null, b))
       part.setErrorHandler((e: Error & { code?: string }) => {
         if (e.code === 'FST_ERR_CTP_BODY_TOO_LARGE') throw new Refused('The file is larger than 10 MB.', 413)
@@ -122,7 +134,11 @@ export function portingRoutes(root: FastifyInstance, db: Db, cfg: PortingConfig)
         const rel = `porting/${u.tenantId}/${randomBytes(16).toString('hex')}.${ext}`, file = path.join(folder, rel)
         await mkdir(path.dirname(file), { recursive: true, mode: 0o700 }); await writeFile(file, req.body, { flag: 'wx', mode: 0o600 })
         // Checked again in the same transaction as the change; a request sent in between leaves the new file unused, so it goes.
-        try { return await change(u, 'port_bill_uploaded', { request: req.params.id, type }, async q => { await draft(q, req.params.id); await q('update port_requests set bill_file = $2, bill_type = $3 where id = $1', [req.params.id, rel, type]); return { ok: true } }) } catch (e) { await unlink(file).catch(() => {}); throw e }
+        let old: string | null
+        try { old = await change(u, 'port_bill_uploaded', { request: req.params.id, type }, async q => { const r = await draft(q, req.params.id); await q('update port_requests set bill_file = $2, bill_type = $3 where id = $1', [req.params.id, rel, type]); return r.bill_file as string | null }) } catch (e) { await unlink(file).catch(() => {}); throw e }
+        // The admin replaced their own upload: the earlier file goes.
+        const gone = old && inside(folder, old); if (gone) await unlink(gone).catch(e => console.error('old bill:', e.message))
+        return { ok: true }
       })
     })
     app.get<{ Params: { id: string } }>('/api/admin/porting/:id/bill', { schema: { params: idParams } }, async (req, reply) => {
@@ -172,13 +188,30 @@ export function portingRoutes(root: FastifyInstance, db: Db, cfg: PortingConfig)
     const r = (await db.system('select * from desk_port_bill($1,$2)', [me(req).id, req.params.id]))[0]; return sendBill(reply, r?.bill_file, r?.bill_type)
   })
   const OUTCOME: Record<string, [string, number]> = { missing: ['Request not found.', 404], final: ['This request is finished. Nothing more can change.', 409], date: ['Choose the date the numbers move.', 400], reason: ['Write why the request was rejected.', 400], same: ['Nothing new. Change the status or the date, or add a note.', 409] }
-  root.post<{ Params: { id: string }; Body: { status: string; focDate?: string; reason?: string; note?: string } }>('/api/owner/porting/:id/status', { ...staff, schema: { params: idParams, body: body(['status'], { status: { enum: ['sent', 'scheduled', 'done', 'rejected', 'cancelled'] }, focDate: { type: 'string', format: 'date' }, reason: str(500), note: str(1000) }) } }, async req => {
-    const b = req.body, o = (await db.system('select desk_port_status($1,$2,$3,$4,$5,$6) o', [me(req).id, req.params.id, b.status, b.focDate ?? null, b.reason ?? null, b.note ?? null]))[0].o
-    if (o.outcome !== 'ok') throw new Refused(...OUTCOME[o.outcome]); tell(o.tenant, req.params.id); return { ok: true }
+  // Done: the moved numbers join the company the way the operator Numbers action adds them, with the plan's limit. A number already somewhere is reported, never taken over.
+  root.post<{ Params: { id: string }; Body: { status: string; focDate?: string; reason?: string; note?: string; carrier?: 'bulkvs' | 'telnyx' } }>('/api/owner/porting/:id/status', { ...staff, schema: { params: idParams, body: body(['status'], { status: { enum: ['sent', 'scheduled', 'done', 'rejected', 'cancelled'] }, focDate: { type: 'string', format: 'date' }, reason: str(500), note: str(1000), carrier: { enum: ['bulkvs', 'telnyx'] } }) } }, async req => {
+    const b = req.body, by = me(req).id; if (b.status === 'done' && !b.carrier) throw new Refused('Choose the carrier the numbers arrived at.', 400)
+    const o = (await db.system('select desk_port_status($1,$2,$3,$4,$5,$6) o', [by, req.params.id, b.status, b.focDate ?? null, b.reason ?? null, b.note ?? null]))[0].o
+    if (o.outcome !== 'ok') throw new Refused(...OUTCOME[o.outcome])
+    const added: string[] = [], skipped: { number: string; why: string }[] = []
+    if (b.status === 'done') {
+      for (const n of o.numbers as string[]) {
+        try { await db.tenant(o.tenant, q => requireCapacity(q, 'numbers')); await db.system('select desk_number($1,$2,$3,$4,false)', [by, o.tenant, n, b.carrier]); added.push(n) } catch (e) {
+          const x = e as Error & { code?: string; constraint?: string }
+          if (x instanceof PlanLimit) skipped.push({ number: n, why: x.message })
+          else if (x.code === '23505') skipped.push({ number: n, why: (await db.tenant(o.tenant, q => q('select 1 from numbers where e164 = $1', [n]))).length ? 'Already this company’s number.' : 'Belongs to another company. Not moved over.' })
+          else throw e
+        }
+      }
+      if (added.length) cfg.reload(o.tenant)
+    }
+    tell(o.tenant, req.params.id); return { ok: true, added, skipped }
   })
-  // Another carrier asks to take a company's numbers and names an account number and PIN. Staff check them here; the PIN itself is never shown.
-  root.post<{ Body: { account: string; pin: string } }>('/api/owner/port-out', { ...staff, schema: { body: body(['account', 'pin'], { account: str(40, 1), pin: str(20, 1) }) } }, async req => {
-    const r = (await db.system('select * from desk_port_out($1,$2)', [me(req).id, req.body.account]))[0]; if (!r) throw new Refused('No company has this account number.', 404)
-    return { company: r.company, match: !!r.pin && same(cfg.vault.open(r.pin).toString(), req.body.pin.trim()) }
+  // Another carrier asks to take a company's numbers and names an account number and PIN. Staff check them here; the PIN itself is never shown. After 5 wrong PINs in an hour the company's numbers stay locked for the rest of it.
+  root.post<{ Body: { account: string; pin: string } }>('/api/owner/port-out', { ...staff, schema: { body: body(['account', 'pin'], { account: str(40, 1), pin: str(20, 1) }) } }, async (req, reply) => {
+    const by = me(req).id, r = (await db.system('select * from desk_port_out($1,$2)', [by, req.body.account]))[0]; if (!r) throw new Refused('No company has this account number.', 404)
+    if (r.locked) return reply.code(429).send({ code: 'wait', message: 'Five wrong PINs for this account within an hour. Try again later.' })
+    const match = !!r.pin && same(cfg.vault.open(r.pin).toString(), req.body.pin.trim()); await db.system('select desk_port_out_result($1,$2,$3)', [by, r.tenant_id, match])
+    return { company: r.company, match }
   })
 }

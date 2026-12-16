@@ -11,7 +11,7 @@ import { billingRoutes } from './billing/routes.ts'
 import { signupRoutes } from './billing/signup.ts'
 import { webhookRoutes } from './billing/webhook.ts'
 import { boardRoutes } from './board.ts'
-import { checkPassword, NOT_FOUND, same, sha256, SipLogins, token, turn } from './auth.ts'
+import { checkPassword, COOKIE, NOT_FOUND, same, sha256, SipLogins, token, turn } from './auth.ts'
 import { deviceRoutes } from './devices.ts'
 import { CallError, sipUser, type Calls, type CallView, type MonitorMode, type MonitorView } from './calls.ts'
 import { coachRoutes } from './coach.ts'
@@ -39,7 +39,7 @@ import { isOpen, type Hours } from './rules.ts'
 export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** Null when Stripe is not set up. */ pay?: Payments | null; mail?: Mailer; /** Where disputes are reported. */ operatorMail?: string; /** For tests. */ get?: typeof fetch; /** SIP capture for the operator; without it the routes are not there. */ capture?: Capture }
 declare module 'fastify' { interface FastifyRequest { user?: Person; totp?: boolean; mustEnroll?: boolean; session?: string } }
 
-const SESSION = 12 * 3600, COOKIE = '__Host-sy'
+const SESSION = 12 * 3600
 /** What a person can reach while the company requires a second step they have not set up yet. */
 const ENROLL = new Set(['/api/me', '/api/logout', '/api/phone-release', '/api/totp/begin', '/api/totp/confirm',
   // A call that is already running must still be possible to finish when the rule is switched on.
@@ -196,7 +196,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   const kick = (id: string) => { logins.revoke(sipUser(id)); drop(id) }
   adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick }, mail, cfg.origin); resetRoutes(app, db, mail, cfg.origin, kick)
   usageRoutes(app, db); reportRoutes(app, db); qualityRoutes(app, db, (t, id) => calls.resend(t, id)); reportScheduleRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, mail, cfg.origin, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: t => { for (const [id, u] of who) if (u.tenantId === t) { logins.revoke(sipUser(id)); drop(id) } } })
-  portingRoutes(app, db, { vault: cfg.vault, mail, origin: cfg.origin, recordingsDir: cfg.recordingsDir })
+  portingRoutes(app, db, { vault: cfg.vault, mail, origin: cfg.origin, recordingsDir: cfg.recordingsDir, reload })
   if (cfg.capture) captureRoutes(app, db, cfg.capture)
   planRoutes(app, db, cfg.pay ?? null, mail); billingRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail, reload }); signupRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail })
   // Its own scope: the signature is checked over the exact bytes Stripe sent, so JSON stays unparsed here.

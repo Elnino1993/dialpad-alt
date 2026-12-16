@@ -106,14 +106,15 @@ export function PortingQueue({ seg }: { seg: ReactNode }) {
 }
 
 function QueueItem({ id, onClose }: { id: string; onClose: () => void }) {
-  const [r, setR] = useState<PortRequest & { company: string }>(), [pin, setPin] = useState<string | null>(), [err, setErr] = useState(''), [busy, setBusy] = useState(false), [next, setNext] = useState({ status: 'sent', focDate: '', reason: '', note: '' })
+  const [r, setR] = useState<PortRequest & { company: string }>(), [pin, setPin] = useState<string | null>(), [err, setErr] = useState(''), [busy, setBusy] = useState(false), [next, setNext] = useState({ status: 'sent', focDate: '', reason: '', note: '', carrier: 'bulkvs' }), [moved, setMoved] = useState<{ added: string[]; skipped: { number: string; why: string }[] }>()
   const load = useCallback(() => api<NonNullable<typeof r>>('/owner/porting/' + id).then(x => { setR(x); setNext(n => ({ ...n, status: x.status === 'submitted' ? 'sent' : x.status === 'sent' ? 'scheduled' : x.status === 'scheduled' ? 'done' : n.status, focDate: x.focDate ?? '' })) }).catch(e => setErr(e.message)), [id]); useEffect(() => { void load() }, [load])
-  const change = async () => { setBusy(true); setErr(''); try { await api(`/owner/porting/${id}/status`, { status: next.status, ...(next.focDate ? { focDate: next.focDate } : {}), ...(next.status === 'rejected' ? { reason: next.reason } : {}), ...(next.note.trim() ? { note: next.note } : {}) }); toast('Status changed. The company got a mail.'); setNext(n => ({ ...n, note: '', reason: '' })); await load() } catch (e) { setErr((e as Error).message) } finally { setBusy(false) } }
+  const change = async () => { setBusy(true); setErr(''); try { const x = await api<{ added: string[]; skipped: { number: string; why: string }[] }>(`/owner/porting/${id}/status`, { status: next.status, ...(next.focDate ? { focDate: next.focDate } : {}), ...(next.status === 'rejected' ? { reason: next.reason } : {}), ...(next.status === 'done' ? { carrier: next.carrier } : {}), ...(next.note.trim() ? { note: next.note } : {}) }); if (next.status === 'done') setMoved(x); toast('Status changed. The company got a mail.'); setNext(n => ({ ...n, note: '', reason: '' })); await load() } catch (e) { setErr((e as Error).message) } finally { setBusy(false) } }
   const showPin = async () => { try { setPin((await api<{ pin: string | null }>(`/owner/porting/${id}/pin`, {})).pin ?? '') } catch (e) { setErr((e as Error).message) } }
   const final = r && ['done', 'rejected', 'cancelled'].includes(r.status)
   return <Dialog side title={r ? `${r.company}: ${numbersText(r.numbers)}` : 'Request'} onClose={onClose}>
     {r && <>
       <p>{status(r.status)}{r.focDate ? ` Date: ${date(r.focDate)}.` : ''}{r.reason ? ` ${r.reason}` : ''}</p>
+      {moved && <div role="status" className="stack"><p>{moved.added.length ? `Added to the company: ${numbersText(moved.added)}.` : 'No number was added.'}</p>{moved.skipped.map(s => <p key={s.number} style={{ color: 'var(--bad)' }}>{fmtPhone(s.number)}: {s.why}</p>)}</div>}
       <dl className="stack">
         <div><dt className="dim">Numbers</dt><dd>{numbersText(r.numbers)}</dd></div><div><dt className="dim">Current carrier</dt><dd>{r.carrier}, account {r.accountNumber}</dd></div>
         <div><dt className="dim">PIN</dt><dd>{!r.hasPin ? 'None given' : pin === undefined ? <Btn onClick={() => void showPin()}>Show PIN</Btn> : <code>{pin}</code>}{r.hasPin && pin === undefined && <small> Showing it is written to both journals.</small>}</dd></div>
@@ -124,6 +125,7 @@ function QueueItem({ id, onClose }: { id: string; onClose: () => void }) {
       {!final && <section className="stack"><h3>Change the status</h3>
         <Field label="Status"><select value={next.status} onChange={e => setNext({ ...next, status: e.target.value })}><option value="sent">Sent to the carrier</option><option value="scheduled">Date set</option><option value="done">Done</option><option value="rejected">Rejected</option><option value="cancelled">Cancelled</option></select></Field>
         {['scheduled', 'done'].includes(next.status) && <Field label="Date the numbers move (FOC)"><input type="date" value={next.focDate} onChange={e => setNext({ ...next, focDate: e.target.value })} /></Field>}
+        {next.status === 'done' && <Field label="Carrier the numbers arrived at" hint="The numbers are added to the company, within its plan. A number that is already somewhere is listed, not moved."><select value={next.carrier} onChange={e => setNext({ ...next, carrier: e.target.value })}><option value="bulkvs">BulkVS</option><option value="telnyx">Telnyx</option></select></Field>}
         {next.status === 'rejected' && <Field label="Reason, the company sees it"><input maxLength={500} value={next.reason} onChange={e => setNext({ ...next, reason: e.target.value })} /></Field>}
         <Field label="Note, the company sees it in the mail and the history"><textarea rows={2} maxLength={1000} value={next.note} onChange={e => setNext({ ...next, note: e.target.value })} /></Field>
         <div><Btn kind="primary" disabled={busy} onClick={() => void change()}>Save and mail the company</Btn></div></section>}

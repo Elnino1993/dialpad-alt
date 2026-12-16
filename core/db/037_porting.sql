@@ -39,7 +39,13 @@ grant select on port_events to switchyard_app;
 grant insert (tenant_id, request_id, status, note, by_user) on port_events to switchyard_app;
 
 -- Leaving: the number the company gives its next carrier, made once, and the PIN the owner sets for that, sealed.
-alter table tenants add column account_number text not null default 'SY' || lpad(floor(random() * 100000000)::bigint::text, 8, '0'), add column portout_pin text;
+-- From a sequence, so two companies never get the same one and a sign-up never fails on it; multiplied by a number that shares no factor with 10^8, so the numbers do not count up visibly.
+create sequence tenant_account_seq;
+create function tenant_account_number() returns text language sql security definer set search_path = public, pg_temp as
+  $$ select 'SY' || lpad(((nextval('tenant_account_seq') * 48271) % 100000000)::text, 8, '0') $$;
+revoke all on function tenant_account_number from public;
+grant execute on function tenant_account_number to switchyard_app;
+alter table tenants add column account_number text not null default tenant_account_number(), add column portout_pin text;
 alter table tenants add constraint tenants_account_number unique (account_number);
 grant update (portout_pin) on tenants to switchyard_app;
 
@@ -87,13 +93,18 @@ create function desk_port_status(p_by uuid, p_id uuid, p_status text, p_foc date
   update port_requests set status = p_status, foc_date = coalesce(p_foc, foc_date), reason = case when p_status = 'rejected' then trim(p_reason) else reason end where id = p_id;
   insert into port_events (tenant_id, request_id, status, note, by_user, by_operator) values (r.tenant_id, r.id, p_status, nullif(trim(p_note), ''), p_by, true);
   perform desk_log(p_by, r.tenant_id, 'port_status_changed', jsonb_strip_nulls(jsonb_build_object('request', r.id, 'status', p_status, 'was', r.status, 'focDate', p_foc, 'reason', case when p_status = 'rejected' then trim(p_reason) end)));
-  return jsonb_build_object('outcome', 'ok', 'tenant', r.tenant_id, 'was', r.status); end $$;
+  return jsonb_build_object('outcome', 'ok', 'tenant', r.tenant_id, 'was', r.status, 'numbers', r.numbers); end $$;
 
--- Another carrier asks to take a company's numbers: staff check the account number and get the sealed PIN to compare. Written to both journals.
-create function desk_port_out(p_by uuid, p_account text) returns table (tenant_id uuid, company text, pin text) language plpgsql security definer set search_path = public, pg_temp as $$ declare t tenants; begin
+-- Another carrier asks to take a company's numbers: staff check the account number and get the sealed PIN to compare; desk_port_out_result then writes whether it matched to both journals.
+-- After 5 wrong PINs for one company within an hour no PIN is handed out (locked), and that refusal is written too.
+create function desk_port_out(p_by uuid, p_account text) returns table (tenant_id uuid, company text, pin text, locked boolean) language plpgsql security definer set search_path = public, pg_temp as $$ declare t tenants; begin
   perform desk_check_role(p_by, '{owner,support}');
   select * into t from tenants where upper(account_number) = upper(trim(p_account)); if not found then return; end if;
-  perform desk_log(p_by, t.id, 'port_out_checked', '{}'); return query select t.id, t.name, t.portout_pin; end $$;
+  if (select count(*) from audit_log a where a.tenant_id = t.id and a.action = 'port_out_checked' and a.detail->>'match' = 'false' and a.at > now() - interval '1 hour') >= 5 then
+    perform desk_log(p_by, t.id, 'port_out_locked', '{}'); return query select t.id, t.name, null::text, true; return; end if;
+  return query select t.id, t.name, t.portout_pin, false; end $$;
+create function desk_port_out_result(p_by uuid, p_tenant uuid, p_match boolean) returns void language plpgsql security definer set search_path = public, pg_temp as $$ begin
+  perform desk_check_role(p_by, '{owner,support}'); perform desk_log(p_by, p_tenant, 'port_out_checked', jsonb_build_object('match', p_match)); end $$;
 
-revoke all on function port_requests_guard, desk_ports, desk_port, desk_port_pin, desk_port_bill, desk_port_status, desk_port_out from public;
-grant execute on function desk_ports, desk_port, desk_port_pin, desk_port_bill, desk_port_status, desk_port_out to switchyard_app;
+revoke all on function port_requests_guard, desk_ports, desk_port, desk_port_pin, desk_port_bill, desk_port_status, desk_port_out, desk_port_out_result from public;
+grant execute on function desk_ports, desk_port, desk_port_pin, desk_port_bill, desk_port_status, desk_port_out, desk_port_out_result to switchyard_app;
