@@ -55,6 +55,8 @@ export class FakeEsl extends EventEmitter implements Esl {
   streams = new Map<string, { url: string; paused: boolean }>()
   /** While set, a stream start waits for it before FreeSWITCH answers, as when the module is slow to connect. */
   startGate?: Promise<unknown>
+  /** FreeSWITCH without mod_audio_stream loaded. */
+  noStream = false
   fire(name: string, uuid: string, extra: Record<string, string> = {}) { this.emit('event', { 'Event-Name': name, 'Unique-ID': uuid, ...(name === 'CHANNEL_HANGUP_COMPLETE' ? this.vars.get(uuid) : {}), ...extra }) }
   async api(cmd: string): Promise<string> {
     this.sent.push(cmd); const [name, uuid, a, b] = cmd.split(' ')
@@ -65,6 +67,7 @@ export class FakeEsl extends EventEmitter implements Esl {
     if (name === 'conference') { if (a !== 'json_list') return '+OK Member muted'; const members = [...this.apps].filter(([u, app]) => app === `conference:${uuid}@sy` && this.up.has(u)).map(([u], i) => ({ id: i + 1, uuid: u })); return JSON.stringify([{ conference_name: uuid, members }]) }
     if (name === 'uuid_kill') { this.streams.delete(uuid); const p = this.pending.get(uuid); if (p) { this.pending.delete(uuid); p.ok('-ERR ' + a) } if (this.up.delete(uuid)) setImmediate(() => this.fire('CHANNEL_HANGUP_COMPLETE', uuid, { 'Hangup-Cause': a })); return '+OK' }
     if (!this.up.has(uuid)) return '-ERR No such channel!'
+    if (name === 'uuid_audio_stream' && this.noStream) return '-ERR Command not found!'
     if (name === 'uuid_audio_stream') { const s = this.streams.get(uuid); if (a === 'start') { if (s) return '-ERR'; await this.startGate; this.streams.set(uuid, { url: b, paused: false }) } else if (!s) return '-ERR'; else if (a === 'stop') this.streams.delete(uuid); else s.paused = a === 'pause'; return '+OK Success' }
     if (name === 'uuid_bridge' && this.up.has(a) && !this.failBridge) this.pairs.set(uuid, a)
     if (name === 'uuid_park') { const other = this.pairs.get(uuid); this.pairs.delete(uuid); if (other && this.up.delete(other)) this.fire('CHANNEL_HANGUP_COMPLETE', other, { 'Hangup-Cause': 'NORMAL_CLEARING' }) } // at once, like the real thing

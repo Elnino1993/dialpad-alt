@@ -80,7 +80,8 @@ if ! built fs "$FS_MARK"; then
   ./bootstrap.sh -j; ./configure --quiet --prefix=/opt/freeswitch; make -j"$JOBS" -s; make -s install; echo "$FS_MARK" > /opt/freeswitch/.built-fs
 fi
 # Live text: sends each recorded call's audio to the call service on this machine. Built against the FreeSWITCH above, as its README says.
-if ! built audio_stream "$AUDIO_STREAM_REV $FS_MARK"; then
+# Only where LIVE_TEXT=1 asks for it: a failed build stops the script there, and nowhere else is it built or loaded.
+if [ "${LIVE_TEXT:-}" = 1 ] && ! built audio_stream "$AUDIO_STREAM_REV $FS_MARK"; then
   say "Building mod_audio_stream"; fetch mod_audio_stream https://github.com/amigniter/mod_audio_stream.git "$AUDIO_STREAM_REV"
   git submodule update -q --init libs/libwsc; [ "$(git -C libs/libwsc rev-parse HEAD)" = "$LIBWSC_REV" ] || die "Unexpected source for libwsc"
   rm -rf build; mkdir build; cd build; PKG_CONFIG_PATH=/opt/freeswitch/lib/pkgconfig cmake -DCMAKE_BUILD_TYPE=Release .. >/dev/null; make -j"$JOBS" -s; make -s install
@@ -128,6 +129,7 @@ else sudo -u postgres psql -d switchyard -qc "alter table tenants alter transcri
 say "Configuration"
 install -d -o root -g switchyard -m 0750 /etc/freeswitch
 cp -r "$REPO/deploy/freeswitch/." /etc/freeswitch/
+if [ -n "$LIVE" ]; then sed -i 's|</modules>|  <load module="mod_audio_stream"/>\n</modules>|' /etc/freeswitch/autoload_configs/modules.conf.xml; fi
 { echo '<include>'; for p in "domain_name=$DOMAIN" "public_ip=$PUBLIC_IP" "esl_password=$ESL_PASSWORD" "directory_secret=$DIRECTORY_SECRET" "bulkvs_proxy=$BULKVS_PROXY" "bulkvs_user=$BULKVS_USER" "bulkvs_password=$BULKVS_PASSWORD" "fallback_number=$FALLBACK_NUMBER" "sounds=$SOUNDS_DIR" "recordings=$RECORDINGS_DIR" "phone_certs=/etc/freeswitch/tls"; do echo "  <X-PRE-PROCESS cmd=\"set\" data=\"$p\"/>"; done; echo '</include>'; } > /etc/freeswitch/secrets.xml
 { echo '<configuration name="acl.conf"><network-lists><list name="carriers" default="deny">'; for a in $BULKVS_IPS; do [[ $a == */* ]] || a=$a/32; echo "  <node type=\"allow\" cidr=\"$a\"/>"; done; echo '</list></network-lists></configuration>'; } > /etc/freeswitch/autoload_configs/acl.conf.xml
 chown -R root:switchyard /etc/freeswitch; chmod -R u=rwX,g=rX,o= /etc/freeswitch

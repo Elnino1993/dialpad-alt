@@ -108,9 +108,11 @@ export class Calls extends EventEmitter {
   // ---------- live text: it hears a call only while the call is recorded
   private async streamStart(c: Live) {
     const url = await this.audio?.open(c.tenantId, c.id); if (!url) return
-    if (c.over || !c.recording || c.liveOff) return this.audio!.end(c.id)
+    // A recording paused meanwhile only pauses the stream: it starts paused and resumes with the recording.
+    if (c.over || c.liveOff) return this.audio!.end(c.id)
     if (c.streamPaused) this.audio!.pause(c.id, true)
-    if (!(await this.quiet(`uuid_audio_stream ${c.customerUuid} start ${url} stereo 16k`)).startsWith('+OK')) return this.audio!.end(c.id)
+    const r = await this.quiet(`uuid_audio_stream ${c.customerUuid} start ${url} stereo 16k`)
+    if (!r.startsWith('+OK')) { console.error('live text: the stream did not start, is mod_audio_stream loaded?', r.trim()); return this.audio!.end(c.id) } // the call goes on without it
     c.stream = true
     if (c.over || c.liveOff) await this.streamStop(c); else if (c.streamPaused) await this.quiet(`uuid_audio_stream ${c.customerUuid} pause`) // paused or put on hold while it started
   }
