@@ -8,6 +8,7 @@ import { createFromCheckout } from './signup.ts'
 
 /** A paused subscription is a trial that ended without a card; incomplete, a first payment that did not go through: both overdue, so access ends on the usual clock. */
 const STATES: Record<string, string> = { trialing: 'trial', active: 'active', past_due: 'past_due', unpaid: 'past_due', paused: 'past_due', incomplete: 'past_due', canceled: 'cancelled', incomplete_expired: 'cancelled' }
+const INVOICE_STATES = ['draft', 'open', 'paid', 'uncollectible', 'void']
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const idOf = (x: string | { id: string } | null | undefined) => x == null ? null : typeof x === 'string' ? x : x.id
 const at = (secs: number) => new Date(secs * 1000)
@@ -108,13 +109,23 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
     await db.system('select billing_plan_due($1)', [t.tenant])
   }
 
+  /** Every invoice event keeps the invoice as Stripe shows it. A redelivery, or an event that comes after a newer one, changes nothing. */
+  async function record(e: Stripe.Event, i: Stripe.Invoice, t?: Found) {
+    t ??= await findInvoice(e, i); if (!t || !i.id || !INVOICE_STATES.includes(i.status as string)) return
+    const when = (secs: number | null | undefined) => secs ? at(secs) : null
+    await db.system('select billing_invoice($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)', [t.tenant, at(e.created), i.id, i.number, i.total ?? i.amount_due ?? 0, i.amount_paid ?? 0, i.status, when(i.period_start), when(i.period_end), i.hosted_invoice_url ?? null, when(i.due_date),
+      i.status === 'paid' ? when(i.status_transitions?.paid_at) ?? at(e.created) : null, when(i.created)])
+  }
+
   async function paid(e: Stripe.Event, i: Stripe.Invoice) {
     const t = await findInvoice(e, i); if (!t) return
+    await record(e, i, t)
     await db.system('select billing_paid($1,$2,$3)', [t.tenant, at(e.created), i.amount_paid ?? 0]); await db.system('select billing_last_paid($1,$2,$3,$4)', [t.tenant, at(e.created), i.id, i.amount_paid ?? 0])
   }
 
   async function failed(e: Stripe.Event, i: Stripe.Invoice) {
-    const t = await findInvoice(e, i); if (!t || !(await db.system('select billing_failed($1,$2,$3) ok', [t.tenant, at(e.created), i.id]))[0].ok) return
+    const t = await findInvoice(e, i); if (t) await record(e, i, t)
+    if (!t || !(await db.system('select billing_failed($1,$2,$3) ok', [t.tenant, at(e.created), i.id]))[0].ok) return
     tell(t.owner_email, 'Your Switchyard payment did not go through', 'We could not charge your card for Switchyard. Stripe will try again over the next days.\n\nOpen Switchyard, go to Billing and update your card. If payment still fails, outgoing calls stop 7 days after the last try. Incoming calls keep working.')
   }
 
@@ -130,7 +141,8 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
     switch (e.type) {
       case 'checkout.session.completed': return checkout(e, o)
       case 'customer.subscription.created': case 'customer.subscription.updated': case 'customer.subscription.deleted': return subscriptionChanged(e, o)
-      case 'invoice.created': return bill(e, o)
+      case 'invoice.created': await record(e, o); return bill(e, o)
+      case 'invoice.finalized': case 'invoice.voided': return record(e, o)
       case 'invoice.paid': return paid(e, o)
       case 'invoice.payment_failed': return failed(e, o)
       case 'charge.dispute.created': return dispute(e, o)

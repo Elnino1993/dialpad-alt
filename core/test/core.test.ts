@@ -848,6 +848,57 @@ test('operator staff: support never touches money or plans, billing never SIP ca
   await t.admin("insert into audit_log (tenant_id, action, detail) values (null, 'staff_added', $1)", [JSON.stringify({ email: 'eve@example.com', role: 'owner', by: 'service operator', operator: 'cli' })]); assert.equal((await sup.get('/api/owner/journal')).json()[0].operator, 'Server command', 'as cli.ts operator writes it')
   await t.admin("delete from audit_log where action like 'staff_%' or action like 'sip_capture%' or (detail->>'by' = 'service operator' and tenant_id = $1)", [other.id]); await t.admin('delete from billing_requests'); await t.admin('delete from user_totp'); await t.admin('update users set operator_role = null'); await app.close(); await rm(dir, { recursive: true })
 })
+test('money: Stripe invoices are kept once and in order, the owner sees revenue, owed, costs and margin, support is refused', async () => {
+  const pay = new FakePayments(), app = build(t.db, calls, new SipLogins('phone.test'), { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k'), pay, mail: new MemoryMailer() })
+  const stripe = new Stripe('sk_test_offline'), sec = (iso: string) => Math.floor(new Date(iso).getTime() / 1000), T = Math.floor(Date.now() / 1000), DAY = 86400
+  const deliver = (body: string) => app.inject({ method: 'POST', url: '/stripe/webhook', payload: body, headers: { 'content-type': 'application/json', 'stripe-signature': stripe.webhooks.generateTestHeaderString({ payload: body, secret: pay.webhookSecret }) } })
+  let n = 0; const event = (type: string, object: object, o: { id?: string; created?: number } = {}) => JSON.stringify({ id: o.id ?? `evt_m${++n}`, object: 'event', type, created: o.created ?? T, data: { object } })
+  const inv = (id: string, o: object = {}) => ({ id, object: 'invoice', number: 'NR-' + id, status: 'open', billing_reason: 'manual', customer: 'cus_a', parent: { type: 'subscription_details', subscription_details: { subscription: 'sub_a' } }, period_start: sec('2024-03-01T00:00:00Z'), period_end: sec('2024-04-01T00:00:00Z'), total: 2600, amount_paid: 0, hosted_invoice_url: `https://invoice.example/${id}`, created: sec('2024-03-01T00:00:00Z'), ...o })
+  const send = async (type: string, object: object, o: { id?: string; created?: number } = {}) => assert.equal((await deliver(event(type, object, o))).statusCode, 200)
+  const rows = (id: string) => t.admin('select * from billing_invoices where stripe_id = $1', [id])
+  const [plan] = await t.admin("insert into plans (name, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, stripe_product, stripe_seat_price, stripe_number_price) values ('Crew', 2000, 1000, 2, 500, 'prod_c', 'price_seat_c', 'price_num_c') returning *")
+  await t.admin("update tenants set plan_id = $2, stripe_customer = 'cus_a', stripe_subscription = 'sub_a', sub_seat_price = 'price_seat_c', sub_number_price = 'price_num_c', billing_state = 'active', terms = null where id = $1", [co.id, plan.id])
+  await t.admin("update tenants set stripe_customer = 'cus_b' where id = $1", [other.id])
+  const mine: string[] = []
+  try {
+    // One row per invoice: a redelivery, or an older event arriving late, changes nothing.
+    const paid = event('invoice.paid', inv('in_m1', { status: 'paid', amount_paid: 2600, status_transitions: { paid_at: sec('2024-03-10T12:00:00Z') } }), { created: T - 100 })
+    await deliver(paid); await deliver(paid); const [one, ...none] = await rows('in_m1'); assert.equal(none.length, 0); assert.deepEqual([one.status, one.amount_cents, one.paid_cents, one.number, one.hosted_url, new Date(one.paid_at).toISOString()], ['paid', 2600, 2600, 'NR-in_m1', 'https://invoice.example/in_m1', '2024-03-10T12:00:00.000Z'])
+    await send('invoice.created', inv('in_m1', { status: 'draft' }), { created: T - 300 }); await send('invoice.finalized', inv('in_m1'), { created: T - 200 })
+    assert.deepEqual((await rows('in_m1')).map(r => [r.status, r.paid_cents]), [['paid', 2600]], 'events older than the payment come late and change nothing')
+    await send('invoice.created', inv('in_m2', { status: 'draft', total: 1000 }), { created: T - 90 }); assert.equal((await rows('in_m2'))[0].status, 'draft'); await send('invoice.finalized', inv('in_m2', { total: 1000 }), { created: T - 80 }); assert.equal((await rows('in_m2'))[0].status, 'open')
+    await send('invoice.payment_failed', inv('in_m2', { total: 1000, due_date: sec('2024-03-05T00:00:00Z') }), { created: T - 70 }); assert.deepEqual([(await rows('in_m2'))[0].status, new Date((await rows('in_m2'))[0].due_at).toISOString()], ['open', '2024-03-05T00:00:00.000Z'])
+    await send('invoice.voided', inv('in_m3', { status: 'void' }), { created: T - 60 }); assert.equal((await rows('in_m3'))[0].status, 'void')
+    await send('invoice.paid', inv('in_m0', { status: 'paid', amount_paid: 2000, total: 2000, created: sec('2024-02-01T00:00:00Z'), status_transitions: { paid_at: sec('2024-02-12T12:00:00Z') } }), { created: T - 50 })
+    // Company B has no subscription here: found by its customer. It owes 700, due three days ago, and no payment has failed.
+    await send('invoice.finalized', inv('in_b1', { customer: 'cus_b', parent: null, total: 700, due_date: T - 3 * DAY, created: T - 4 * DAY }), { created: T - 40 })
+    await send('invoice.paid', inv('in_x', { customer: 'cus_nobody', parent: null }), { created: T - 30 }); assert.equal((await rows('in_x')).length, 0, 'not ours: not kept')
+    assert.equal((await t.admin("select count(*)::int n from billing_invoices where stripe_id like 'in_m%' or stripe_id = 'in_b1'"))[0].n, 5)
+    await t.admin("update tenants set failed_at = now() - interval '5 days' where id = $1", [co.id]) // a payment failed five days ago (the later payment events above cleared it)
+    // Costs of company A in March 2024: two calls and a summary.
+    for (const c of [1.25, 0.75]) mine.push((await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, status, user_id, started_at, answered_at, ended_at, cost_estimate) values ($1,'out',$2,$3,'bulkvs','answered',$4,'2024-03-12T10:00:00Z','2024-03-12T10:00:00Z','2024-03-12T10:02:00Z',$5) returning id", [co.id, CUSTOMER, LINE, co.users[0], c]))[0].id)
+    await t.admin("insert into recordings (call_id, tenant_id, kind, path) values ($1,$2,'call','x.wav')", [mine[0], co.id]); await t.admin("insert into transcripts (call_id, tenant_id, status) values ($1,$2,'done') on conflict (call_id) do update set status = 'done'", [mine[0], co.id]); await t.admin("insert into insights (call_id, tenant_id, status, claimed_at, cost) values ($1,$2,'done','2024-03-12T11:00:00Z',0.5)", [mine[0], co.id])
+
+    await t.admin("update users set operator_role = case email when 'ann@example.com' then 'owner' when 'bob@example.com' then 'support' else 'billing' end where email in ('ann@example.com','bob@example.com','eve@example.com')"); await role('ann', 'admin')
+    const own = await client(app, 'ann@example.com'), sup = await client(app, 'bob@example.com'), bil = await client(app, 'eve@example.com')
+    await t.admin("insert into user_totp (user_id, secret, confirmed) select id, 'x', true from users where email in ('ann@example.com','bob@example.com','eve@example.com') on conflict (user_id) do update set confirmed = true")
+    assert.equal((await sup.get('/api/owner/money')).statusCode, 403, 'support does not see money')
+    await assert.rejects(t.db.system('select desk_money($1,$2,$3)', [co.users[1], '2024-03-01', '2024-04-01']), /not for this operator role/, 'nor through the database')
+    await assert.rejects(t.db.tenant(co.id, q => q('select * from billing_invoices')), /permission denied/, 'companies cannot read invoices')
+    const q = '/api/owner/money?from=2024-03-01&to=2024-04-01', r = await bil.get(q); assert.equal(r.statusCode, 200, r.body); const m = r.json(), a = m.companies.find((c: any) => c.id === co.id), b = m.companies.find((c: any) => c.id === other.id)
+    assert.deepEqual(m.months, [{ month: '2024-02', cents: 2000 }, { month: '2024-03', cents: 2600 }], 'revenue by month of payment')
+    assert.deepEqual([a.plan, a.paidCents, a.owedCents, a.overdueDays, a.carrierCost, a.aiCost, a.margin], ['Crew', 2600, 1000, 5, 2, 0.5, 23.5], 'paid, owed, days since the failure, costs; margin = paid - costs in dollars')
+    assert.deepEqual([b.paidCents, b.owedCents, b.overdueDays, b.margin, a.subscribed, b.subscribed], [0, 700, 3, 0, true, false], 'no failure: counted from the due date')
+    const [people, numbers] = [(await t.admin('select count(*)::int n from users where tenant_id = $1 and active', [co.id]))[0].n, (await t.admin('select count(*)::int n from numbers where tenant_id = $1 and active', [co.id]))[0].n]
+    assert.equal(a.expectedCents, 2000 * people + 500 * numbers); assert.equal(b.expectedCents, 0); assert.equal(m.expectedCents, a.expectedCents); assert.deepEqual([m.paidCents, m.owedCents], [2600, 1700])
+    assert.deepEqual(m.invoices.map((i: any) => i.id).sort(), ['in_b1', 'in_m1', 'in_m2', 'in_m3'], 'created in the period, or still open'); assert.equal(m.invoices.find((i: any) => i.id === 'in_m1').url, 'https://invoice.example/in_m1')
+    assert.equal((await own.get(q)).statusCode, 200); assert.equal((await bil.get('/api/owner/money?from=2024-04-01&to=2024-03-01')).statusCode, 400)
+  } finally {
+    await t.admin('delete from insights where call_id = any($1)', [mine]); await t.admin('delete from transcripts where call_id = any($1)', [mine]); await t.admin('delete from recordings where call_id = any($1)', [mine]); await t.admin('delete from calls where id = any($1)', [mine]); await t.admin('delete from billing_invoices'); await t.admin('delete from billing_events')
+    await t.admin('update tenants set plan_id = null, stripe_customer = null, stripe_subscription = null, sub_seat_price = null, sub_number_price = null, billing_state = \'none\', failed_at = null, billing_seen_at = null, payment_seen_at = null where id = any($1)', [[co.id, other.id]]); await t.admin('delete from plans')
+    await t.admin('delete from user_totp'); await t.admin('update users set operator_role = null'); await role('ann', 'agent'); await app.close()
+  }
+})
 test('group call: people join one by one, the owner silences or removes them, everyone leaves when the call ends', async () => {
   const [a, b] = co.users, x = await talking(), room = 'sy' + x.id.replace(/-/g, ''), inRoom = () => [...esl.apps].filter(([u, v]) => v === `conference:${room}@sy` && esl.up.has(u)).map(([u]) => u)
   await assert.rejects(calls.addToRoom(b, x.id, { phone: '+13055550177' }), refused('gone')); await calls.addToRoom(a, x.id, { userId: b }); assert.ok(inRoom().includes(x.cust) && inRoom().includes(x.agent), 'customer and agent are in the room'); assert.ok(esl.sent.indexOf(`uuid_transfer ${x.cust} -both park inline`) < esl.sent.indexOf(`uuid_transfer ${x.cust} conference:${room}@sy inline`), 'off the bridge first'); assert.equal(cur()!.room![0].state, 'ringing')

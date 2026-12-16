@@ -15,14 +15,14 @@ const usd = (n: number) => '$' + n.toFixed(2), clean = (s: string) => s.replace(
 const ErrorText = ({ children }: { children: string }) => children ? <p role="alert" style={{ color: 'var(--bad)' }}>{children}</p> : null
 
 /** For whoever runs this service. Figures and settings of all companies, never their customers or calls, except the SIP messages of calls on a number the operator captures. */
-type Tab = 'companies' | 'plans' | 'server' | 'sip' | 'journal' | 'staff'
+type Tab = 'companies' | 'money' | 'plans' | 'server' | 'sip' | 'journal' | 'staff'
 /** The tabs each staff role sees. The server refuses the rest anyway. */
-const TABS: [Tab, string, string][] = [['companies', 'Companies', 'owner support billing'], ['plans', 'Plans', 'owner billing'], ['server', 'Server', 'owner support'], ['sip', 'SIP capture', 'owner support'], ['journal', 'Your steps', 'owner support billing'], ['staff', 'Staff', 'owner']]
+const TABS: [Tab, string, string][] = [['companies', 'Companies', 'owner support billing'], ['money', 'Money', 'owner billing'], ['plans', 'Plans', 'owner billing'], ['server', 'Server', 'owner support'], ['sip', 'SIP capture', 'owner support'], ['journal', 'Your steps', 'owner support billing'], ['staff', 'Staff', 'owner']]
 /** What the role of the person signed in lets them do here. */
 const useRole = () => { const r = useStore(s => s.rights.operatorRole) ?? ''; return { role: r, companies: r === 'owner' || r === 'support', money: r === 'owner' || r === 'billing' } }
 export function CompaniesPage() {
   const { role } = useRole(), tabs = TABS.filter(t => t[2].split(' ').includes(role)).map(([v, l]) => [v, l] as const), [tab, setTab] = useState<Tab>('companies'), seg = <Seg label="Show" value={tab} onChange={setTab} options={tabs} />
-  return tab === 'plans' ? <PlansPage seg={seg} /> : tab === 'server' ? <Server seg={seg} /> : tab === 'sip' ? <SipCapture seg={seg} /> : tab === 'journal' ? <Journal seg={seg} /> : tab === 'staff' ? <Staff seg={seg} /> : <Companies seg={seg} />
+  return tab === 'money' ? <Money seg={seg} /> : tab === 'plans' ? <PlansPage seg={seg} /> : tab === 'server' ? <Server seg={seg} /> : tab === 'sip' ? <SipCapture seg={seg} /> : tab === 'journal' ? <Journal seg={seg} /> : tab === 'staff' ? <Staff seg={seg} /> : <Companies seg={seg} />
 }
 interface Member { id: string; name: string; email: string; company: string; role: string; secondStep: boolean; me: boolean }
 const ROLE: Record<string, string> = { owner: 'Owner', support: 'Support', billing: 'Billing' }
@@ -69,6 +69,27 @@ function SipCapture({ seg }: { seg: ReactNode }) {
 }
 const STEP: Record<string, string> = { company_created: 'Created the company', limits_changed: 'Changed the ceilings', company_paused: 'Paused the company', company_resumed: 'Resumed the company', number_added: 'Added a number', number_removed: 'Took a number away', password_link_created: 'Made a password link for an admin', sip_capture_started: 'Started a SIP capture', sip_capture_stopped: 'Stopped a SIP capture', staff_added: 'Added to staff', staff_role_changed: 'Changed a staff role', staff_removed: 'Removed from staff' }
 /** Every step of every operator, so nobody can change a company unnoticed. The companies see the same in their own audit log. */
+interface MoneyData { from: string; to: string; months: { month: string; cents: number }[]; expectedCents: number; paidCents: number; owedCents: number
+  companies: { id: string; name: string; plan: string | null; state: string | null; seats: number; paidCents: number; owedCents: number; overdueDays: number; carrierCost: number; aiCost: number; margin: number; expectedCents: number }[]
+  invoices: { id: string; company: string; number: string | null; amountCents: number; paidCents: number; status: string; createdAt: string; url: string | null }[] }
+const dollars = (cents: number) => '$' + (cents / 100).toFixed(2), INVOICE: Record<string, [string, 'good' | 'info' | 'bad' | 'mute']> = { draft: ['Draft', 'mute'], open: ['Open', 'info'], paid: ['Paid', 'good'], uncollectible: ['Not collectible', 'bad'], void: ['Void', 'mute'] }
+/** What comes in and what it costs, for owners and billing. Costs are our estimate from minutes and AI use; the carrier's own invoice is what counts. */
+function Money({ seg }: { seg: ReactNode }) {
+  const [d, setD] = useState<MoneyData>(), [err, setErr] = useState('')
+  useEffect(() => { void api<MoneyData>('/owner/money').then(setD).catch(e => setErr(e.message)) }, [])
+  const top = Math.max(1, ...(d?.months.map(m => m.cents) ?? []))
+  return <Page wide title="Money" intro="Payments from Stripe. Figures for this month; costs are estimates from minutes and AI use." actions={seg}><ErrorText>{err}</ErrorText>{d && <>
+    <section className="stack"><div className="row" style={{ gap: 24, flexWrap: 'wrap' }}>
+      <div><small>Paid this month</small><h3>{dollars(d.paidCents)}</h3></div><div><small>Expected on the next invoices</small><h3>{dollars(d.expectedCents)}</h3></div><div><small>Owed now</small><h3>{dollars(d.owedCents)}</h3></div></div></section>
+    <section className="stack"><h3>Paid by month</h3><Table rows={d.months.map(m => ({ ...m, id: m.month }))} empty="No payments yet" cols={[{ key: 'month', label: 'Month', sort: x => x.month }, { key: 'cents', label: 'Paid', num: true, sort: x => x.cents, render: x => <span title={dollars(x.cents)}>{dollars(x.cents)} <span aria-hidden style={{ display: 'inline-block', height: 8, width: Math.max(2, Math.round(x.cents / top * 160)), background: 'var(--accent, currentColor)', verticalAlign: 'middle' }} /></span> }]} /></section>
+    <section className="stack"><h3>Companies</h3><Table rows={d.companies} empty="No companies" cols={[{ key: 'name', label: 'Company', sort: x => x.name }, { key: 'plan', label: 'Plan', render: x => x.plan ?? 'None' }, { key: 'seats', label: 'Seats', num: true, sort: x => x.seats },
+      { key: 'paid', label: 'Paid', num: true, sort: x => x.paidCents, render: x => dollars(x.paidCents) }, { key: 'expected', label: 'Expected', num: true, sort: x => x.expectedCents, render: x => dollars(x.expectedCents) }, { key: 'owed', label: 'Owed', num: true, sort: x => x.owedCents, render: x => dollars(x.owedCents) },
+      { key: 'late', label: 'Days overdue', num: true, sort: x => x.overdueDays, render: x => x.overdueDays || '' }, { key: 'carrier', label: 'Carrier cost', num: true, sort: x => x.carrierCost, render: x => usd(x.carrierCost) }, { key: 'ai', label: 'AI cost', num: true, sort: x => x.aiCost, render: x => usd(x.aiCost) },
+      { key: 'margin', label: 'Margin', num: true, sort: x => x.margin, render: x => <span style={{ color: x.margin < 0 ? 'var(--bad)' : undefined }}>{usd(x.margin)}</span> }]} /></section>
+    <section className="stack"><h3>Invoices</h3><Table rows={d.invoices} empty="No invoices yet" cols={[{ key: 'at', label: 'Date', sort: x => x.createdAt, render: x => dayTime(Date.parse(x.createdAt)) }, { key: 'company', label: 'Company', sort: x => x.company }, { key: 'number', label: 'Number', render: x => x.number ?? x.id },
+      { key: 'status', label: 'Status', render: x => <Tag tone={INVOICE[x.status]?.[1] ?? 'mute'}>{INVOICE[x.status]?.[0] ?? x.status}</Tag> }, { key: 'amount', label: 'Amount', num: true, sort: x => x.amountCents, render: x => dollars(x.amountCents) }, { key: 'paid', label: 'Paid', num: true, sort: x => x.paidCents, render: x => dollars(x.paidCents) },
+      { key: 'link', label: 'Stripe', render: x => x.url ? <a href={x.url} target="_blank" rel="noreferrer">Open</a> : '' }]} /></section></>}</Page>
+}
 function Journal({ seg }: { seg: ReactNode }) {
   const [l, setL] = useState<{ at: string; company: string; action: string; detail: Record<string, unknown>; operator: string }[]>(), [err, setErr] = useState('')
   useEffect(() => { void api<NonNullable<typeof l>>('/owner/journal').then(setL).catch(e => setErr(e.message)) }, [])
