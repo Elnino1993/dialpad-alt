@@ -28,7 +28,7 @@ const initial = {
   rights: { team: null as string[] | null, operator: false },
   /** Grows when an admin changed something in the company. */
   reloads: 0,
-  link: null as null | { server: boolean; phone: boolean; error?: string; elsewhere?: boolean },
+  link: null as null | { server: boolean; phone: boolean; error?: string; elsewhere?: boolean; weak?: boolean },
   settings: load(), call: null as LiveCall | null, toasts: [] as Toast[], read: {} as Record<string, number>, pendingDial: null as null | { contact: Contact; why: string; hard: boolean },
 }
 export type State = typeof initial

@@ -45,11 +45,14 @@ export class FakeEsl extends EventEmitter implements Esl {
   pairs = new Map<string, string>()
   /** What each leg was last moved to. */
   apps = new Map<string, string>()
-  fire(name: string, uuid: string, extra: Record<string, string> = {}) { this.emit('event', { 'Event-Name': name, 'Unique-ID': uuid, ...extra }) }
+  /** What each leg's hangup event carries besides the cause, such as its sound measurements. */
+  vars = new Map<string, Record<string, string>>()
+  fire(name: string, uuid: string, extra: Record<string, string> = {}) { this.emit('event', { 'Event-Name': name, 'Unique-ID': uuid, ...(name === 'CHANNEL_HANGUP_COMPLETE' ? this.vars.get(uuid) : {}), ...extra }) }
   async api(cmd: string): Promise<string> {
     this.sent.push(cmd); const [name, uuid, a, b] = cmd.split(' ')
     if (name === 'uuid_exists') return String(this.up.has(uuid))
     if (name === 'sched_hangup') return '+OK'
+    if (name === 'sofia' || name === 'sched_api' || name === 'sched_del') return '+OK'
     // Group calls: who sits in which room, as FreeSWITCH lists it.
     if (name === 'conference') { if (a !== 'json_list') return '+OK Member muted'; const members = [...this.apps].filter(([u, app]) => app === `conference:${uuid}@sy` && this.up.has(u)).map(([u], i) => ({ id: i + 1, uuid: u })); return JSON.stringify([{ conference_name: uuid, members }]) }
     if (name === 'uuid_kill') { const p = this.pending.get(uuid); if (p) { this.pending.delete(uuid); p.ok('-ERR ' + a) } if (this.up.delete(uuid)) setImmediate(() => this.fire('CHANNEL_HANGUP_COMPLETE', uuid, { 'Hangup-Cause': a })); return '+OK' }

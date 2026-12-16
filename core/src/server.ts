@@ -26,14 +26,16 @@ import { Tickets, totpRoutes, Vault, verifySecond } from './totp.ts'
 import { checks, watchEnv, type Status } from './watch.ts'
 import { callPatch, contactRows, crmRoutes, mayHear, maySql, sees, type Patch, type Person } from './crm.ts'
 import { ownerRoutes } from './owner.ts'
+import { captureRoutes, type Capture } from './capture.ts'
 import { mailer, type Mailer } from './mail.ts'
 import { usageRoutes } from './usage.ts'
 import { reportRoutes } from './report.ts'
+import { qualityRoutes } from './qualityReport.ts'
 import { reportScheduleRoutes } from './reports.ts'
 import { resetRoutes } from './reset.ts'
 import { isOpen, type Hours } from './rules.ts'
 
-export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** Null when Stripe is not set up. */ pay?: Payments | null; mail?: Mailer; /** Where disputes are reported. */ operatorMail?: string; /** For tests. */ get?: typeof fetch }
+export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** Null when Stripe is not set up. */ pay?: Payments | null; mail?: Mailer; /** Where disputes are reported. */ operatorMail?: string; /** For tests. */ get?: typeof fetch; /** SIP capture for the operator; without it the routes are not there. */ capture?: Capture }
 declare module 'fastify' { interface FastifyRequest { user?: Person; totp?: boolean; mustEnroll?: boolean; session?: string } }
 
 const SESSION = 12 * 3600, COOKIE = '__Host-sy'
@@ -192,7 +194,8 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   const mail = cfg.mail ?? mailer('log', '')
   const kick = (id: string) => { logins.revoke(sipUser(id)); drop(id) }
   adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick }, mail, cfg.origin); resetRoutes(app, db, mail, cfg.origin, kick)
-  usageRoutes(app, db); reportRoutes(app, db); reportScheduleRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, mail, cfg.origin, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: t => { for (const [id, u] of who) if (u.tenantId === t) { logins.revoke(sipUser(id)); drop(id) } } })
+  usageRoutes(app, db); reportRoutes(app, db); qualityRoutes(app, db, (t, id) => calls.resend(t, id)); reportScheduleRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, mail, cfg.origin, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: t => { for (const [id, u] of who) if (u.tenantId === t) { logins.revoke(sipUser(id)); drop(id) } } })
+  if (cfg.capture) captureRoutes(app, db, cfg.capture)
   planRoutes(app, db, cfg.pay ?? null, mail); billingRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail, reload }); signupRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail })
   // Its own scope: the signature is checked over the exact bytes Stripe sent, so JSON stays unparsed here.
   app.register(async scope => { scope.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, raw, done) => done(null, raw)); webhookRoutes(scope, db, cfg.pay ?? null, mail, cfg.origin, cfg.operatorMail) })

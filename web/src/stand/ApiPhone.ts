@@ -2,12 +2,13 @@ import JsSIP from 'jssip'
 import type { RTCSession, UA } from 'jssip'
 import { api, ApiError } from '../live/api'
 import { fmtPhone } from '../lib'
+import { look, measure, Warning, type Sample } from './linkStats'
 import type { DialRequest, LiveCall, PhoneClient, TransferTarget } from '../phone/PhoneClient'
 
 type SessionEvent = Parameters<UA['newRTCSession']>[1]
 
 interface ServerCall { id: string; dir: 'in' | 'out'; customer: string; line: string; state: 'connecting' | 'ringing' | 'notice' | 'active' | 'voicemail' | 'ended'; startedAt: number; answeredAt?: number; recording: boolean; status?: string; mine: boolean; onMobile?: boolean; onDesk?: boolean; third?: LiveCall['third']; guest?: boolean; by?: string; news?: string; offer?: boolean; need?: string; intercom?: boolean; room?: LiveCall['room'] }
-export interface Link { server: boolean; phone: boolean; error?: string; /** Another tab or computer of this person has the phone. */ elsewhere?: boolean }
+export interface Link { server: boolean; phone: boolean; error?: string; /** Another tab or computer of this person has the phone. */ elsewhere?: boolean; /** The connection of this person is failing during a call. */ weak?: boolean }
 interface Login { uri: string; password: string; server: string; ice: RTCIceServer[] }
 
 export interface PhoneOptions { onPatch?: (p: unknown) => void; onReconnect?: () => void; onMonitor?: (m: { id: string; agentId: string; mode: 'listen' | 'whisper' | 'join'; ready: boolean } | null) => void; microphone?: () => string; /** 0 to 1. */ ringVolume?: () => number; describe?: (c: { customer: string; by?: string; intercom?: boolean; offer?: boolean }) => { title: string; body: string } }
@@ -110,12 +111,34 @@ export class ApiPhone implements PhoneClient {
     if (s.direction !== 'incoming' || !id || (this.session && !this.session.isEnded())) return s.terminate({ status_code: 486 })
     this.session = s
     const attach = (pc: RTCPeerConnection) => pc.addEventListener('track', t => { this.audio.srcObject = t.streams[0] ?? new MediaStream([t.track]); this.audio.play().catch(() => this.onError('The browser blocked sound. Click anywhere on the page.')) })
-    s.on('peerconnection', (p: { peerconnection: RTCPeerConnection }) => attach(p.peerconnection))
+    let pc: RTCPeerConnection | undefined
+    s.on('peerconnection', (p: { peerconnection: RTCPeerConnection }) => { pc = p.peerconnection; attach(pc) })
+    const monitor = this.monitorId === id // a supervisor listening in is warned too, but the call is not theirs to report
+    s.on('confirmed', () => { if (pc) this.measuring(pc, String(id), s, !monitor) })
     s.on('getusermediafailed', () => { this.onError('No access to the microphone. Allow it in the address bar.'); if (this.call) void api(`/calls/${this.call.id}/hangup`, {}).catch(() => {}) })
     const gone = () => { if (this.session !== s) return; this.session = undefined; if (this.renew) this.reconnect() }
     s.on('ended', gone); s.on('failed', gone)
     // A call this person has just placed is answered at once; a customer's call waits for a click.
     if (e.request.getHeader('X-Switchyard-Answer') === 'auto' && (this.placing || this.call?.id === id || this.monitorId === id)) this.openSound()
+  }
+  /** Looks at what the browser receives every 2 seconds while the call lasts, warns when it is bad, and reports it once at the end. */
+  private measuring(pc: RTCPeerConnection, id: string, s: RTCSession, report: boolean) {
+    const all: Sample[] = [], warning = new Warning(); let busy = false
+    const tick = async () => {
+      if (busy) return; busy = true
+      try {
+        const now = Date.now(), one = await look(pc, now)
+        if (one) { all.push(one); if (all.length > 1800) all.splice(1, 1) } // the first look stays, so the loss still counts from the start of a long call
+        const weak = warning.tick(one, now); if (weak !== !!this.link.weak && this.session === s) this.setLink({ weak })
+      } finally { busy = false }
+    }
+    const timer = setInterval(() => void tick(), 2000)
+    const end = () => {
+      clearInterval(timer); if (this.link.weak) this.setLink({ weak: false })
+      const m = measure(all); if (!report || m.lossPct === null) return
+      void api(`/calls/${id}/quality`, { lossPct: m.lossPct, ...(m.jitterMs === null ? {} : { jitterMs: m.jitterMs }), ...(m.rttMs === null ? {} : { rttMs: m.rttMs }) }).catch(() => {})
+    }
+    s.on('ended', end); s.on('failed', end)
   }
   private openSound() {
     if (this.session?.direction === 'incoming' && !this.session.isEstablished() && !this.session.isInProgress()) return

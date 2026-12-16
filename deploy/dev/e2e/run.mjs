@@ -91,6 +91,12 @@ const tests = {
     ok(r.customer.channels === 2, 'recording is not stereo'); ok(r.customer.level > 300, 'customer is not heard'); ok(r.agent.level > 300, 'agent is not in the recording'); ok(r.far.level > 200, 'customer does not hear the agent'); ok(r.farStart.level < 60, 'agent was audible during the notice')
   },
   'recording plays in the browser': async () => { await ann.p.getByRole('button', { name: 'Listen' }).first().click(); await until(() => ann.p.evaluate(() => document.querySelector('audio')?.duration > 3), 'audio loaded') },
+  'outgoing: the call ends with connection quality for both sides and the card shows it': async () => {
+    await dial(ann.p, '3055550123'); await until(async () => /Recording/.test(await strip(ann.p)), 'connected', 25000); await sleep(12000); await finish(ann.p); await quiet()
+    const c = last(), sides = () => sql(`select string_agg(side, ',' order by side) from call_quality where call_id = '${c.id}'`)
+    await until(() => sides().split(',').includes('customer') && sides().split(',').includes('agent') && sides().split(',').includes('client'), 'quality rows of both sides and the browser, have: ' + sides(), 20000)
+    await until(() => ann.p.evaluate(() => document.body.innerText.includes('Connection:')), 'the call card shows Connection', 20000)
+  },
   'outgoing: busy': async () => { await dial(ann.p, '3055550199'); await until(async () => /Busy/.test(await strip(ann.p)), 'busy shown'); await ann.p.getByRole('button', { name: 'Skip' }).click(); ok(last().status === 'busy', 'saved as busy'); await quiet() },
   'outgoing: cancelled while ringing': async () => { await dial(ann.p, '3055550198'); await until(async () => /Ringing/.test(await strip(ann.p)), 'ringing'); await finish(ann.p); await quiet(); ok(last().status === 'cancelled', last().status) },
   'mute, hold and paused recording': async () => {

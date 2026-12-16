@@ -1,6 +1,7 @@
 import type { FastifyInstance } from 'fastify'
 import type { Db, Query, Row } from './db.ts'
 import { normalize } from './rules.ts'
+import { withQuality } from './quality.ts'
 import { maySeeTask, taskRows } from './tasks.ts'
 
 export interface Person { id: string; tenantId: string; name: string; email: string; role: string; /** Runs the whole service, not only this company. */ operator?: boolean; /** A supervisor of some departments: the people they may see. */ team?: string[] | null }
@@ -45,11 +46,11 @@ export async function trackCallback(q: Query, c: { tenantId: string; dir: string
   else if (['missed', 'abandoned', 'voicemail', 'callback'].includes(c.status) && c.customer !== 'anonymous') await q(`insert into callbacks (tenant_id, contact_id, department_id, reason, owner_id) select $1, $2, department_id, $3, direct_user_id from calls where id = $4
     on conflict (tenant_id, contact_id) where done_at is null do update set reason = case when excluded.reason in ('voicemail', 'callback') then excluded.reason else callbacks.reason end, owner_id = coalesce(callbacks.owner_id, excluded.owner_id)`, [c.tenantId, contact, c.status, c.callId])
 }
-export const callRows = (q: Query, ids: string[]) => q(CALL + ' and k.id = any($1)', [ids])
+export const callRows = async (q: Query, ids: string[]) => withQuality(q, await q(CALL + ' and k.id = any($1)', [ids]))
 export const contactRows = (q: Query, ids: string[]) => q(CONTACT + ' where c.id = any($1)', [ids])
 /** Everything on screen that one finished call can change. */
 export async function callPatch(q: Query, callId: string): Promise<Patch> {
-  const activities = await q(CALL + ' and k.id = $1', [callId]), id = activities[0]?.contactId
+  const activities = await withQuality(q, await q(CALL + ' and k.id = $1', [callId])), id = activities[0]?.contactId
   return id ? { activities, contacts: await q(CONTACT + ' where c.id = $1', [id]), callbacks: await q(CALLBACK + ' where b.contact_id = $1 order by b.at desc limit 5', [id]), tasks: await taskRows(q, 'where t.call_id = $1 or (t.contact_id = $2 and t.done_at is null)', [callId, id]) } : {}
 }
 
@@ -69,7 +70,7 @@ export function crmRoutes(app: FastifyInstance, db: Db, hub: Hub) {
       numbers: await q(`select n.e164 id, n.e164 number, '' city, case when n.e164 ~ '^\\+18(00|33|44|55|66|77|88)' then 'Toll-free' else 'Local' end as type, case n.carrier when 'bulkvs' then 'BulkVS' else 'Telnyx' end carrier,
         case when n.local_pool then 'Local presence pool' else coalesce(d.name, p.name, '') end assigned, n.user_id "ownerId", 'Not registered' sms, false e911, 'Active' state from numbers n left join departments d on d.id = n.department_id left join users p on p.id = n.user_id where n.active order by n.local_pool, n.e164`),
       contacts: await q(CONTACT + ' order by c.created_at desc limit 5000'),
-      activities: [...(await q(CALL + ` and k.started_at > now() - interval '${DAYS} days' order by k.started_at desc`)).filter(a => mayHear(u, a)), ...await q(NOTE + ` where n.at > now() - interval '${DAYS} days' order by n.at desc`)],
+      activities: [...await withQuality(q, (await q(CALL + ` and k.started_at > now() - interval '${DAYS} days' order by k.started_at desc`)).filter(a => mayHear(u, a))), ...await q(NOTE + ` where n.at > now() - interval '${DAYS} days' order by n.at desc`)],
       callbacks: await q(CALLBACK + " where b.done_at is null or b.at > now() - interval '7 days' order by b.at desc"), lists: await q(LIST + LIST_END),
     }))
   })

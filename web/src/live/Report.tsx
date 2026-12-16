@@ -8,7 +8,7 @@ import { api } from './api'
 interface Person { id: string; name: string; answered: number; placed: number; reached: number; talkSecs: number; booked: number; rating: number | null; rated: number; score: number | null; reviews: number; missed: number }
 interface Day { day: string; answered: number; placed: number; talkSecs: number }
 const iso = (t: number) => new Date(t).toLocaleDateString('en-CA'), first = (m: number) => { const n = new Date(); return new Date(n.getFullYear(), n.getMonth() + m, 1).getTime() }
-const PERIODS: Record<string, () => [string, string]> = { today: () => [iso(Date.now()), iso(Date.now())], week: () => [iso(Date.now() - 6 * 864e5), iso(Date.now())], month: () => [iso(first(0)), iso(Date.now())], last: () => [iso(first(-1)), iso(first(0) - 864e5)] }
+export const PERIODS: Record<string, () => [string, string]> = { today: () => [iso(Date.now()), iso(Date.now())], week: () => [iso(Date.now() - 6 * 864e5), iso(Date.now())], month: () => [iso(first(0)), iso(Date.now())], last: () => [iso(first(-1)), iso(first(0) - 864e5)] }
 const calls = (p: Person) => p.answered + p.placed
 
 /** One page for everyone: a person sees their own results, a supervisor their people, an admin the whole company. The server decides who is in it. */
