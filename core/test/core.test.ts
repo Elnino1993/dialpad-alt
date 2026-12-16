@@ -2516,10 +2516,11 @@ test('live text: the cutter starts a phrase on speech, ends it after 700 ms of q
   const two: Phrase[] = [], c2 = new Phrases(p => two.push(p)); c2.push('agent', speechPcm([[1, false], [0.5, true]])); assert.equal(two.length, 0); c2.skip(10); assert.equal(two.length, 1); c2.push('agent', speechPcm([[0.5, true], [1, false]]))
   assert.deepEqual(two.map(p => p.who), ['agent', 'agent']); near(two[0].at, 0.8); near(two[1].at, 11.5)
   c2.push('agent', speechPcm([[0.5, true]])); c2.flush(); assert.equal(two.length, 3)
-  assert.deepEqual(liveConfig({}), { on: false, port: 8091, max: 8 }); assert.deepEqual(liveConfig({ LIVE_TEXT: '1', LIVE_PORT: '9000', LIVE_MAX: '2' }), { on: true, port: 9000, max: 2 })
+  assert.deepEqual(liveConfig({}), { on: false, port: 8091, max: 8 }); assert.deepEqual(liveConfig({ LIVE_TEXT: '1', LIVE_PORT: '9000', LIVE_MAX: '2' }), { on: true, port: 9000, max: 2 }); assert.deepEqual(liveConfig({ LIVE_PORT: '', LIVE_MAX: ' ' }), { on: false, port: 8091, max: 8 })
+  for (const [k, v] of [['LIVE_MAX', 'eight'], ['LIVE_MAX', '-1'], ['LIVE_MAX', '1.5'], ['LIVE_PORT', '70000'], ['LIVE_PORT', '0'], ['LIVE_PORT', '80a']]) assert.throws(() => liveConfig({ [k]: v }), new RegExp(`${k} must be a whole number`), `${k}=${v}`)
   const { left, right } = split(Buffer.from([1, 0, 2, 0, 3, 0, 4, 0])); assert.deepEqual([[...left], [...right]], [[1, 3], [2, 4]], 'left is the customer, right the agent')
 })
-test('live text: only a connection with the call’s own secret is let in, once; the sides are told apart; an ended call is closed', async () => {
+test('live text: only a connection with the call’s own secret is let in, a reconnect takes over; the sides are told apart; an ended call is closed', async () => {
   const live = new LiveAudio({ on: true, port: 0, max: 8 }); await live.listen(); const got: [string, Phrase][] = []; live.onPhrase = (id, p) => got.push([id, p])
   assert.equal(await live.open(co.id, randomUUID()), null, 'the company has it off'); live.liveFor = async () => true
   const id = randomUUID(), url = (await live.open(co.id, id))!; assert.match(url, /^ws:\/\/127\.0\.0\.1:\d+\/live\/[0-9a-f-]{36}\/[0-9a-f]{48}$/); assert.equal(await live.open(co.id, id), null, 'one stream per call')
@@ -2529,12 +2530,17 @@ test('live text: only a connection with the call’s own secret is let in, once;
   assert.equal(got.length, 0)
   const ws = (await fakeAudioSender(url, file))!; assert.ok(ws); await until(() => got.length === 2, 'two phrases')
   assert.deepEqual(got.map(([c, p]) => [c, p.who]), [[id, 'customer'], [id, 'agent']]); near(got[0][1].at, 0.1); near(got[1][1].at, 1.3)
-  assert.equal(await fakeAudioSender(url, file), null, 'the secret works once')
-  live.end(id); await closed(ws); assert.equal(live.count(), 0); assert.equal(await fakeAudioSender(url), null, 'the call has ended')
+  // The module connecting again for the same call takes over; the old connection is closed and no longer heard. Frames may break anywhere, even mid-sample.
+  const again = (await fakeAudioSender(url, file, 1001))!; await closed(ws); await until(() => got.length === 4, 'the same two phrases again')
+  assert.deepEqual(got.slice(2).map(([, p]) => [p.who, p.pcm.length]), got.slice(0, 2).map(([, p]) => [p.who, p.pcm.length]), 'odd and split frames give the same phrases')
+  live.end(id); await closed(again); assert.equal(live.count(), 0); assert.equal(await fakeAudioSender(url), null, 'the call has ended')
   // Paused: what arrives is not used even if it still comes.
   const id2 = randomUUID(), url2 = (await live.open(co.id, id2))!, ws2 = (await fakeAudioSender(url2))!; live.pause(id2, true); const n = got.length
   ws2.send(stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(0)).subarray(44)); await wait(100); assert.equal(got.length, n)
-  live.pause(id2, false); ws2.send(stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(0)).subarray(44)); await until(() => got.length === n + 1); await live.close()
+  live.pause(id2, false); ws2.send(stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(0)).subarray(44)); await until(() => got.length === n + 1)
+  // Two opens for one call at the same time give one address; after close there is none.
+  const id3 = randomUUID(), both = await Promise.all([live.open(co.id, id3), live.open(co.id, id3)]); assert.equal(both.filter(Boolean).length, 1)
+  await live.close(); assert.equal(await live.open(co.id, randomUUID()), null, 'closed')
   const off = new LiveAudio({ on: false, port: 0, max: 8 }); off.liveFor = async () => true; await off.listen(); assert.equal(await off.open(co.id, randomUUID()), null, 'the server has it off'); await off.close()
 })
 test('live text: a recorded call streams to the core after the recording starts, pauses with the recording and on hold, and stops at hangup', async () => {
@@ -2562,4 +2568,23 @@ test('live text: no stream on a call that is not recorded, for a company or serv
   assert.deepEqual(busy, [c2.id]); assert.ok(!esl.streams.has(cust2)); assert.equal(live.count(), 1)
   await calls.hangup(co.users[0], c1.id); assert.equal(live.count(), 0); await calls.hangup(co.users[1], c2.id); await closeAll()
   const c3 = await talking(); await until(() => esl.streams.has(c3.cust), 'a place is free again'); await calls.hangup(co.users[0], c3.id); await closeAll(); await live.close()
+})
+test('live text: a recording pause while the stream is still starting holds: nothing is heard, and FreeSWITCH is told to pause once it has started', async () => {
+  const { live, got } = await liveOn(); let open!: () => void; esl.startGate = new Promise<void>(r => { open = r })
+  const x = await talking(); await until(() => esl.sent.some(c => c.startsWith(`uuid_audio_stream ${x.cust} start `)), 'start sent')
+  await calls.pauseRecording(co.users[0], x.id, true)
+  const url = /start (\S+)/.exec(esl.sent.find(c => c.startsWith(`uuid_audio_stream ${x.cust} start `))!)![1], ws = (await fakeAudioSender(url))!, speech = stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(0)).subarray(44)
+  ws.send(speech); await wait(100); assert.equal(got.length, 0, 'the core drops it at once')
+  open(); esl.startGate = undefined; await until(() => esl.streams.get(x.cust)?.paused, 'FreeSWITCH paused'); assert.ok(esl.sent.indexOf(`uuid_audio_stream ${x.cust} pause`) > esl.sent.findIndex(c => c.startsWith(`uuid_audio_stream ${x.cust} start `)))
+  ws.send(speech); await wait(100); assert.equal(got.length, 0)
+  await calls.pauseRecording(co.users[0], x.id, false); assert.equal(esl.streams.get(x.cust)!.paused, false); ws.send(speech); await until(() => got.length === 1)
+  await calls.hangup(co.users[0], x.id); await closeAll(); await live.close()
+})
+test('live text: after a transfer the new part streams again with a new address, and the old one is refused', async () => {
+  const { live, got } = await liveOn(), x = await talking(); await until(() => esl.streams.has(x.cust)); const first = esl.streams.get(x.cust)!.url
+  await calls.transfer(co.users[0], x.id, { userId: co.users[1] }); assert.ok(esl.sent.includes(`uuid_audio_stream ${x.cust} stop`)); assert.equal(live.count(), 0)
+  await esl.answer(sipUser(co.users[1])); await until(() => esl.streams.has(x.cust), 'streams again'); const second = esl.streams.get(x.cust)!.url
+  assert.notEqual(second, first); assert.equal(await fakeAudioSender(first), null); const ws = (await fakeAudioSender(second, stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(0))))!
+  const part = calls.current(co.users[1])!.id; await until(() => got.length === 1); assert.equal(got[0][0], part); assert.notEqual(part, x.id)
+  esl.drop(x.cust); await closed(ws); await closeAll(); assert.equal(live.count(), 0); await live.close()
 })

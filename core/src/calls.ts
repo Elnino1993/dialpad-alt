@@ -19,7 +19,7 @@ export interface Config { sipDomain: string; soundsDir: string; recordingsDir: s
 export type LiveState = 'connecting' | 'queued' | 'ringing' | 'notice' | 'active' | 'voicemail' | 'parked'
 interface Live {
   id: string; tenantId: string; dir: 'in' | 'out'; customer: string; line: string; carrier: string; state: LiveState; startedAt: number; answeredAt?: number
-  userId?: string; agentUuid?: string; customerUuid: string; legs: Map<string, string>; over: boolean; recording: boolean; /** Live text hears this call: FreeSWITCH streams its audio to the core. */ stream?: boolean; /** Decided when the call starts and only ever turns off: nothing is recorded and no notice is played. */ record: boolean; recordFile?: string; voicemailAt?: number
+  userId?: string; agentUuid?: string; customerUuid: string; legs: Map<string, string>; over: boolean; recording: boolean; /** Live text hears this call: FreeSWITCH streams its audio to the core. */ stream?: boolean; /** Live text must not hear the call now (recording paused, on hold), even while its stream is still starting. */ streamPaused?: boolean; /** Decided when the call starts and only ever turns off: nothing is recorded and no notice is played. */ record: boolean; recordFile?: string; voicemailAt?: number
   /** A person's mobile that is being rung or is in use, and since when it costs money. */
   mobile?: { userId: string; uuid: string }; mobileAt?: number; onMobile?: boolean
   /** A colleague or an outside number that was brought into this call. */
@@ -109,12 +109,13 @@ export class Calls extends EventEmitter {
   private async streamStart(c: Live) {
     const url = await this.audio?.open(c.tenantId, c.id); if (!url) return
     if (c.over || !c.recording) return this.audio!.end(c.id)
+    if (c.streamPaused) this.audio!.pause(c.id, true)
     if (!(await this.quiet(`uuid_audio_stream ${c.customerUuid} start ${url} stereo 16k`)).startsWith('+OK')) return this.audio!.end(c.id)
     c.stream = true
-    if (c.over) await this.streamStop(c); else if (!c.recording || (c.third && c.third.state !== 'together')) await this.streamPause(c, true) // paused or put on hold meanwhile
+    if (c.over) await this.streamStop(c); else if (c.streamPaused) await this.quiet(`uuid_audio_stream ${c.customerUuid} pause`) // paused or put on hold while it started
   }
-  /** Paused in the core first, so nothing that FreeSWITCH still sends is used. */
-  private async streamPause(c: Live, paused: boolean) { if (!c.stream) return; this.audio!.pause(c.id, paused); await this.quiet(`uuid_audio_stream ${c.customerUuid} ${paused ? 'pause' : 'resume'}`) }
+  /** Noted at once and paused in the core first, so nothing that FreeSWITCH still sends is used, even while the stream is starting. */
+  private async streamPause(c: Live, paused: boolean) { c.streamPaused = paused; this.audio?.pause(c.id, paused); if (c.stream) await this.quiet(`uuid_audio_stream ${c.customerUuid} ${paused ? 'pause' : 'resume'}`) }
   private async streamStop(c: Live) { this.audio?.end(c.id); if (!c.stream) return; c.stream = false; await this.quiet(`uuid_audio_stream ${c.customerUuid} stop`) }
 
   // ---------- desk phones

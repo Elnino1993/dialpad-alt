@@ -68,9 +68,13 @@ export function split(buf: Buffer) {
 }
 
 export interface LiveConfig { /** LIVE_TEXT=1: this server may run live text at all. */ on: boolean; port: number; /** Calls with live text at the same time. */ max: number }
-export const liveConfig = (env: Record<string, string | undefined> = process.env): LiveConfig => ({ on: env.LIVE_TEXT === '1', port: Number(env.LIVE_PORT) || 8091, max: env.LIVE_MAX ? Math.max(0, Number(env.LIVE_MAX) || 0) : 8 })
+/** Throws on a value that is not a whole number in range, so the service does not start with a setting it would misread. */
+export function liveConfig(env: Record<string, string | undefined> = process.env): LiveConfig {
+  const num = (k: string, dflt: number, min: number, max: number) => { const v = env[k]?.trim(); if (!v) return dflt; if (!/^\d+$/.test(v) || +v < min || +v > max) throw new Error(`${k} must be a whole number from ${min} to ${max}, not "${v}"`); return +v }
+  return { on: env.LIVE_TEXT === '1', port: num('LIVE_PORT', 8091, 1, 65535), max: num('LIVE_MAX', 8, 0, 1000) }
+}
 
-interface Stream { tenantId: string; callId: string; secret: Buffer; taken: boolean; ws?: WebSocket; paused: boolean; pausedAt: number; cut: Phrases; carry: Buffer }
+interface Stream { tenantId: string; callId: string; secret: Buffer; ws?: WebSocket; paused: boolean; pausedAt: number; cut: Phrases; carry: Buffer }
 
 /**
  * Takes each call's audio from FreeSWITCH (mod_audio_stream, stereo 16 kHz: the customer's channel on the left, what the customer hears on the right)
@@ -91,23 +95,24 @@ export class LiveAudio extends EventEmitter {
     super(); this.cfg = cfg
     this.http.on('upgrade', (req, sock, head) => {
       const m = /^\/live\/([0-9a-f-]{36})\/([0-9a-f]{48})$/.exec(req.url ?? ''), s = m ? this.streams.get(m[1]) : undefined
-      if (!m || !s || s.taken || !timingSafeEqual(s.secret, Buffer.from(m[2], 'hex'))) return void sock.destroy()
-      s.taken = true // one connection per call
+      if (!m || !s || !timingSafeEqual(s.secret, Buffer.from(m[2], 'hex'))) return void sock.destroy()
       this.wss.handleUpgrade(req, sock, head, ws => this.attach(s, ws))
     })
     this.http.on('clientError', (_, sock) => sock.destroy())
   }
   get enabled() { return this.cfg.on }
   listen() { return new Promise<void>((ok, no) => { this.http.once('error', no); this.http.listen(this.cfg.port, '127.0.0.1', () => { this.port = (this.http.address() as AddressInfo).port; ok() }) }) }
-  close() { for (const id of [...this.streams.keys()]) this.end(id); return new Promise<void>(ok => { this.wss.close(); this.http.close(() => ok()); this.http.closeAllConnections() }) }
+  private opening = new Set<string>()
+  close() { this.port = 0; for (const id of [...this.streams.keys()]) this.end(id); return new Promise<void>(ok => { this.wss.close(); this.http.close(() => ok()); this.http.closeAllConnections() }) }
   count() { return this.streams.size }
   /** The address FreeSWITCH should stream this call to, or null: live text is off for this server or company, or the server is full (then 'busy' is emitted). */
   async open(tenantId: string, callId: string): Promise<string | null> {
-    if (!this.cfg.on || !this.port || this.streams.has(callId)) return null
-    if (!await this.liveFor(tenantId).catch(() => false)) return null
+    if (!this.cfg.on || !this.port || this.streams.has(callId) || this.opening.has(callId)) return null
+    this.opening.add(callId)
+    try { if (!await this.liveFor(tenantId).catch(() => false) || !this.port) return null } finally { this.opening.delete(callId) }
     if (this.streams.size >= this.cfg.max) { this.emit('busy', tenantId, callId); return null }
     const secret = randomBytes(24)
-    this.streams.set(callId, { tenantId, callId, secret, taken: false, paused: false, pausedAt: 0, cut: new Phrases(p => this.onPhrase(callId, p)), carry: Buffer.alloc(0) })
+    this.streams.set(callId, { tenantId, callId, secret, paused: false, pausedAt: 0, cut: new Phrases(p => this.onPhrase(callId, p)), carry: Buffer.alloc(0) })
     return `ws://127.0.0.1:${this.port}/live/${callId}/${secret.toString('hex')}`
   }
   /** While paused nothing that arrives is used, even if FreeSWITCH is late to stop sending. */
@@ -120,9 +125,10 @@ export class LiveAudio extends EventEmitter {
   end(callId: string) { const s = this.streams.get(callId); if (!s) return; this.streams.delete(callId); s.ws?.terminate() }
   private attach(s: Stream, ws: WebSocket) {
     if (this.streams.get(s.callId) !== s) return void ws.terminate()
-    s.ws = ws; ws.on('error', () => ws.terminate())
+    // A new connection for the same call (the module connected again) takes over; the old one is closed.
+    const old = s.ws; s.ws = ws; s.carry = Buffer.alloc(0); old?.terminate(); ws.on('error', () => ws.terminate())
     ws.on('message', (data, binary) => {
-      if (!binary || s.paused || this.streams.get(s.callId) !== s) return // text is the module's own metadata
+      if (!binary || s.paused || s.ws !== ws || this.streams.get(s.callId) !== s) return // text is the module's own metadata
       const buf = s.carry.length ? Buffer.concat([s.carry, data as Buffer]) : data as Buffer, whole = buf.length & ~3
       s.carry = Buffer.from(buf.subarray(whole))
       const { left, right } = split(buf.subarray(0, whole)); s.cut.push('customer', left); s.cut.push('agent', right)

@@ -27,7 +27,7 @@ const speak = withSounds(db, env('VOICES_DIR'), speaker(env('VOICES_DIR')))
 for (const text of Object.values(DEFAULT_TEXT)) await speak(text) // ready before the first call, and proof that speech works
 const calls = new Calls(db, esl, { sipDomain: domain, soundsDir: env('SOUNDS_DIR'), recordingsDir, maxCallSeconds: 7200, speak })
 // Live text: the audio comes in here. Nothing is streamed until the company switch and the speech engine are wired to it.
-const live = new LiveAudio(liveConfig()); if (live.enabled) await live.listen(); calls.setLiveAudio(live)
+const live = new LiveAudio((() => { try { return liveConfig() } catch (e) { console.error((e as Error).message); process.exit(1) } })()); if (live.enabled) await live.listen(); calls.setLiveAudio(live)
 const stale = (await db.system('select close_stale_calls() n'))[0].n
 if (stale) console.log(`${stale} unfinished calls closed after a restart`)
 const vault = new Vault(env('APP_SECRET'))
