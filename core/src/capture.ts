@@ -14,20 +14,20 @@ export const CAPTURE = { maxMinutes: 60, maxNumbers: 3, maxBytes: 200_000, keepD
 export const FS_LOG = '/var/log/freeswitch/freeswitch.log'
 export interface ClosedLeg { tenantId: string; callId: string }
 
-const HEAD = /^(recv|send) \d+ bytes (from|to) /, DASHES = /^\s*-{20,}\s*$/, CALL_ID = /^\s*(call-id|i)\s*:\s*(.*?)\s*$/i
-const AUTH = /^\s*(proxy-)?authorization\s*:/i, DIGEST = /\b(nonce|response|cnonce|opaque)=("[^"]*"|[^,\s]*)/gi, CRYPTO = /^(\s*a=crypto:.*?inline:)[^\s|]+/i
-/** Passwords never leave a call's text: the digest answer and its nonces, and the SRTP key. The user name and realm stay, they help to find the fault. */
-export const mask = (line: string) => AUTH.test(line) ? line.replace(DIGEST, '$1="***"') : line.replace(CRYPTO, '$1***')
+const HEAD = /^(recv|send) \d+ bytes (from|to) /, DASHES = /^\s*-{20,}\s*$/, CALL_ID = /^\s*(call-id|i)\s*:\s*(.*?)\s*$/i, PACKED = /\.(gz|bz2|xz|zst|lz4|z|zip)$/i
+const AUTH = /^\s*(proxy-)?authorization\s*:/i, DIGEST = /\b(nonce|response|cnonce|opaque)=("[^"]*"|[^,\s]*)/gi, CRYPTO = /^(\s*a=crypto:.*?inline:)[^\s|]+/i, KEY_MGMT = /^(\s*a=key-mgmt:\s*\S+\s+)\S+/i
+/** Passwords never leave a call's text: the digest answer and its nonces, and the SRTP keys. The user name and realm stay, they help to find the fault. */
+export const mask = (line: string) => AUTH.test(line) ? line.replace(DIGEST, '$1="***"') : line.replace(CRYPTO, '$1***').replace(KEY_MGMT, '$1***')
 /** Where the log stood: its file, by inode, so it is found again after FreeSWITCH rolls it over, and its size then. */
 export interface Mark { ino: string; size: number }
 export const markOf = (log: string): Promise<Mark> => stat(log, { bigint: true }).then(s => ({ ino: String(s.ino), size: Number(s.size) }), () => ({ ino: '', size: 0 }))
-/** The log since a mark: the file that had that inode from that point, then every newer file whole, the current log last. Without the file, all of them. */
-export async function since(log: string, m: Mark): Promise<{ file: string; from: number }[]> {
+/** The log since a mark: the file that had that inode from that point, then every newer file whole, the current log last. Without the file, every file written since `after`. Compressed files are skipped. */
+export async function since(log: string, m: Mark, after = 0): Promise<{ file: string; from: number }[]> {
   const dir = path.dirname(log), base = path.basename(log), rank = (n: string) => n === base ? Infinity : -(Number(n.slice(base.length + 1)) || 0)
-  const files = (await Promise.all((await readdir(dir).catch(() => [] as string[])).filter(n => n === base || n.startsWith(base + '.')).map(async n => ({ n, s: await stat(path.join(dir, n), { bigint: true }).catch(() => null) }))))
+  const files = (await Promise.all((await readdir(dir).catch(() => [] as string[])).filter(n => n === base || (n.startsWith(base + '.') && !PACKED.test(n))).map(async n => ({ n, s: await stat(path.join(dir, n), { bigint: true }).catch(() => null) }))))
     .filter(f => f.s).sort((a, b) => Number(a.s!.mtimeMs - b.s!.mtimeMs) || rank(a.n) - rank(b.n))
   const at = m.ino ? files.findIndex(f => String(f.s!.ino) === m.ino) : -1
-  return files.slice(Math.max(at, 0)).map((f, i) => ({ file: path.join(dir, f.n), from: i === 0 && at >= 0 && Number(f.s!.size) >= m.size ? m.size : 0 }))
+  return (at >= 0 ? files.slice(at) : files.filter(f => Number(f.s!.mtimeMs) >= after)).map((f, i) => ({ file: path.join(dir, f.n), from: i === 0 && at >= 0 && Number(f.s!.size) >= m.size ? m.size : 0 }))
 }
 /** The messages of one SIP call, as `sofia profile <p> siptrace on` writes them to the FreeSWITCH log: a "recv/send N bytes" line and the message between two dashed lines. Whole messages only, masked, up to max bytes. */
 export async function sipMessages(parts: { file: string; from: number }[], callId: string, max = CAPTURE.maxBytes): Promise<{ text: string; cut: boolean }> {
@@ -74,6 +74,7 @@ export class Capture {
   private async sync() {
     if (!this.esl.ready) return // the 'up' of the event socket runs it
     try {
+      await this.db.system('select sip_capture_expire()') // the journal shows the end of a capture that ran out of time
       this.live = (await this.db.system('select * from sip_captures_live()')).map(r => ({ ...r, started_at: Date.parse(r.started_at), until: Date.parse(r.until), log_from: Number(r.log_from) })) as Live[]
       if (this.live.length) { this.marks.push({ ...await markOf(this.log), at: Date.now() }); this.marks.splice(0, this.marks.length - 120) }
       const force = this.fresh, was = [...this.state.values()].some(s => s.on), api = (cmd: string) => this.esl.api(cmd); this.fresh = false
@@ -110,7 +111,7 @@ export class Capture {
       // From the last mark well before this leg began; the leg's own start, or the call's when FreeSWITCH does not say.
       const began = Number(e['Caller-Channel-Created-Time']) / 1000 || new Date(call.started_at).getTime()
       const m = this.marks.findLast(x => x.at >= c.started_at && x.at <= began - 2000) ?? { ino: c.log_ino ?? '', size: c.log_from }
-      const { text } = await sipMessages(await since(this.log, m), sipId)
+      const text = (await sipMessages(await since(this.log, m, c.started_at), sipId)).text.replaceAll('\0', '') // the database takes no NUL in text
       if (text) await this.db.system('select sip_keep($1,$2,$3,$4)', [leg.tenantId, leg.callId, text, CAPTURE.maxBytes])
     } catch (err) { console.error('SIP capture:', (err as Error).message) }
   }

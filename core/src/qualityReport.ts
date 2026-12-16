@@ -36,14 +36,14 @@ export function qualityRoutes(app: FastifyInstance, db: Db, saved: (tenantId: st
     })
   })
   const n = (max: number) => ({ type: 'number', minimum: 0, maximum: max })
-  /** What the person's own browser received from us, sent once when their call ends. */
+  /** What the person's own browser received from us, sent once when their call ends: while it is live or within the hour after. */
   app.post<{ Params: { id: string }; Body: { lossPct: number; jitterMs?: number; rttMs?: number } }>('/api/calls/:id/quality', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } }, body: { type: 'object', additionalProperties: false, required: ['lossPct'], properties: { lossPct: n(100), jitterMs: n(5000), rttMs: n(5000) } } } }, async (req, reply) => {
     const u = req.user as Person, { lossPct, jitterMs, rttMs } = req.body
     const r = await db.tenant(u.tenantId, async q => {
-      if (!(await q('select 1 from calls where id = $1 and answered_at is not null and (user_id = $2 or direct_user_id = $2)', [req.params.id, u.id])).length) return 404
+      if (!(await q("select 1 from calls where id = $1 and answered_at is not null and (user_id = $2 or direct_user_id = $2) and (ended_at is null or ended_at > now() - interval '1 hour')", [req.params.id, u.id])).length) return 404
       return (await q("insert into call_quality (tenant_id, call_id, side, user_id, loss_pct, jitter_ms, rtt_ms) values ($1,$2,'client',$3,$4,$5,$6) on conflict do nothing returning id", [u.tenantId, req.params.id, u.id, lossPct, jitterMs ?? null, rttMs ?? null])).length ? 200 : 409
     })
-    if (r === 404) return reply.code(404).send({ code: 'gone', message: 'That call is not yours.' })
+    if (r === 404) return reply.code(404).send({ code: 'gone', message: 'That call is not yours, or it ended too long ago.' })
     if (r === 409) return reply.code(409).send({ code: 'request', message: 'Already reported.' })
     saved(u.tenantId, req.params.id); return { ok: true }
   })

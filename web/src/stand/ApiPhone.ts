@@ -2,7 +2,7 @@ import JsSIP from 'jssip'
 import type { RTCSession, UA } from 'jssip'
 import { api, ApiError } from '../live/api'
 import { fmtPhone } from '../lib'
-import { look, measure, recent, WARN, type Sample } from './linkStats'
+import { look, measure, Warning, type Sample } from './linkStats'
 import type { DialRequest, LiveCall, PhoneClient, TransferTarget } from '../phone/PhoneClient'
 
 type SessionEvent = Parameters<UA['newRTCSession']>[1]
@@ -113,7 +113,8 @@ export class ApiPhone implements PhoneClient {
     const attach = (pc: RTCPeerConnection) => pc.addEventListener('track', t => { this.audio.srcObject = t.streams[0] ?? new MediaStream([t.track]); this.audio.play().catch(() => this.onError('The browser blocked sound. Click anywhere on the page.')) })
     let pc: RTCPeerConnection | undefined
     s.on('peerconnection', (p: { peerconnection: RTCPeerConnection }) => { pc = p.peerconnection; attach(pc) })
-    s.on('confirmed', () => { if (pc) this.measuring(pc, String(id), s) })
+    const monitor = this.monitorId === id // a supervisor listening in is warned too, but the call is not theirs to report
+    s.on('confirmed', () => { if (pc) this.measuring(pc, String(id), s, !monitor) })
     s.on('getusermediafailed', () => { this.onError('No access to the microphone. Allow it in the address bar.'); if (this.call) void api(`/calls/${this.call.id}/hangup`, {}).catch(() => {}) })
     const gone = () => { if (this.session !== s) return; this.session = undefined; if (this.renew) this.reconnect() }
     s.on('ended', gone); s.on('failed', gone)
@@ -121,21 +122,20 @@ export class ApiPhone implements PhoneClient {
     if (e.request.getHeader('X-Switchyard-Answer') === 'auto' && (this.placing || this.call?.id === id || this.monitorId === id)) this.openSound()
   }
   /** Looks at what the browser receives every 2 seconds while the call lasts, warns when it is bad, and reports it once at the end. */
-  private measuring(pc: RTCPeerConnection, id: string, s: RTCSession) {
-    const all: Sample[] = []; let lastBad = 0, busy = false
+  private measuring(pc: RTCPeerConnection, id: string, s: RTCSession, report: boolean) {
+    const all: Sample[] = [], warning = new Warning(); let busy = false
     const tick = async () => {
       if (busy) return; busy = true
       try {
-        const now = Date.now(), one = await look(pc, now); if (!one) return
-        all.push(one); if (all.length > 1800) all.shift()
-        if (measure(recent(all, now)).unstable) lastBad = now
-        const weak = lastBad > 0 && now - lastBad < WARN.seconds * 1000; if (weak !== !!this.link.weak && this.session === s) this.setLink({ weak })
+        const now = Date.now(), one = await look(pc, now)
+        if (one) { all.push(one); if (all.length > 1800) all.splice(1, 1) } // the first look stays, so the loss still counts from the start of a long call
+        const weak = warning.tick(one, now); if (weak !== !!this.link.weak && this.session === s) this.setLink({ weak })
       } finally { busy = false }
     }
     const timer = setInterval(() => void tick(), 2000)
     const end = () => {
       clearInterval(timer); if (this.link.weak) this.setLink({ weak: false })
-      const m = measure(all); if (m.lossPct === null) return
+      const m = measure(all); if (!report || m.lossPct === null) return
       void api(`/calls/${id}/quality`, { lossPct: m.lossPct, ...(m.jitterMs === null ? {} : { jitterMs: m.jitterMs }), ...(m.rttMs === null ? {} : { rttMs: m.rttMs }) }).catch(() => {})
     }
     s.on('ended', end); s.on('failed', end)

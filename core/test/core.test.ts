@@ -7,7 +7,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { CallError, Calls, sipUser, type CallView } from '../src/calls.ts'
 import { callPatch } from '../src/crm.ts'
-import { EslClient, Frames, inboundServer } from '../src/esl.ts'
+import { EslClient, Frames, inboundServer, type Headers } from '../src/esl.ts'
 import { cost, destination, isEmergency, isOpen, normalize, refuse, withinHours, type Guard } from '../src/rules.ts'
 import { NOT_FOUND, SipLogins } from '../src/auth.ts'
 import { build, buildDirectory } from '../src/server.ts'
@@ -35,8 +35,9 @@ import { FakeEsl, FakePayments, fakeSpeak, testDb, until, wait } from './helpers
 import { refusedByStripe, stripePayments } from '../src/billing/payments.ts'
 import { createFromCheckout, ipKey } from '../src/billing/signup.ts'
 import { billingClock } from '../src/billing/clock.ts'
-import { Capture, markOf, since, sipMessages } from '../src/capture.ts'
+import { Capture, markOf, since, sipMessages, type ClosedLeg } from '../src/capture.ts'
 import { grade as soundGrade, parseLeg, QUALITY, verdict } from '../src/quality.ts'
+import { measure, Warning, type Sample } from '../../web/src/stand/linkStats.ts'
 
 const CUSTOMER = '+13055550123', LINE = '+19545550140', why = { overrideReason: 'test' }
 let t: Awaited<ReturnType<typeof testDb>>, co: Awaited<ReturnType<typeof t.company>>, other: typeof co, esl: FakeEsl, calls: Calls, seen: [string, CallView][], online: Set<string>
@@ -879,10 +880,20 @@ test('connection quality: the person on the call reports their browser once, wit
   for (const bad of [{ lossPct: -1, jitterMs: 1, rttMs: 1 }, { lossPct: 101, jitterMs: 1, rttMs: 1 }, { lossPct: 1, jitterMs: 5001, rttMs: 1 }, { lossPct: 1, jitterMs: 1, rttMs: -5 }, { jitterMs: 1, rttMs: 1 }, { lossPct: 'x', jitterMs: 1, rttMs: 1 }, { lossPct: 1, jitterMs: 1, rttMs: 1, extra: 1 }]) assert.equal((await ann.post(url(call), bad)).statusCode, 400, JSON.stringify(bad))
   assert.equal((await bob.post(url(call), { lossPct: 1, jitterMs: 1, rttMs: 1 })).statusCode, 404, 'not their call'); assert.equal((await eve.post(url(call), { lossPct: 1, jitterMs: 1, rttMs: 1 })).statusCode, 404, 'another company')
   assert.equal((await ann.post(url(none), { lossPct: 1, jitterMs: 1, rttMs: 1 })).statusCode, 404, 'never answered'); assert.deepEqual(await rows(call), [])
+  const old = await ended(co, { user: a }); await t.admin("update calls set ended_at = now() - interval '61 minutes' where id = $1", [old]); assert.equal((await ann.post(url(old), { lossPct: 1 })).statusCode, 404, 'ended over an hour ago')
+  await t.admin('update calls set ended_at = null where id = $1', [old]); assert.equal((await ann.post(url(old), { lossPct: 1 })).statusCode, 200, 'still live'); await t.admin('update calls set ended_at = now() where id = $1', [old])
   assert.equal((await ann.post(url(call), { lossPct: 9.5, jitterMs: 60, rttMs: 450 })).statusCode, 200); assert.deepEqual(await rows(call), [{ side: 'client', user_id: a, loss_pct: 9.5, jitter_ms: 60, rtt_ms: 450 }])
   assert.equal((await ann.post(url(call), { lossPct: 0, jitterMs: 0, rttMs: 0 })).statusCode, 409); assert.equal((await rows(call)).length, 1)
   const card = (await ann.state()).activities.find((x: any) => x.id === call); assert.equal(card.quality.grade, 'poor'); assert.equal(card.quality.fault, 'agent')
   await t.admin('delete from call_quality'); await app.close()
+})
+test('connection quality in the browser: each 2-second look is judged alone, the warning goes 10 seconds after the last bad one, also while stats are missing; the loss of a call adds up every step, across a new stream', () => {
+  const s = (at: number, received: number | null, lost: number | null, jitterMs = 10): Sample => ({ at, received, lost, jitterMs, rttMs: 50 })
+  const w = new Warning(), looks = [s(0, 0, 0), s(2000, 90, 10), s(4000, 190, 10), s(6000, 290, 10), s(8000, 390, 10), s(10000, 490, 10), s(12000, 590, 10)]
+  assert.deepEqual(looks.map(x => w.tick(x, x.at)), [false, true, true, true, true, true, false], '10% lost in one look; off 10 seconds after it')
+  const quiet = new Warning(); assert.deepEqual([quiet.tick(s(1000, null, null, 80), 1000), quiet.tick(null, 3000), quiet.tick(null, 9000), quiet.tick(null, 11000)], [true, true, true, false], 'no stats after a jittery look')
+  assert.deepEqual(measure([s(0, 0, 0), s(2000, 100, 0), s(4000, null, null), s(6000, 10, 5), s(8000, 95, 5)]), { lossPct: 2.5, jitterMs: 10, rttMs: 50 }, 'a new stream starts its counters again')
+  assert.equal(measure([s(0, 50, 1)]).lossPct, null)
 })
 test('connection quality: the finished call is sent again once its legs are measured, both legs in one patch', async () => {
   await t.admin('delete from call_quality'); const x = await talking(), seen: { id: string; n: number }[] = []
@@ -891,7 +902,7 @@ test('connection quality: the finished call is sent again once its legs are meas
   const p = await t.db.tenant(co.id, q => callPatch(q, x.id)); assert.equal(p.activities![0].quality.grade, 'poor'); assert.equal(p.activities![0].quality.fault, 'agent'); await until(() => !esl.up.size)
 })
 const DASH = '   ' + '-'.repeat(72)
-const SECRETS = '   Proxy-Authorization: Digest username="acme", realm="sip.test", nonce="n0nce", uri="sip:x@test", response="deadbeef", cnonce="c0ffee", nc=00000001, opaque="op4que"\n   Authorization: Digest username="desk", realm="r", nonce=n2, response=r2\n   \n   a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz|2^20|1:32'
+const SECRETS = '   Proxy-Authorization: Digest username="acme", realm="sip.test", nonce="n0nce", uri="sip:x@test", response="deadbeef", cnonce="c0ffee", nc=00000001, opaque="op4que"\n   Authorization: Digest username="desk", realm="r", nonce=n2, response=r2\n   \n   a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:WVNfX19zZW1jdGwgKCkgewkyMjA7fQp9CnVubGVz|2^20|1:32\n   a=key-mgmt:mikey AQAFgM0XflABAAAAAAAAAAAAAAsAyONQ6gAAAAAJAAAAAA'
 /** One SIP message as `siptrace on` writes it to the FreeSWITCH log. */
 const sipMsg = (first: string, callId: string, pad = '') => `recv 400 bytes from udp/[192.0.2.10]:5060 at 12:00:00.000000:\n${DASH}\n   ${first}\n   Via: SIP/2.0/UDP 192.0.2.10:5060\n   Call-ID: ${callId}\n   CSeq: 1 ${first.split(' ')[0]}\n${pad}\n${DASH}\n`
 /** Signed in before the second step was set up, so no code is asked. */
@@ -924,16 +935,17 @@ test('SIP capture: only the operator starts, lists and stops it, for an hour at 
   await sipDone(app, dir)
 })
 test('SIP capture: a call with the captured number keeps only its own messages since it began, without passwords, across rolled-over logs, up to 200 KB; off when it expires, also after a restart; gone after 14 days', async () => {
-  const { dir, log, capture, app } = await sipSetup(), ann = await operator(app); calls.on('leg closed', (l, e) => void capture.closed(l, e)); const eve = await client(app, 'eve@example.com')
+  const { dir, log, capture, app } = await sipSetup(), ann = await operator(app), closed = (l: ClosedLeg, e: Headers) => void capture.closed(l, e); calls.on('leg closed', closed); const eve = await client(app, 'eve@example.com')
   assert.equal((await ann.post('/api/owner/sip', { number: CUSTOMER, profile: 'carrier', minutes: 60 })).statusCode, 200)
-  await appendFile(log, sipMsg('INVITE sip:after@test SIP/2.0', 'call-a@test') + '2026-12-16 12:00:00.100 [NOTICE] switch_channel.c:1 New Channel sofia/carrier/x\n' + sipMsg('INVITE sip:other@test SIP/2.0', 'call-b@test') + sipMsg('SIP/2.0 200 OK', 'call-a@test', SECRETS) + sipMsg('BYE sip:after@test SIP/2.0', 'call-a@test'))
+  await appendFile(log, sipMsg('INVITE sip:after@test SIP/2.0', 'call-a@test') + '2026-12-16 12:00:00.100 [NOTICE] switch_channel.c:1 New Channel sofia/carrier/x\n' + sipMsg('INVITE sip:other@test SIP/2.0', 'call-b@test') + sipMsg('SIP/2.0 200 OK', 'call-a@test', SECRETS) + sipMsg('BYE sip:after@test SIP/2.0', 'call-a@test', '   X-Junk: a\0b'))
   // The customer's leg on the traced profile brings its messages; the browser leg is never traced, so it brings none.
   const x = await talking(); esl.vars.set(x.cust, { variable_sip_call_id: 'call-a@test', variable_sofia_profile_name: 'carrier' }); esl.vars.set(x.agent, { variable_sip_call_id: 'call-b@test', variable_sofia_profile_name: 'browser' })
   esl.drop(x.cust); const kept = async (id: string) => (await t.admin('select text, size from call_sip where call_id = $1', [id]))[0]; await until(() => kept(x.id), 'captured'); await until(() => !esl.up.size); await wait(30)
   const k = await kept(x.id); assert.match(k.text, /INVITE sip:after@test/); assert.match(k.text, /SIP\/2.0 200 OK/); assert.match(k.text, /BYE sip:after@test/); assert.doesNotMatch(k.text, /before|other@test|call-b|New Channel/); assert.equal(k.size, Buffer.byteLength(k.text))
   // No passwords: the digest answer, its nonces and the SRTP key are masked; the user name and realm stay.
   assert.match(k.text, /Proxy-Authorization: Digest username="acme", realm="sip.test", nonce="\*\*\*", uri="sip:x@test", response="\*\*\*", cnonce="\*\*\*", nc=00000001, opaque="\*\*\*"/); assert.match(k.text, /Authorization: Digest username="desk", realm="r", nonce="\*\*\*", response="\*\*\*"/)
-  assert.match(k.text, /a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:\*\*\*\|2\^20\|1:32/); assert.doesNotMatch(k.text, /n0nce|deadbeef|c0ffee|op4que|WVNfX19zZW1jdGwg|n2|r2/)
+  assert.match(k.text, /a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:\*\*\*\|2\^20\|1:32/); assert.match(k.text, /a=key-mgmt:mikey \*\*\*\n/); assert.doesNotMatch(k.text, /n0nce|deadbeef|c0ffee|op4que|WVNfX19zZW1jdGwg|AQAFgM0Xfl|n2|r2/)
+  assert.match(k.text, /X-Junk: ab\n/, 'a NUL byte in the log is dropped, the database takes none')
   // A leg is read from the last mark before it began: what came earlier is not its own, even with the same SIP call id.
   await capture.tidy(); const y = (await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, status) values ($1,'in',$2,$3,'bulkvs','answered') returning id", [co.id, CUSTOMER, LINE]))[0].id, later = { variable_sip_call_id: 'call-a@test', variable_sofia_profile_name: 'carrier', 'Caller-Channel-Created-Time': String((Date.now() + 10_000) * 1000) }
   await capture.closed({ tenantId: co.id, callId: y }, later); assert.equal(await kept(y), undefined); await appendFile(log, sipMsg('INFO sip:later@test SIP/2.0', 'call-a@test')); await capture.closed({ tenantId: co.id, callId: y }, later)
@@ -948,9 +960,10 @@ test('SIP capture: a call with the captured number keeps only its own messages s
   const big = path.join(dir, 'big.log'); await writeFile(big, Array.from({ length: 300 }, (_, i) => sipMsg(`OPTIONS sip:${i}@test SIP/2.0`, 'call-c@test', '   X-Pad: ' + 'x'.repeat(900))).join(''))
   const m = await sipMessages([{ file: big, from: 0 }], 'call-c@test'); assert.ok(m.cut); assert.ok(Buffer.byteLength(m.text) <= 200_000 && Buffer.byteLength(m.text) > 198_000, String(Buffer.byteLength(m.text))); assert.ok(m.text.endsWith(DASH + '\n'), 'whole messages only')
   await t.db.system('select sip_keep($1,$2,$3,$4)', [co.id, x.id, 'é'.repeat(150_000), 200_000]); const full = await kept(x.id); assert.ok(full.size <= 200_000 && full.size >= 199_997, String(full.size)); assert.equal(Buffer.byteLength(full.text), full.size)
-  await t.db.system('select sip_keep($1,$2,$3,$4)', [co.id, x.id, 'more', 200_000]); assert.equal((await kept(x.id)).size, full.size, 'nothing added once full')
+  const more = () => t.db.system('select sip_keep($1,$2,$3,$4)', [co.id, x.id, 'more', 200_000]); await more(); assert.equal((await kept(x.id)).size, 200_000, 'filled to the byte'); await more(); assert.equal((await kept(x.id)).size, 200_000, 'nothing added once full')
   // An expired capture turns tracing off at the next check, and so does a restart of the service or of FreeSWITCH.
   await t.admin("update sip_captures set until = now() - interval '1 minute'"); esl.sent = []; await capture.tidy(); assert.deepEqual(esl.sent, ['sofia profile carrier siptrace off', 'sched_del sip_capture_carrier', 'sofia tracelevel debug'])
+  const ends = () => t.admin("select detail->>'number' n, detail->>'ended' e from audit_log where action = 'sip_capture_stopped'"); assert.deepEqual(await ends(), [{ n: CUSTOMER, e: 'time' }], 'the journal shows it ended by time'); await capture.tidy(); assert.equal((await ends()).length, 1, 'once')
   const after = new FakeEsl(), fresh = new Capture(t.db, after, { log, delay: 0 }); void fresh; after.emit('up'); await until(() => after.sent.length === 5, 'off at start'); assert.deepEqual(after.sent, ['sofia profile carrier siptrace off', 'sched_del sip_capture_carrier', 'sofia profile phones siptrace off', 'sched_del sip_capture_phones', 'sofia tracelevel debug'])
   // FreeSWITCH rolls its log over: the capture finds its file again by inode, reads it from where it stood, then every newer file whole.
   const rot = path.join(dir, 'rot'); await mkdir(rot); const rl = path.join(rot, 'freeswitch.log'), roll = async () => { for (let i = 3; i >= 1; i--) await rename(`${rl}.${i}`, `${rl}.${i + 1}`).catch(() => {}); await rename(rl, rl + '.1') }
@@ -959,11 +972,12 @@ test('SIP capture: a call with the captured number keeps only its own messages s
   const now = Date.now() / 1000; for (const [f, ago] of [[rl + '.3', 300], [rl + '.2', 200], [rl + '.1', 100]] as const) await utimes(f, now - ago, now - ago)
   const parts = await since(rl, m0); assert.deepEqual(parts.map(p => [path.basename(p.file), p.from]), [['freeswitch.log.2', m0.size], ['freeswitch.log.1', 0], ['freeswitch.log', 0]])
   assert.deepEqual([...(await sipMessages(parts, 'call-r@test')).text.matchAll(/(\w+)@test SIP/g)].map(x => x[1]), ['first', 'second', 'third'])
-  assert.equal((await since(rl, { ino: 'gone', size: 5 })).length, 4, 'its file rolled away: every file is read')
+  await writeFile(rl + '.5.gz', 'packed'); assert.equal((await since(rl, { ino: 'gone', size: 5 })).length, 4, 'its file rolled away: every file is read, but no compressed one')
+  assert.deepEqual((await since(rl, { ino: 'gone', size: 5 }, (now - 150) * 1000)).map(p => path.basename(p.file)), ['freeswitch.log.1', 'freeswitch.log'], 'only files written since the capture began')
   // After 14 days the text goes; with its call it goes at once.
   await housekeeping(t.db, dir); assert.ok(await kept(x.id)); await t.admin("update call_sip set at = now() - interval '15 days'"); await housekeeping(t.db, dir); assert.equal(await kept(x.id), undefined)
   const gone = (await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, status) values ($1,'in',$2,$3,'bulkvs','answered') returning id", [co.id, CUSTOMER, LINE]))[0].id; await t.db.system('select sip_keep($1,$2,$3,$4)', [co.id, gone, 'x', 200_000]); await t.admin('delete from calls where id = $1', [gone]); assert.equal(await kept(gone), undefined)
-  await sipDone(app, dir)
+  calls.off('leg closed', closed); await sipDone(app, dir)
 })
 test('desk phones: added by MAC, each maker gets its own file, only through the company key, never another company’s phone', async () => {
   const app = web(); await role('ann', 'admin'); await role('eve', 'admin'); const ann = await client(app, 'ann@example.com'), eve = await client(app, 'eve@example.com'), get = (u: string) => app.inject({ url: u })

@@ -14,7 +14,7 @@ interface Link { name: string; email: string; token: string; hours: number }
 const usd = (n: number) => '$' + n.toFixed(2), clean = (s: string) => s.replace(/[^\d.]/g, '')
 const ErrorText = ({ children }: { children: string }) => children ? <p role="alert" style={{ color: 'var(--bad)' }}>{children}</p> : null
 
-/** For whoever runs this service. Figures and settings of all companies, never their customers or calls. */
+/** For whoever runs this service. Figures and settings of all companies, never their customers or calls, except the SIP messages of calls on a number the operator captures. */
 export function CompaniesPage() {
   const [tab, setTab] = useState<'companies' | 'plans' | 'server' | 'sip' | 'journal'>('companies'), seg = <Seg label="Show" value={tab} onChange={setTab} options={[['companies', 'Companies'], ['plans', 'Plans'], ['server', 'Server'], ['sip', 'SIP capture'], ['journal', 'Your steps']]} />
   return tab === 'plans' ? <PlansPage seg={seg} /> : tab === 'server' ? <Server seg={seg} /> : tab === 'sip' ? <SipCapture seg={seg} /> : tab === 'journal' ? <Journal seg={seg} /> : <Companies seg={seg} />

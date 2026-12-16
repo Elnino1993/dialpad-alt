@@ -97,7 +97,7 @@ export class Calls extends EventEmitter {
   constructor(db: Db, esl: Esl, cfg: Config) {
     super()
     this.db = db; this.esl = esl; this.cfg = cfg
-    esl.on('event', (e: Headers) => { if (e['Event-Name'] === 'CHANNEL_HANGUP_COMPLETE') { this.measure(e); this.onHangup(e['Unique-ID'], e['Hangup-Cause'] ?? ''); for (const m of this.monitors.values()) if (m.uuid === e['Unique-ID']) this.endMonitor(m); for (const i of this.intercoms.values()) if (i.a === e['Unique-ID'] || (i.b === e['Unique-ID'] && i.answeredAt)) this.endIntercom(i) } })
+    esl.on('event', (e: Headers) => { if (e['Event-Name'] === 'CHANNEL_HANGUP_COMPLETE') { this.measure(e); this.onHangup(e['Unique-ID'], e['Hangup-Cause'] ?? ''); this.closedLeg(e['Unique-ID']); for (const m of this.monitors.values()) if (m.uuid === e['Unique-ID']) this.endMonitor(m); for (const i of this.intercoms.values()) if (i.a === e['Unique-ID'] || (i.b === e['Unique-ID'] && i.answeredAt)) this.endIntercom(i) } })
     esl.on('up', () => { void this.reconcile().catch(e => console.error('reconcile:', e.message)); void this.loadDesks() })
     esl.on('event', (e: Headers) => { if (e['Event-Name'] !== 'CUSTOM' || e['profile-name'] !== 'phones') return; const id = deviceOf(e['from-user'] ?? e['user'] ?? ''); if (id) void this.deskEvent(id, e['Event-Subclass'] === 'sofia::register').catch(err => console.error('desk phone:', err.message)) })
   }
@@ -549,6 +549,8 @@ export class Calls extends EventEmitter {
     clearTimeout(this.gone.get(uuid)?.timer)
     const g = { ref, timer: setTimeout(() => { if (this.gone.get(uuid) === g) this.gone.delete(uuid) }, 4 * 3600_000).unref() }; this.gone.set(uuid, g)
   }
+  /** The leg has closed and its sound is saved: nothing needs to find it any more, also when the call lets go of it later. */
+  private closedLeg(uuid: string) { this.byLeg.delete(uuid); clearTimeout(this.gone.get(uuid)?.timer); this.gone.delete(uuid) }
   /** Runs before the call reacts to the hangup and forgets the leg. */
   private measure(e: Headers) {
     try {
