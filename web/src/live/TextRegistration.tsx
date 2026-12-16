@@ -4,6 +4,7 @@ import { Btn, Dialog, Field, Page, Seg, Table, Tag } from '../components/ui'
 import { dayTime, fmtPhone } from '../lib'
 import { toast } from '../store'
 import { api } from './api'
+import { CarrierOrders, type CarrierOrder } from './CarrierOrders'
 
 interface Address { street: string; unit: string; city: string; state: string; zip: string }
 interface Step { status: string; note: string | null; at: string; who: string; staff?: boolean }
@@ -93,7 +94,7 @@ export function TextRegistrationQueue({ seg }: { seg: ReactNode }) {
   </Page>
 }
 
-interface Case { company: string; brand: Brand | null; campaigns: Campaign[] }
+interface Case { company: string; brand: Brand | null; campaigns: Campaign[]; carrierOn: boolean; orders: CarrierOrder[] }
 function CompanyForms({ tenant, onClose }: { tenant: string; onClose: () => void }) {
   const [c, setC] = useState<Case>(), [err, setErr] = useState('')
   const load = useCallback(() => api<Case>('/owner/tendlc/' + tenant).then(setC).catch(e => setErr(e.message)), [tenant]); useEffect(() => { void load() }, [load])
@@ -101,16 +102,17 @@ function CompanyForms({ tenant, onClose }: { tenant: string; onClose: () => void
     {c && <>
       {c.brand && <Item title="Brand" tenant={tenant} kind="brand" status={c.brand.status} reason={c.brand.reason} events={c.brand.events ?? []} done={load}>
         <dl className="stack"><div><dt className="dim">Company</dt><dd>{c.brand.legalName}, EIN {c.brand.ein}, {TYPES[c.brand.entityType ?? ''] ?? c.brand.entityType}</dd></div><div><dt className="dim">Industry and website</dt><dd>{c.brand.vertical}, {c.brand.website}</dd></div><div><dt className="dim">Address</dt><dd>{addressText(c.brand.address)}</dd></div><div><dt className="dim">Contact</dt><dd>{c.brand.contactName}, {c.brand.contactEmail}, {fmtPhone(c.brand.contactPhone)}</dd></div></dl></Item>}
-      {c.campaigns.map(k => <Item key={k.id} title={`Campaign: ${k.useCase.replace(/_/g, ' ')}`} tenant={tenant} kind="campaign" id={k.id} status={k.status} reason={k.reason} events={k.events ?? []} done={load}>
+      {c.campaigns.map(k => <Item key={k.id} title={`Campaign: ${k.useCase.replace(/_/g, ' ')}`} tenant={tenant} kind="campaign" id={k.id} status={k.status} reason={k.reason} events={k.events ?? []} done={load}
+        carrier={<CarrierOrders kind="tendlc" on={c.carrierOn} orders={c.orders.filter(o => o.item === k.id)} canSend={k.status === 'submitted' && !!c.brand && ['submitted', 'approved'].includes(c.brand.status)} done={load} send={async () => { await api(`/owner/tendlc/${tenant}/carrier`, { campaignId: k.id }); return 'Sent to BulkVS.' }} />}>
         <dl className="stack"><div><dt className="dim">Description</dt><dd>{k.description}</dd></div><div><dt className="dim">Sample messages</dt><dd>{k.sampleMessages.map((m, i) => <div key={i}>{m}</div>)}</dd></div><div><dt className="dim">How customers agree</dt><dd>{k.optIn}</dd></div><div><dt className="dim">Stop words, help reply</dt><dd>{k.optOutKeywords.join(', ')}. {k.helpMessage}</dd></div><div><dt className="dim">Numbers</dt><dd>{k.numbers.map(fmtPhone).join(', ')}</dd></div></dl></Item>)}
       {!c.brand && c.campaigns.length === 0 && <p>Nothing sent yet.</p>}</>}
     <ErrorText>{err}</ErrorText></Dialog>
 }
 
-function Item({ title, tenant, kind, id, status: s, reason, events, done, children }: { title: string; tenant: string; kind: 'brand' | 'campaign'; id?: string; status: string; reason: string | null; events: Step[]; done: () => Promise<unknown>; children: ReactNode }) {
+function Item({ title, tenant, kind, id, status: s, reason, events, done, children, carrier }: { title: string; tenant: string; kind: 'brand' | 'campaign'; id?: string; status: string; reason: string | null; events: Step[]; done: () => Promise<unknown>; children: ReactNode; carrier?: ReactNode }) {
   const [next, setNext] = useState({ status: 'approved', reason: '', note: '' }), [err, setErr] = useState(''), [busy, setBusy] = useState(false)
   const change = async () => { setBusy(true); setErr(''); try { await api(`/owner/tendlc/${tenant}/status`, { kind, ...(id ? { campaignId: id } : {}), status: next.status, ...(next.status === 'rejected' ? { reason: next.reason } : {}), ...(next.note.trim() ? { note: next.note } : {}) }); toast('Status changed. The company got a mail.'); setNext({ status: 'approved', reason: '', note: '' }); await done() } catch (e) { setErr((e as Error).message) } finally { setBusy(false) } }
-  return <section className="stack"><h3>{title} {status(s)}</h3>{s === 'rejected' && reason && <p>{reason}</p>}{children}
+  return <section className="stack"><h3>{title} {status(s)}</h3>{s === 'rejected' && reason && <p>{reason}</p>}{children}{carrier}
     {s === 'submitted' && <div className="stack"><Field label="Answer"><select value={next.status} onChange={e => setNext({ ...next, status: e.target.value })}><option value="approved">Approved</option><option value="rejected">Rejected</option></select></Field>
       {next.status === 'rejected' && <Field label="Reason, the company sees it"><input maxLength={500} value={next.reason} onChange={e => setNext({ ...next, reason: e.target.value })} /></Field>}
       <Field label="Note, the company sees it in the mail and the history"><textarea rows={2} maxLength={1000} value={next.note} onChange={e => setNext({ ...next, note: e.target.value })} /></Field>

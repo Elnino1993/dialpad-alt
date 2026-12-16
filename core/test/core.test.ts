@@ -44,6 +44,7 @@ import { Capture, markOf, since, sipMessages, type ClosedLeg } from '../src/capt
 import { grade as soundGrade, parseLeg, QUALITY, verdict } from '../src/quality.ts'
 import { measure, Warning, type Sample } from '../../web/src/stand/linkStats.ts'
 import { purgeClosed } from '../src/leaving.ts'
+import { E911_TEXT } from '../src/carrierWork.ts'
 import { DEFAULT_TEXT, speechFile } from '../src/voice.ts'
 import { crc32, inflateRawSync } from 'node:zlib'
 
@@ -2486,7 +2487,7 @@ test('number purchase by the operator: owner and support for any open company wi
 test('BulkVS adapter against the pretend BulkVS: exchanges then tier 0 numbers, Basic sign-in, orders with the trunk group, only an Active answer for that number counts, refusals; off without credentials', async () => {
   const { fakeBulkvs } = await import('../../deploy/dev/carrier/bulkvs.mjs' as string), srv = fakeBulkvs({ user: 'u', key: 'k' }); await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok))
   const api = `http://127.0.0.1:${(srv.address() as net.AddressInfo).port}/api/v1.0`, c = bulkvs({ url: api, user: 'u', key: 'k', trunkGroup: 'Main' }), next = (x: object) => fetch(api + '/_test/next', { method: 'POST', body: JSON.stringify(x) })
-  const found = await c.searchNumbers({ areaCode: '305', limit: 5 }); assert.equal(found.length, 5); assert.deepEqual(found[0], { e164: '+13052000100', city: 'Miami', state: 'FL' })
+  const found = await c.searchNumbers({ areaCode: '305', limit: 5 }); assert.equal(found.length, 5); assert.deepEqual(found[0], { e164: '+13052000100', city: 'Miami', state: 'FL', mrc: 0.05, nrc: 0 })
   const all = await c.searchNumbers({ areaCode: '305', limit: 100 }); assert.equal(all.length, 40); assert.ok(all.every(n => n.e164.startsWith('+1305200')), 'tier 1 numbers are left out')
   assert.equal((await c.searchNumbers({ areaCode: '212' })).length, 20, 'limit 20 by default'); assert.deepEqual(await c.searchNumbers({ areaCode: '999' }), [], 'nothing for sale there')
   assert.deepEqual(await c.buyNumber('+13052000100'), { ok: true }); assert.deepEqual(((await (await fetch(api + '/_test/orders')).json()) as any[]).map((o: any) => [o.TN, o.trunkGroup]), [['13052000100', 'Main']])
@@ -2848,4 +2849,214 @@ test('suggest: the price of a suggested answer shows on the usage page with its 
   const list = await t.db.system('select id, ai from desk_companies($1)', [co.users[0]]); assert.equal(list.find(c => c.id === co.id)?.ai, .3); assert.equal(list.find(c => c.id === other.id)?.ai, .7)
   const m = (await t.db.system('select desk_money($1,$2,$3) m', [co.users[0], day, new Date(Date.now() + 864e5).toISOString().slice(0, 10)]))[0].m, a = m.companies.find((c: any) => c.id === co.id)
   assert.equal(Number(a.aiCost), .3); assert.equal(Number(a.margin), Math.round((a.netCents / 100 - Number(a.carrierCost) - .3) * 100) / 100, 'the margin takes it off')
+})
+// BulkVS by its API: 911, 10DLC, porting, releases. Staff here: own (owner of the service), eve (support), bil (billing); ann is the company's admin and owner.
+const carrierApp = async (carrier: FakeCarrier | null) => { const dir = await mkdtemp(path.join(tmpdir(), 'carrier-')), mail = new MemoryMailer(), vault = new Vault('k'); return { dir, mail, vault, app: build(t.db, calls, new SipLogins('phone.test'), { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: dir, speak: fakeSpeak, vault, mail, carrier }) } }
+const carrierStaff = async (app: ReturnType<typeof build>) => {
+  await t.admin("delete from user_totp where user_id in (select id from users where email in ('own@example.com','bil@example.com'))"); await t.admin("delete from users where email in ('own@example.com','bil@example.com')") // what a failed test left
+  await role('ann', 'admin'); await t.admin('update users set owner = (id = $1) where tenant_id = $2', [co.users[0], co.id])
+  for (const [e, r] of [['own@example.com', 'owner'], ['bil@example.com', 'billing']]) await t.admin("insert into users (tenant_id, email, name, role, password_hash, operator_role) select tenant_id, $1, $1, 'agent', password_hash, $2 from users where email = 'eve@example.com'", [e, r])
+  await t.admin("update users set operator_role = 'support' where email = 'eve@example.com'")
+  const c = { ann: await client(app, 'ann@example.com'), own: await client(app, 'own@example.com'), sup: await client(app, 'eve@example.com'), bil: await client(app, 'bil@example.com') }
+  await t.admin("insert into user_totp (user_id, secret, confirmed) select id, 'x', true from users where operator_role is not null on conflict (user_id) do update set confirmed = true") // after signing in: no code is asked
+  return c
+}
+const carrierDone = async (app: ReturnType<typeof build>, dir: string) => {
+  await t.admin('update numbers set e911_address_id = null, e911_state = null, e911_reason = null, e911_sent_address = null, e911_at = null'); await t.admin('delete from e911_addresses')
+  await t.admin('delete from carrier_orders'); await t.admin('delete from tendlc_events'); await t.admin('delete from tendlc_campaigns'); await t.admin('delete from tendlc_brands'); await t.admin('delete from port_events'); await t.admin('delete from port_requests')
+  await t.admin("delete from numbers where e164 not in ($1, '+12125550140')", [LINE]); await t.admin('delete from carrier_releases')
+  await t.admin("delete from audit_log where tenant_id is null and detail->>'by' in ('bulkvs', 'carrier') or action like 'e911%' or action like 'tendlc%' or action like 'port%' or action like 'number%'")
+  await t.admin('delete from user_totp'); await t.admin("delete from users where email in ('own@example.com','bil@example.com')"); await t.admin('update users set operator_role = null'); await t.admin('update users set owner = false')
+  for (const w of ['ann', 'bob', 'eve']) await role(w, 'agent'); await app.close(); await rm(dir, { recursive: true })
+}
+const bulkvsJournal = (action: string) => t.admin('select detail from audit_log where tenant_id is null and action = $1 order by id', [action]).then(r => r.map(x => x.detail))
+
+test('911 at BulkVS: a number’s address is checked and sent, sent again when the place changes, taken off when it goes; the company reads fixed texts, the operator the carrier’s words; 911 calls stay blocked', async () => {
+  const carrier = new FakeCarrier(), { dir, app } = await carrierApp(carrier), { ann, own, sup: eve } = await carrierStaff(app), url = '/api/admin/e911'
+  const place = { label: 'Main', line1: '704 N King St', line2: 'Suite 500', city: 'Wilmington', state: 'DE', zip: '19801' }, a = (await ann.post(url + '/addresses', place)).json().id
+  const mine = async () => (await ann.get(url)).json().numbers.find((n: any) => n.e164 === LINE), check = async () => (await ann.get(url)).json().addresses.find((x: any) => x.id === a).check
+  assert.deepEqual(await mine(), { e164: LINE, addressId: null, byHand: false, state: null, stateText: null, reason: null }); await wait(20); assert.equal(carrier.log.length, 0, 'an address no number uses is not sent')
+  assert.equal((await ann.put(url + '/assign', { kind: 'number', id: '+12125550140', addressId: a })).statusCode, 404, 'another company’s number'); assert.equal((await eve.put(url + '/assign', { kind: 'number', id: LINE, addressId: null })).statusCode, 403)
+  assert.equal((await ann.put(url + '/assign', { kind: 'number', id: co.users[0], addressId: a })).statusCode, 404, 'a number is its number')
+  assert.equal((await ann.put(url + '/assign', { kind: 'number', id: LINE, addressId: a })).statusCode, 200)
+  await until(async () => (await mine()).state === 'sent', 'sent'); assert.equal((await mine()).stateText, 'Sent to the carrier'); assert.equal(await check(), 'valid')
+  assert.deepEqual(carrier.e911.get(LINE), { name: 'A', address: 'A704 N King St|Suite 500|Wilmington|DE|19801' }, 'the company’s name for the dispatcher, the checked address')
+  // A new name alone changes nothing at the carrier; a new place is checked and sent again.
+  let n = carrier.log.length; assert.equal((await ann.put(url + '/addresses/' + a, { ...place, label: 'HQ' })).statusCode, 200); await wait(30); assert.equal(carrier.log.length, n)
+  assert.equal((await ann.put(url + '/addresses/' + a, { ...place, line1: '706 N King St' })).statusCode, 200); await until(() => carrier.e911.get(LINE)?.address.startsWith('A706'), 'sent again'); await until(async () => (await mine()).state === 'sent')
+  // An address the carrier cannot find: the company is told to fix it, in our words.
+  carrier.badStreets.add('1 Nowhere Rd'); await ann.put(url + '/addresses/' + a, { ...place, line1: '1 Nowhere Rd' }); await until(async () => (await mine()).state === 'failed', 'failed')
+  const r = await ann.get(url); assert.equal((await mine()).reason, E911_TEXT.invalid); assert.equal(await check(), 'invalid'); assert.equal(r.body.includes('INVALID ADDRESS'), false, 'not the carrier’s words')
+  assert.equal((await bulkvsJournal('e911_address_invalid')).at(-1).error, 'INVALID ADDRESS')
+  // The carrier refuses the number: the operator sees why; it is tried again a day later.
+  carrier.fail.setE911 = 'refused'; await ann.put(url + '/addresses/' + a, place); await until(async () => (await mine()).state === 'failed' && (await mine()).reason === E911_TEXT.refused, 'refused')
+  const j = (await own.get('/api/owner/journal')).json().find((x: any) => x.action === 'e911_refused'); assert.deepEqual([j.company, j.operator, j.detail.number, j.detail.error], ['A', 'BulkVS', LINE, 'setE911: refused by the carrier'])
+  assert.equal((await ann.get('/api/admin')).body.includes('refused by the carrier'), false, 'the company’s log has none of it')
+  await app.carrierTick(); assert.equal((await mine()).state, 'failed', 'not every hour'); await t.admin("update numbers set e911_at = now() - interval '2 days' where e164 = $1", [LINE]); await app.carrierTick(); assert.equal((await mine()).state, 'sent')
+  // No clear answer: it waits, and the hourly check finishes it.
+  carrier.fail.setE911 = 'unclear'; n = carrier.calls('setE911').length; await ann.put(url + '/addresses/' + a, { ...place, line1: '710 N King St' }); await until(() => carrier.calls('setE911').length > n, 'asked')
+  await wait(20); assert.equal((await mine()).state, 'waiting'); assert.equal((await mine()).stateText, 'Waiting'); await app.carrierTick(); assert.equal((await mine()).state, 'sent'); assert.ok(carrier.e911.get(LINE)?.address.startsWith('A710'))
+  // Taken away, or the address deleted: the record at the carrier goes.
+  assert.equal((await ann.put(url + '/assign', { kind: 'number', id: LINE, addressId: null })).statusCode, 200); await until(() => !carrier.e911.has(LINE), 'removed'); await until(async () => (await mine()).state === null)
+  await ann.put(url + '/assign', { kind: 'number', id: LINE, addressId: a }); await until(() => carrier.e911.has(LINE)); await until(async () => (await mine()).state === 'sent')
+  assert.equal((await ann.del(url + '/addresses/' + a)).statusCode, 200); await until(() => !carrier.e911.has(LINE), 'gone with the address'); await until(async () => (await mine()).state === null); assert.equal((await mine()).addressId, null)
+  // A number at another carrier is sent by the operator by hand.
+  await t.admin("insert into numbers (e164, tenant_id, carrier) values ('+13055550177', $1, 'telnyx')", [co.id]); assert.equal((await ann.get(url)).json().numbers.find((x: any) => x.e164 === '+13055550177').byHand, true)
+  await assert.rejects(calls.dial(me(), '911', why), 'still blocked'); await carrierDone(app, dir)
+})
+
+test('10DLC at BulkVS: staff send a sent campaign with its brand; the order and fee are kept, the fee shown to the owner only; refusals and unclear answers reach the journal; the hourly check approves it once staff enter its id', async () => {
+  const carrier = new FakeCarrier(), { dir, mail, app } = await carrierApp(carrier), { ann, own, sup, bil } = await carrierStaff(app), url = '/api/admin/tendlc', q = `/api/owner/tendlc/${co.id}`
+  assert.equal((await ann.put(url + '/brand', BRAND)).statusCode, 200); const cid = (await ann.post(url + '/campaigns', CAMPAIGN)).json().id, send = (c = own) => c.post(q + '/carrier', { campaignId: cid })
+  let r = await send(); assert.equal(r.statusCode, 404, 'a draft is not there for staff'); assert.equal((await ann.post(url + '/brand/submit')).statusCode, 200); assert.equal((await ann.post(`${url}/campaigns/${cid}/submit`)).statusCode, 200)
+  for (const x of [await send(bil), await send(ann), await bil.get(q)]) assert.equal(x.statusCode, 403, 'billing and the company never')
+  carrier.fail.registerCampaign = 'refused'; r = await send(); assert.equal(r.statusCode, 409); assert.equal(r.json().message, 'BulkVS refused the registration. Its reason is in the journal.'); assert.equal((await bulkvsJournal('tendlc_carrier_refused')).at(-1).error, 'registerCampaign: refused by the carrier')
+  carrier.fail.registerCampaign = 'unclear'; r = await send(); assert.equal(r.statusCode, 502); assert.match(r.json().message, /may have been filed and paid/)
+  r = await send(); assert.equal(r.statusCode, 409, 'not again until staff looked'); let o = (await own.get(q)).json().orders; assert.deepEqual(o.map((x: any) => x.state), ['unknown', 'failed'])
+  assert.equal((await own.post(`/api/owner/carrier-orders/${o[0].id}/checked`, {})).statusCode, 200, 'nothing was filed'); assert.equal((await own.post(`/api/owner/carrier-orders/${o[0].id}/checked`, {})).statusCode, 404)
+  r = await sup.post(q + '/carrier', { campaignId: cid }); assert.equal(r.statusCode, 200, r.body); const sent = carrier.calls('registerCampaign').at(-1) as any
+  assert.deepEqual([sent.reference, sent.legalName, sent.ein, sent.entityType, sent.contactPhone, sent.address.street, sent.samples.length, sent.optOutKeywords], [cid, 'Harbor Plumbing LLC', '12-3456789', 'private', '+13055550188', '1 Harbor Way', 2, ['STOP']])
+  o = (await own.get(q)).json().orders; assert.deepEqual([o[0].state, o[0].orderId, o[0].feeCents], ['pending', r.json().orderId, 3600]); assert.equal((await sup.get(q)).json().orders[0].feeCents, null, 'support sees no money')
+  assert.equal(JSON.stringify((await ann.get(url)).json()).includes(r.json().orderId), false); assert.equal((await ann.get(url)).json().campaigns[0].status, 'submitted', 'the company’s form says Sent')
+  assert.equal((await send()).statusCode, 409, 'one open order')
+  // Every hour, but only with the campaign's id from BulkVS. (An hour back, with the sending before it.)
+  await t.admin("update carrier_orders set created_at = created_at - interval '1 hour'"); await t.admin("update tendlc_events set at = at - interval '1 hour'"); await app.carrierTick(); assert.equal(carrier.calls('campaignApproved').length, 0)
+  assert.equal((await own.post(`/api/owner/carrier-orders/${o[0].id}/tcr`, { tcr: 'C W' })).statusCode, 400); assert.equal((await own.post(`/api/owner/carrier-orders/${o[0].id}/tcr`, { tcr: ' cw1549 ' })).statusCode, 200)
+  await app.carrierTick(); assert.deepEqual(carrier.calls('campaignApproved'), ['CW1549']); assert.equal((await own.get(q)).json().orders[0].carrierStatus, 'not found')
+  carrier.campaigns.set('CW1549', false); await app.carrierTick(); assert.equal((await ann.get(url)).json().campaigns[0].status, 'submitted')
+  carrier.campaigns.set('CW1549', true); const mails = mail.sent.length; await app.carrierTick(); const d = (await ann.get(url)).json(); assert.deepEqual([d.brand.status, d.campaigns[0].status], ['approved', 'approved'], 'the brand with it')
+  await until(() => mail.sent.length > mails, 'mail'); assert.match(mail.sent.at(-1)!.subject, /approved/); assert.equal((await own.get(q)).json().orders[0].state, 'done')
+  const j = (await own.get('/api/owner/journal')).json().find((x: any) => x.action === 'tendlc_status_changed'); assert.deepEqual([j.operator, j.detail.status, j.detail.tcr], ['BulkVS', 'approved', 'CW1549'])
+  await app.carrierTick(); assert.equal(carrier.calls('campaignApproved').length, 3, 'not asked again once done')
+  // Rejected by staff and sent again by the company: the old order's approval is not the new campaign's. One campaign id, one order.
+  const c2 = (await ann.post(url + '/campaigns', CAMPAIGN)).json().id; assert.equal((await ann.post(`${url}/campaigns/${c2}/submit`)).statusCode, 200)
+  assert.equal((await own.post(q + '/carrier', { campaignId: c2 })).statusCode, 200); const o2 = (await own.get(q)).json().orders.find((x: any) => x.item === c2)
+  assert.equal((await own.post(`/api/owner/carrier-orders/${o2.id}/tcr`, { tcr: 'CW1549' })).statusCode, 409, 'another order has it'); assert.equal((await own.post(`/api/owner/carrier-orders/${o2.id}/tcr`, { tcr: 'CW2000' })).statusCode, 200)
+  assert.equal((await own.post(q + '/status', { kind: 'campaign', campaignId: c2, status: 'rejected', reason: 'Samples lack the company name.' })).statusCode, 200); assert.equal((await ann.post(`${url}/campaigns/${c2}/submit`)).statusCode, 200)
+  carrier.campaigns.set('CW2000', true); await t.admin("update carrier_orders set created_at = created_at - interval '1 hour' where id = $1", [o2.id]); await app.carrierTick()
+  assert.equal((await ann.get(url)).json().campaigns.find((x: any) => x.id === c2).status, 'submitted', 'staff send it again'); assert.equal((await own.get(q)).json().orders.find((x: any) => x.id === o2.id).state, 'failed')
+  // A closed company: nothing more; without the API key, by hand.
+  await t.admin("update tenants set closed_at = now(), delete_after = now() + interval '60 days' where id = $1", [co.id]); r = await own.post(q + '/carrier', { campaignId: c2 }); assert.equal(r.statusCode, 409); assert.match(r.json().message, /closed/); await t.admin('update tenants set closed_at = null, delete_after = null where id = $1', [co.id])
+  const off = await carrierApp(null), totp = "user_totp where user_id = (select id from users where email = 'own@example.com')"; await t.admin('delete from ' + totp); const offOwn = await client(off.app, 'own@example.com')
+  await t.admin("insert into user_totp (user_id, secret, confirmed) select id, 'x', true from users where email = 'own@example.com'"); r = await offOwn.post(q + '/carrier', { campaignId: c2 }); assert.equal(r.statusCode, 503); assert.equal(r.json().code, 'carrier-off'); await off.app.close(); await rm(off.dir, { recursive: true })
+  await carrierDone(app, dir)
+})
+
+test('porting at BulkVS: numbers the carrier cannot take are refused on entry; staff send a received move with the signed letter and the bill; the carrier’s date and finish move it on and add the numbers; problems reach the journal', async () => {
+  const carrier = new FakeCarrier(), { dir, mail, vault, app } = await carrierApp(carrier), { ann, own, bil } = await carrierStaff(app)
+  const address = { street: '1 Harbor Way', unit: 'Suite 4', city: 'Miami', state: 'FL', zip: '33101' }, form = { numbers: ['3055550109', '3055550110'], carrier: 'Old Phone Co', accountNumber: 'AC-555', pin: '9876', authorizedName: 'Ann Example', address, notes: '' }
+  carrier.notPortable.add('+13055550109'); let r = await ann.post('/api/admin/porting', form); assert.equal(r.statusCode, 400); assert.match(r.json().message, /cannot be moved to us: \(305\) 555-0109\./); assert.equal(await t.admin('select 1 from port_requests').then(x => x.length), 0)
+  carrier.fail.portability = 'unclear'; r = await ann.post('/api/admin/porting', { ...form, numbers: ['3055550111'] }); assert.equal(r.statusCode, 200, 'no clear answer: taken, staff see later')
+  assert.equal((await ann.patch(`/api/admin/porting/${r.json().id}`, { numbers: ['3055550109'] })).statusCode, 400, 'on a change too, from what the carrier said within the hour'); assert.equal(carrier.calls('portability').filter(x => x === '+13055550109').length, 1)
+  await mkdir(path.join(dir, 'porting', co.id), { recursive: true }); await writeFile(path.join(dir, 'porting', co.id, 'b1.pdf'), PDF)
+  const add = async (numbers: string[]) => { const id = (await t.admin(`insert into port_requests (tenant_id, numbers, carrier, account_number, pin_encrypted, authorized_name, service_address, loa_name, loa_signed_at, loa_ip, bill_file, bill_type, status, created_by)
+    values ($1, $2, 'Old Phone Co', 'AC-1', $3, 'Ann Example', $4, 'Ann Example', now(), '203.0.113.9', $5, 'application/pdf', 'submitted', $6) returning id`, [co.id, numbers, vault.seal(Buffer.from('4321')), JSON.stringify(address), `porting/${co.id}/b1.pdf`, co.users[0]]))[0].id as string
+    await t.admin("insert into port_events (tenant_id, request_id, status, by_user) values ($1,$2,'submitted',$3)", [co.id, id, co.users[0]]); return id }
+  const MOVED = '+13055550121', TWO = '+13055550122', id = await add([MOVED, TWO]), q = `/api/owner/porting/${id}`, state = async () => (await own.get(q)).json()
+  for (const x of [await bil.post(q + '/carrier', {}), await ann.post(q + '/carrier', {})]) assert.equal(x.statusCode, 403)
+  for (const due of ['2020-01-06', '2030-01-05']) assert.equal((await own.post(q + '/carrier', { due })).statusCode, 400, due + ': past, or a Saturday')
+  carrier.fail.portIn = 'refused'; r = await own.post(q + '/carrier', {}); assert.equal(r.statusCode, 409); assert.equal(r.json().message, 'BulkVS refused the order. Its reason is in the journal.'); assert.equal((await state()).status, 'submitted')
+  assert.equal((await bulkvsJournal('port_carrier_refused')).at(-1).error, 'portIn: refused by the carrier')
+  const mails = mail.sent.length; r = await own.post(q + '/carrier', { due: '2030-01-07' }); assert.equal(r.statusCode, 200, r.body); assert.equal(r.json().attached, true)
+  const p = carrier.ports.get(r.json().orderId)!; assert.deepEqual([p.order.reference, p.order.numbers, p.order.accountNumber, p.order.pin, p.order.name, p.order.contact, p.order.address.unit, p.order.due], [id, [MOVED, TWO], 'AC-1', '4321', 'A', 'Ann Example', 'Suite 4', '2030-01-07'])
+  assert.deepEqual(p.files.map(f => [f.name, f.type]), [['Letter_Of_Authorization.pdf', 'application/pdf'], ['Bill.pdf', 'application/pdf']]); assert.deepEqual(p.files[1].data, PDF)
+  const loa = p.files[0].data.toString('latin1'); assert.match(loa, /^%PDF-1\.4/); assert.match(loa, /Signed electronically by typing the name "Ann Example"/); assert.match(loa, /203\.0\.113\.9/); assert.match(loa, /%%EOF\n$/)
+  let s = await state(); assert.equal(s.status, 'sent'); assert.deepEqual([s.orders[0].state, s.orders[0].orderId, s.orders[0].attached], ['pending', r.json().orderId, true]); assert.equal(s.carrierOn, true)
+  await until(() => mail.sent.length > mails, 'mail'); assert.match(mail.sent.at(-1)!.text, /sent the request to your current carrier/); assert.equal(mail.sent.at(-1)!.text.includes(r.json().orderId), false)
+  assert.equal((await own.post(q + '/carrier', {})).statusCode, 409, 'once')
+  await t.admin("update port_requests set status = 'submitted' where id = $1", [id]); r = await ann.post(`/api/admin/porting/${id}/cancel`); assert.equal(r.statusCode, 409, 'not while BulkVS has it'); await t.admin("update port_requests set status = 'sent' where id = $1", [id])
+  // The carrier's answers, every hour; an order younger than five minutes is left to the staff action that placed it.
+  await t.admin("update carrier_orders set created_at = created_at - interval '1 hour'"); await app.carrierTick(); assert.equal((await state()).status, 'sent', 'submitted at the carrier: nothing new')
+  p.lines = [{ e164: MOVED, status: 'FOC', due: '2030-01-07' }, { e164: TWO, status: 'FOC', due: '2030-01-07' }]; await app.carrierTick(); s = await state(); assert.deepEqual([s.status, s.focDate], ['scheduled', '2030-01-07']); await app.carrierTick(); assert.equal((await state()).events.filter((e: any) => e.status === 'scheduled').length, 1)
+  p.lines[1] = { e164: TWO, status: 'EXCEPTION', reason: 'Address Mismatch' }; await app.carrierTick(); await app.carrierTick()
+  const problems = await bulkvsJournal('port_carrier_problem'); assert.equal(problems.length, 1, 'once while it stays so'); assert.deepEqual(problems[0].numbers[1], { number: TWO, status: 'EXCEPTION', reason: 'Address Mismatch' }); assert.equal((await state()).status, 'scheduled')
+  assert.equal(JSON.stringify((await ann.get(`/api/admin/porting/${id}`)).json()).includes('Mismatch'), false, 'staff decide what the company hears')
+  await t.admin("insert into numbers (e164, tenant_id, carrier) values ($1, $2, 'bulkvs')", [TWO, other.id])
+  p.lines = [{ e164: MOVED, status: 'COMPLETE' }, { e164: TWO, status: 'COMPLETE' }]; await app.carrierTick(); s = await state(); assert.equal(s.status, 'done'); assert.equal(s.orders[0].state, 'done')
+  assert.deepEqual(await t.admin('select tenant_id, carrier from numbers where e164 = $1', [MOVED]), [{ tenant_id: co.id, carrier: 'bulkvs' }]); assert.deepEqual((await t.admin('select tenant_id from numbers where e164 = $1', [TWO])).map(x => x.tenant_id), [other.id], 'never taken over')
+  assert.equal((await bulkvsJournal('port_carrier_update')).at(-1).notAdded[0].why, 'Belongs to another company. Not moved over.'); assert.deepEqual((await t.admin("select detail->>'by' b from audit_log where tenant_id = $1 and action = 'number_added'", [co.id])).map(x => x.b), ['bulkvs'])
+  // Files that did not go are sent with the next check.
+  const id2 = await add(['+13055550123']); carrier.fail.portAttach = 'unclear'; r = await own.post(`/api/owner/porting/${id2}/carrier`, {}); assert.equal(r.json().attached, false); assert.equal((await bulkvsJournal('port_attach_failed')).length, 1)
+  await app.carrierTick(); assert.equal(carrier.ports.get(r.json().orderId)!.files.length, 0, 'not within five minutes'); await t.admin("update carrier_orders set created_at = created_at - interval '1 hour'"); await app.carrierTick(); assert.equal(carrier.ports.get(r.json().orderId)!.files.length, 2); assert.equal((await own.get(`/api/owner/porting/${id2}`)).json().orders[0].attached, true)
+  // Closed while the order was being placed: staff are told to stop it at BulkVS, nothing more is sent.
+  const id4 = await add(['+13055550125']); carrier.onPortIn = () => t.admin("update tenants set closed_at = now(), delete_after = now() + interval '60 days' where id = $1", [co.id])
+  r = await own.post(`/api/owner/porting/${id4}/carrier`, {}); carrier.onPortIn = undefined; await t.admin('update tenants set closed_at = null, delete_after = null where id = $1', [co.id])
+  assert.equal(r.statusCode, 409); assert.match((await bulkvsJournal('port_carrier_problem')).at(-1).error, /became closed.*Cancel the order at BulkVS/); assert.equal(carrier.calls('portAttach').filter(x => x === r.json().orderId).length, 0)
+  // Cancelled here by staff while BulkVS still has it: journaled once when the order is closed.
+  const before = (await bulkvsJournal('port_carrier_problem')).length; await t.admin("update port_requests set status = 'cancelled' where id = $1", [id2]); await t.admin("update carrier_orders set created_at = created_at - interval '1 hour'")
+  await app.carrierTick(); await app.carrierTick(); const after = await bulkvsJournal('port_carrier_problem'); assert.equal(after.length, before + 1); assert.match(after.at(-1).error, /cancelled here while BulkVS still has the order/)
+  // No clear answer: may have been placed. Staff look, and say which order it is.
+  const id3 = await add(['+13055550124']); carrier.fail.portIn = 'unclear'; r = await own.post(`/api/owner/porting/${id3}/carrier`, {}); assert.equal(r.statusCode, 502); assert.equal((await bulkvsJournal('port_carrier_unknown')).length, 1)
+  const o3 = (await own.get(`/api/owner/porting/${id3}`)).json().orders[0]; assert.equal(o3.state, 'unknown'); assert.equal((await own.post(`/api/owner/carrier-orders/${o3.id}/checked`, { orderId: 'X 1' })).statusCode, 400)
+  assert.equal((await own.post(`/api/owner/carrier-orders/${o3.id}/checked`, { orderId: '140999' })).statusCode, 200); assert.deepEqual(((await own.get(`/api/owner/porting/${id3}`)).json().orders[0]).orderId, '140999')
+  await carrierDone(app, dir)
+})
+
+test('releasing numbers: staff taking a BulkVS number away give it back at once, a failure is tried every hour and journaled; a deleted company’s numbers go back; a number ours again is kept; others by hand', async () => {
+  const carrier = new FakeCarrier(), { dir, app } = await carrierApp(carrier), { own, sup } = await carrierStaff(app), num = (e: string, kind = 'bulkvs') => t.admin('insert into numbers (e164, tenant_id, carrier) values ($1, $2, $3)', [e, other.id, kind])
+  const drop = (e: string, c = own) => c.del(`/api/owner/companies/${other.id}/numbers/${e}`)
+  await num('+13052000170'); let r = await drop('+13052000170', sup); assert.equal(r.statusCode, 200); assert.equal(r.json().released, 'yes'); assert.deepEqual(carrier.released, ['+13052000170'])
+  assert.deepEqual((await bulkvsJournal('number_released')).map(x => [x.number, x.company]), [['+13052000170', 'B']])
+  await num('+13052000172'); carrier.fail.releaseNumber = 'refused'; r = await drop('+13052000172'); assert.equal(r.json().released, 'later'); assert.equal((await bulkvsJournal('number_release_failed')).at(-1).error, 'releaseNumber: refused by the carrier')
+  carrier.fail.releaseNumber = 'unclear'; await app.carrierTick(); assert.equal((await bulkvsJournal('number_release_failed')).length, 1, 'once a day'); await app.carrierTick(); assert.ok(carrier.released.includes('+13052000172'))
+  await num('+13052000173', 'telnyx'); r = await drop('+13052000173'); assert.equal(r.json().released, 'by hand'); assert.equal((await t.admin("select 1 from carrier_releases where e164 = '+13052000173'")).length, 0)
+  // Two weeks of refusals: given up, once in the journal.
+  await num('+13052000174'); carrier.fail.releaseNumber = 'refused'; await drop('+13052000174'); await t.admin("update carrier_releases set queued_at = now() - interval '15 days' where e164 = '+13052000174'")
+  carrier.fail.releaseNumber = 'refused'; await app.carrierTick(); assert.equal((await bulkvsJournal('number_release_abandoned')).length, 1); await app.carrierTick(); assert.equal(carrier.released.includes('+13052000174'), false)
+  // Taken away and given to a company again before the hour: kept.
+  await num('+13052000175'); await t.admin("delete from numbers where e164 = '+13052000175'"); await num('+13052000175'); await app.carrierTick(); assert.equal(carrier.released.includes('+13052000175'), false); assert.equal((await t.admin("select outcome from carrier_releases where e164 = '+13052000175'"))[0].outcome, 'kept')
+  // A closed company may be reopened: staff take none of its numbers away.
+  await num('+13052000177'); await t.admin("update tenants set closed_at = now(), delete_after = now() + interval '60 days' where id = $1", [other.id]); r = await drop('+13052000177'); await t.admin('update tenants set closed_at = null, delete_after = null where id = $1', [other.id])
+  assert.equal(r.statusCode, 409); assert.match(r.json().message, /closed/); assert.equal(carrier.released.includes('+13052000177'), false); assert.equal((await t.admin("select 1 from numbers where e164 = '+13052000177'")).length, 1)
+  // A company deleted 60 days after closing, with a move still open at BulkVS: its numbers go back, and the open order is left to staff in the journal.
+  const h = await t.company('H', '+13052000176', ['hal']); await t.admin("update tenants set closed_at = now() - interval '61 days', delete_after = now() - interval '1 day' where id = $1", [h.id])
+  const pr = (await t.admin("insert into port_requests (tenant_id, numbers, status) values ($1, '{+13055550130}', 'sent') returning id", [h.id]))[0].id; await t.admin("insert into carrier_orders (company_id, kind, item_id, order_id, state) values ($1, 'port', $2, '777', 'pending')", [h.id, pr])
+  assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir, carrier })).deleted, ['H']); assert.ok(carrier.released.includes('+13052000176')); assert.equal((await bulkvsJournal('number_released')).at(-1).company, 'H')
+  const left = (await bulkvsJournal('port_carrier_problem')).at(-1); assert.deepEqual([left.company, left.order, left.numbers], ['H', '777', ['+13055550130']]); assert.equal((await t.admin('select 1 from carrier_orders where company_id = $1', [h.id])).length, 0)
+  await carrierDone(app, dir)
+})
+
+test('number prices: a number costing more a month than the plan’s number price, or anything once, is never offered; without a plan only the one-time charge counts; the prices are not shown', async () => {
+  const carrier = new FakeCarrier(), app = shopApp(carrier); await role('ann', 'admin'); await t.admin('update tenants set can_add_numbers = true where id = $1', [co.id]); const ann = await client(app, 'ann@example.com')
+  carrier.stock.push({ e164: '+13052000181', city: 'Miami', state: 'FL', mrc: 4.51, nrc: 0 }, { e164: '+13052000182', city: 'Miami', state: 'FL', mrc: 4.5, nrc: 0 })
+  const [plan] = await t.admin("insert into plans (name, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, numbers_included) values ('Numbers', 2000, 1000, 2, 450, 5) returning id"); await t.admin('update tenants set plan_id = $2 where id = $1', [co.id, plan.id])
+  const r = (await ann.get('/api/admin/numbers/available?areaCode=305')).json(), got = r.numbers.map((n: any) => n.e164)
+  assert.ok(got.includes('+13052000182'), 'at the plan’s price'); assert.equal(got.includes('+13052000181'), false, 'above it'); assert.equal(got.includes('+13052000180'), false, 'a one-time charge'); assert.equal(JSON.stringify(r).includes('mrc'), false); assert.equal('numberCents' in r, false)
+  await shopDone(app)
+})
+
+test('BulkVS adapter, the rest of the API against the pretend BulkVS: 911 addresses and records, portability, port orders with files and their status, campaigns and their approval, releases; the key is never in an error', async () => {
+  const { fakeBulkvs } = await import('../../deploy/dev/carrier/bulkvs.mjs' as string), srv = fakeBulkvs({ user: 'u', key: 'secret-key' }); await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok))
+  const api = `http://127.0.0.1:${(srv.address() as net.AddressInfo).port}/api/v1.0`, c = bulkvs({ url: api, user: 'u', key: 'secret-key', trunkGroup: 'Main' }), post = (p: string, x: object) => fetch(api + p, { method: 'POST', body: JSON.stringify(x) }), state = async () => (await fetch(api + '/_test/state')).json() as Promise<any>
+  const found = await c.searchNumbers({ areaCode: '305', limit: 1 }); assert.deepEqual(found[0], { e164: '+13052000100', city: 'Miami', state: 'FL', mrc: 0.05, nrc: 0 }, 'with its prices')
+  // 911
+  const place = { street: '704 N. King St.', unit: 'STE 500', city: 'Wilmington', state: 'DE', zip: '19801' }, ok = await c.validateAddress(place), aid = (ok as { id: string }).id; assert.equal(ok.valid, true)
+  assert.deepEqual(await c.validateAddress({ ...place, street: '1 Nowhere Rd' }), { valid: false, reason: 'INVALID ADDRESS' })
+  await c.buyNumber('+13052000100'); await c.setE911('+13052000100', 'Harbor Plumbing', aid); assert.deepEqual((await state()).e911['13052000100'], { 'Caller Name': 'Harbor Plumbing', AddressID: aid })
+  await assert.rejects(c.setE911('+13052000101', 'Harbor', aid), CarrierRefused, 'not our number'); await assert.rejects(c.setE911('+13052000100', 'A name much longer than twenty', aid), CarrierRefused)
+  await c.removeE911('+13052000100'); await c.removeE911('+13052000100'); assert.deepEqual((await state()).e911, {}, 'gone, and gone again is no error')
+  await post('/_test/next', { path: 'POST /e911Record', status: 503, body: 'down' }); await assert.rejects(c.setE911('+13052000100', 'Harbor', aid), (e: unknown) => !(e instanceof CarrierRefused))
+  // Porting
+  assert.deepEqual(await c.portability('+13055550123'), { portable: true }); assert.deepEqual(await c.portability('+13055550000'), { portable: false })
+  const order = { reference: 'r1', numbers: ['+13055550123', '+13055550124'], accountNumber: 'AC-1', pin: '1234', name: 'Harbor Plumbing LLC', contact: 'Ann Example', address: { street: '1 Harbor Way', unit: 'Suite 4', city: 'Miami', state: 'FL', zip: '33101' }, due: '2030-01-07' }
+  await assert.rejects(c.portIn({ ...order, numbers: ['+13055550000'] }), (e: unknown) => e instanceof CarrierRefused && /not Portable/.test((e as Error).message))
+  const placed = await c.portIn(order); assert.equal(placed.due, '2030-01-07'); const sent = (await state()).ports[placed.orderId].order
+  assert.deepEqual([sent['TN List'], sent.BTN, sent['Street Number'], sent['Street Name'], sent['Trunk Group'], sent['Sign Loa'], sent.RDD, sent.Pin], [['13055550123', '13055550124'], '13055550123', '1', 'Harbor Way Suite 4', 'Main', false, '2030-01-07', '1234'])
+  await c.portAttach(placed.orderId, 'files', [{ name: 'a.pdf', type: 'application/pdf', data: Buffer.from('%PDF-1.4 x') }]); assert.deepEqual((await state()).ports[placed.orderId].files, [{ name: 'a.pdf', type: 'application/pdf', size: 10 }])
+  assert.deepEqual((await c.portStatus(placed.orderId)).map(l => l.status), ['SUBMITTED', 'SUBMITTED']); await post('/_test/port', { orderId: placed.orderId, status: 'FOC', rdd: '2030-01-08 11:30:00' })
+  assert.deepEqual(await c.portStatus(placed.orderId), [{ e164: '+13055550123', status: 'FOC', due: '2030-01-08', reason: undefined }, { e164: '+13055550124', status: 'FOC', due: '2030-01-08', reason: undefined }]); await assert.rejects(c.portStatus('nope'), CarrierRefused)
+  // Releases: ours, then gone; a number moving cannot be released.
+  await post('/_test/port', { orderId: placed.orderId, status: 'COMPLETE' }); assert.equal(await c.releaseNumber('+13055550123'), 'released'); assert.equal(await c.releaseNumber('+13055550123'), 'gone')
+  await post('/_test/next', { path: 'DELETE /tnRecord', status: 409, body: { Description: 'TN is not in correct state to Disconnect' } }); await assert.rejects(c.releaseNumber('+13055550124'), (e: unknown) => e instanceof CarrierRefused && /not in correct state/.test((e as Error).message))
+  await post('/_test/next', { path: 'DELETE /tnRecord', status: 200, body: { Status: 'Failure: in use', TN: '13055550124' } }); await assert.rejects(c.releaseNumber('+13055550124'), CarrierRefused)
+  // 10DLC
+  const camp = { reference: 'k1', legalName: 'Harbor Plumbing LLC', entityType: 'private', ein: '12-3456789', address: { street: '1 Harbor Way', city: 'Miami', state: 'FL', zip: '33101' }, contactName: 'Ann Example', contactPhone: '+13055550188', contactEmail: 'ann@harbor.example.com', website: 'https://harbor.example.com', description: 'Reminders', optIn: 'A box on the form', samples: ['One. Reply STOP', 'Two. Reply STOP'], help: 'Call us', optOutKeywords: ['STOP', 'END'] }
+  const k = await c.registerCampaign(camp); assert.deepEqual([k.status, k.feeCents], ['PENDING', 3600]); const filed = Object.values((await state()).campaigns)[0] as any
+  assert.deepEqual([filed.sent['Subscriber Type'], filed.sent.Phone, filed.sent.Sample_Message, filed.sent.Tcr_Registered], ['Private Company', '3055550188', 'One. Reply STOP', false]); assert.match(filed.sent.Notes, /Two\. Reply STOP/)
+  assert.equal(await c.campaignApproved('CW1549'), null); await post('/_test/campaign', { orderId: k.orderId, tcr: 'CW1549', approval: 'N' }); assert.equal(await c.campaignApproved('cw1549'), false)
+  await post('/_test/campaign', { orderId: k.orderId, tcr: 'CW1549', approval: 'Y' }); assert.equal(await c.campaignApproved('CW1549'), true)
+  // The key never shows, whatever fails.
+  const wrong = bulkvs({ url: api, user: 'u', key: 'other-secret' }); for (const f of [() => wrong.validateAddress(place), () => wrong.releaseNumber('+13052000100'), () => wrong.registerCampaign(camp)]) await assert.rejects(f(), (e: unknown) => e instanceof CarrierRefused && !/secret/.test((e as Error).message) && /API key/.test((e as Error).message))
+  await post('/_test/next', { path: 'PUT /campaigns', status: 500, body: 'oops' }); await assert.rejects(c.registerCampaign(camp), (e: unknown) => !(e instanceof CarrierRefused) && !/secret|dTpzZWNyZXQ/.test((e as Error).message))
+  await new Promise(ok => srv.close(ok))
 })
