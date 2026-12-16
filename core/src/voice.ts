@@ -4,7 +4,8 @@ import { access, mkdir, rename, unlink } from 'node:fs/promises'
 import path from 'node:path'
 
 /** Turns text into an audio file FreeSWITCH can play. Returns the file's path. */
-export type Speak = (text: string) => Promise<string>
+/** plain: a text that fails to play is replaced by the greeting without the recording sentence, for a call that is not recorded. */
+export type Speak = (text: string, plain?: boolean) => Promise<string>
 
 /** Texts every company starts with. */
 export const DEFAULT_TEXT = {

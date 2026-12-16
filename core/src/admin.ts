@@ -158,11 +158,13 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks, ma
       const codes = b.areas?.flatMap(a => a.codes) ?? []; if (new Set(codes).size !== codes.length) throw new Refused('Each area code can lead to only one department.', 400); if (b.areas?.some(a => a.deptId === id)) throw new Refused('Choose another department for these area codes.', 400)
       if (b.closedTo === id) throw new Refused('Choose another department for closed hours.', 400)
       // Several states require everyone on the line to know about the recording.
-      if (b.greeting?.trim() && !b.greeting.startsWith('sound:') && !/record/i.test(b.greeting)) throw new Refused('Keep the recording notice in the greeting, for example: "This call may be recorded and transcribed."', 400)
+      // Only while the department records: a greeting of its own then has to carry the notice, whether it is sent now or already stored.
+      const stored = (await db.tenant(u.tenantId, q => q('select record, greeting from departments where id = $1', [id])))[0], records = b.record ?? stored?.record !== false, greeting = (b.greeting ?? stored?.greeting ?? '').trim()
+      if (records && greeting && !greeting.startsWith('sound:') && !/record/i.test(greeting)) throw new Refused(b.greeting === undefined ? 'This department has a greeting without the recording notice. Change the greeting first, or keep recording off.' : 'Keep the recording notice in the greeting, for example: "This call may be recorded and transcribed."', 400)
       // Made now, so a mistake shows up here and not in front of a customer.
       for (const t of [b.greeting, b.closedText, b.menuText, b.waitText]) if (t?.trim() && !t.startsWith('sound:')) await hooks.speak(t)
       return change(u, 'department_changed', { id, ...b }, async q => {
-        for (const [t, notice] of [[b.greeting, true], [b.closedText], [b.menuText], [b.waitText]] as [string | undefined, boolean?][]) { const bad = await soundProblem(q, t, notice); if (bad) throw new Refused(bad, 400) }
+        for (const [t, notice] of [[records ? greeting : b.greeting, records], [b.closedText], [b.menuText], [b.waitText]] as [string | undefined, boolean?][]) { const bad = await soundProblem(q, t, notice); if (bad) throw new Refused(bad, 400) }
         for (const m of b.menu ?? []) if (m.deptId) await one(q, 'select id from departments where id = $1', [m.deptId], 'Department in the menu')
         await setOffice(q, 'departments', id, b.officeId); await setExt(q, 'departments', id, b.extension); if (b.skillWait !== undefined) await q('update departments set skill_wait = $2 where id = $1', [id, b.skillWait])
         for (const a of b.areas ?? []) await one(q, 'select id from departments where id = $1', [a.deptId], 'Department for the area codes')

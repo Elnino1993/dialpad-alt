@@ -26,7 +26,7 @@ interface Person { id: string; name: string; email: string; role: string; active
 interface Num { id: string; e164: string; carrier: string; deptId: string | null; userId: string | null; pool: boolean; active: boolean; skill: string | null }
 interface Data {
   company: { name: string; maxCalls: number; perMinute: number; maxSpend: number; callingEnabled: boolean; callsCeiling: number; spendCeiling: number; canAddNumbers: boolean; spentToday: number; tz: string; dropText: string; requireTotp: boolean; keepDays: number; hiddenCallers: string; surveyOn: boolean; surveyText: string; callFrom: number; callTo: number; maxAttempts: number | null; wrapSecs: number }
-  holidays: { id: string; name: string; date: string; yearly: boolean; officeId: string | null }[]; offices: Office[]; texts: { greeting: string; closed: string; drop: string; wait: string; survey: string }
+  holidays: { id: string; name: string; date: string; yearly: boolean; officeId: string | null }[]; offices: Office[]; texts: { greeting: string; greetingPlain: string; closed: string; drop: string; wait: string; survey: string }
   owner: { id: string; name: string } | null; blocked: Blocked[]; people: Person[]; departments: Dept[]; numbers: Num[]; dnc: { id: string; phone: string; reason: string; at: string; by: string | null }[]; audit: { id: string; at: string; action: string; detail: Record<string, unknown>; who: string }[]
 }
 interface Props { d: Data; run: (work: () => Promise<unknown>, done?: string) => Promise<boolean> }

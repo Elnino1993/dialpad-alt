@@ -2208,3 +2208,37 @@ test('recording choice: admins switch it per department and office, the audit lo
   assert.ok((await t.admin("select 1 from audit_log where tenant_id = $1 and action = 'department_changed' and detail->>'record' = 'false' and user_id = $2", [co.id, co.users[0]])).length); assert.ok((await t.admin("select 1 from audit_log where tenant_id = $1 and action = 'office_changed' and detail->>'record' = 'false'", [co.id])).length)
   await t.admin('update departments set record = true'); await t.admin('delete from offices where id = $1', [id]); await role('ann', 'admin'); await app.close()
 })
+
+test('recording choice: a department’s own greeting may leave out the notice only while recording is off, and never when it is switched on', async () => {
+  const app = web(); await role('ann', 'admin'); const ann = await client(app, 'ann@example.com'), d = '/api/admin/departments/' + co.dept, plainText = 'Welcome to our office.', stored = async () => (await t.admin('select record, greeting from departments where id = $1', [co.dept]))[0]
+  assert.equal((await ann.patch(d, { greeting: plainText })).statusCode, 400, 'on + plain greeting'); assert.equal((await stored()).greeting, '')
+  assert.equal((await ann.patch(d, { record: false, greeting: plainText })).statusCode, 200, 'off + plain greeting'); assert.deepEqual(await stored(), { record: false, greeting: plainText })
+  const r = await ann.patch(d, { record: true }); assert.equal(r.statusCode, 400, 'switching on with a plain greeting stored'); assert.match(r.json().message, /greeting/i); assert.equal((await stored()).record, false)
+  assert.equal((await ann.patch(d, { greeting: plainText })).statusCode, 200, 'still off: a plain greeting stays fine'); assert.equal((await ann.patch(d, { record: true, greeting: 'Welcome. This call may be recorded.' })).statusCode, 200, 'both in one request')
+  const plainSound = (await t.admin("insert into sounds (tenant_id, name, seconds, says_recorded, pcm) values ($1,'Plain',1,false,$2) returning id", [co.id, Buffer.alloc(16000)]))[0].id
+  assert.equal((await ann.patch(d, { record: false, greeting: 'sound:' + plainSound })).statusCode, 200, 'off + sound without the notice'); assert.equal((await ann.patch(d, { record: true })).statusCode, 400, 'on + stored sound without the notice'); assert.equal((await ann.patch(d, { record: true, greeting: '' })).statusCode, 200)
+  await t.admin('delete from sounds where id = $1', [plainSound]); await t.admin("update departments set record = true, greeting = ''"); await role('ann', 'admin'); await app.close()
+})
+test('recording choice: a sound that cannot be played falls back to the greeting without the notice when the call is not recorded', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'sy-snd-')), speak = withSounds(t.db, dir, fakeSpeak), gone = 'sound:' + randomUUID()
+  assert.equal(await speak(gone), '/s/greeting.wav'); assert.equal(await speak(gone, true), '/s/greetingPlain.wav'); await rm(dir, { recursive: true })
+})
+test('recording choice: outside phones in a group call or a third-person call hear the notice exactly when the call is recorded', async () => {
+  const a = co.users[0], off = (await t.admin("insert into offices (tenant_id, name, tz, record) values ($1,'Quiet','America/New_York',false) returning id", [co.id]))[0].id
+  await t.admin('update users set office_id = $2 where id = $1', [a, off])
+  const x = await talking(); await calls.addToRoom(a, x.id, { phone: '+13055550177' }); const out = await esl.answer('gateway/bulkvs/13055550177'); await until(() => cur()!.room?.[0]?.state === 'in'); assert.ok(!heard(out).includes('notice'), 'group phone, not recorded'); await closeAll()
+  const y = await talking(); await calls.consult(a, y.id, { phone: '3055550162' }); const leg = await esl.answer('gateway/bulkvs/13055550162'); await until(() => cur()!.third?.state === 'talking'); assert.deepEqual(heard(leg), [], 'third person phone, not recorded'); await closeAll()
+  await t.admin('update users set office_id = null where id = $1', [a]); await t.admin('delete from offices where id = $1', [off])
+  const z = await talking(); await calls.addToRoom(a, z.id, { phone: '+13055550177' }); const o2 = await esl.answer('gateway/bulkvs/13055550177'); await until(() => cur()!.room?.[0]?.state === 'in'); assert.ok(heard(o2).includes('notice'), 'group phone, recorded'); await closeAll()
+  const w = await talking(); await calls.consult(a, w.id, { phone: '3055550162' }); const l2 = await esl.answer('gateway/bulkvs/13055550162'); await until(() => cur()!.third?.state === 'talking'); assert.deepEqual(heard(l2), ['notice'], 'third person phone, recorded'); await closeAll()
+})
+test('recording choice: a call-back offer and a parked call keep the decision made at the start', async () => {
+  await setDept('wait_seconds = 60, offer_callback = true, record = false'); const busy = await talking(); online.delete(co.users[1]); const one = '+13055550152', a = await ring(one); await until(() => heard(a.uuid).includes('offer')); dtmf(a.uuid, '2'); await a.done
+  esl.drop(busy.cust); await until(() => esl.leg(sipUser(co.users[0]))); const agent = await esl.answer(sipUser(co.users[0])), cust = await esl.answer('gateway/bulkvs/13055550152'); await until(() => calls.current(co.users[0])?.state === 'active'); assert.ok(esl.sent.includes(`uuid_bridge ${cust} ${agent}`))
+  assert.ok(!heard(cust).includes('notice'), 'no notice on the call back'); assert.equal(recs(cust).length, 0); assert.equal(calls.current(co.users[0])?.unrecorded, true); await closeAll(); await plain(); await setDept('record = true')
+  // Parked: a call from a department that does not record stays unrecorded after a colleague picks it up; a recorded one is recorded again.
+  const a1 = co.users[0], b = co.users[1]; online.add(b); await setDept('record = false'); const p = await ring('+13055550154'); await until(() => esl.pending.size === 2); const l1 = await esl.answer(sipUser(a1)); await p.done; const id1 = calls.current(a1)!.id
+  assert.equal(await calls.parkCall(a1, id1), 1); const slot1 = calls.parkedOf(co.id)[0]; online.delete(b); await calls.pickUp(bob(), slot1.id); await bobLeg(); await until(() => cur(b)?.state === 'active'); assert.equal(recs(p.uuid).length, 0, 'not recorded after pick-up'); assert.equal(cur(b)?.unrecorded, true); void l1; await closeAll()
+  await setDept('record = true'); online.add(b); const q = await ring('+13055550155'); await until(() => esl.pending.size === 2); await esl.answer(sipUser(a1)); await q.done; const before = recs(q.uuid).length; assert.equal(before, 1)
+  await calls.parkCall(a1, calls.current(a1)!.id); online.delete(b); await calls.pickUp(bob(), calls.parkedOf(co.id)[0].id); await bobLeg(); await until(() => cur(b)?.state === 'active'); assert.equal(recs(q.uuid).length, before + 1, 'recorded again'); assert.equal(cur(b)?.unrecorded, undefined); await closeAll(); online.add(b)
+})

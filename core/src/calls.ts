@@ -508,7 +508,7 @@ export class Calls extends EventEmitter {
   }
 
   // ---------- shared
-  private async say(c: Live, text: string, leg = c.customerUuid) { const file = await this.cfg.speak(text); if (!c.over) await this.play(leg, file) }
+  private async say(c: Live, text: string, leg = c.customerUuid) { const file = await this.cfg.speak(text, !c.record); if (!c.over) await this.play(leg, file) }
   /** Plays a file and waits for its end, a hangup, or one minute. */
   private play(uuid: string, file: string): Promise<void> {
     return new Promise(resolve => {
