@@ -39,7 +39,7 @@ export type State = typeof initial
 export type PauseReason = 'busy' | 'engine' | 'off'
 export interface LiveLine { callId: string; who: 'customer' | 'agent'; at: number; text: string }
 export interface LiveText { lines: LiveLine[]; paused?: PauseReason; hints: { key: string; text: string; kind: 'hint' | 'suggestion' }[] }
-export interface Alarm { key: string; callId: string; agentId: string; agentName: string; phrase: string; cardName: string; at: number }
+export interface Alarm { key: string; callId: string; agentId: string; agentName: string; phrase: string; cardName: string; at: number; /** When the agent's presence became on-call, as this screen knew it when the alarm came. */ onCallSince?: number }
 let state: State = initial
 const subs = new Set<() => void>()
 export const get = () => state
@@ -118,10 +118,11 @@ export const finishItem = (listId: string, contactId: string) => {
   if (mode.live) api(`/lists/${listId}/done`, { contactId }).catch(fail)
 }
 
+const onCallSince = (s: State, id: string) => { const u = s.users.find(x => x.id === id); return u?.presence === 'on-call' ? u.since : undefined }
 /** Live text, hints and alarms pushed by the server. A line may come twice (after reconnecting or starting to listen), so the same line is kept once. */
 export function onLive(event: string, data: unknown) {
   const d = data as { callId: string }, keep = (s: State) => { const now = [s.call?.id, s.monitor?.callId, d.callId]; return Object.fromEntries(Object.entries(s.live).filter(([id]) => now.includes(id))) }
-  if (event === 'live-alarm') { const a = data as Omit<Alarm, 'key' | 'at'>; return set(s => s.alarms.some(x => x.callId === a.callId && x.cardName === a.cardName) ? {} : { alarms: [...s.alarms.slice(-4), { ...a, key: a.callId + a.cardName, at: Date.now() }] }) }
+  if (event === 'live-alarm') { const a = data as Omit<Alarm, 'key' | 'at'>; return set(s => s.alarms.some(x => x.callId === a.callId && x.cardName === a.cardName) ? {} : { alarms: [...s.alarms.slice(-4), { ...a, key: a.callId + a.cardName, at: Date.now(), onCallSince: onCallSince(s, a.agentId) }] }) }
   set(s => {
     const live = keep(s), t: LiveText = live[d.callId] ?? { lines: [], hints: [] }
     if (event === 'live') { const l = data as LiveLine; if (!t.lines.some(x => x.at === l.at && x.who === l.who && x.text === l.text)) live[d.callId] = { ...t, lines: [...t.lines, l].sort((a, b) => a.at - b.at).slice(-200) } }
@@ -132,6 +133,11 @@ export function onLive(event: string, data: unknown) {
   })
 }
 export const dismissAlarm = (key: string) => set(s => ({ alarms: s.alarms.filter(a => a.key !== key) }))
+/** An alarm goes after 5 minutes, or once its call is over: the agent's presence has changed since the alarm came, when they were on that call. */
+export const expireAlarms = () => {
+  const now = Date.now(), over = (a: Alarm) => { const u = state.users.find(x => x.id === a.agentId); return !!u && a.onCallSince !== undefined && (u.presence !== 'on-call' || u.since !== a.onCallSince) }
+  const alarms = state.alarms.filter(a => now - a.at < 5 * 60_000 && !over(a)); if (alarms.length !== state.alarms.length) set({ alarms })
+}
 
 /** Same area code first, then the Sales line. The number always leaves through the carrier that owns it. */
 export const pickLine = (to: string) => state.numbers.find(n => n.state === 'Active' && n.assigned === 'Local presence pool' && n.number.slice(2, 5) === to.slice(2, 5))?.number ?? state.depts[0].number
