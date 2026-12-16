@@ -92,10 +92,11 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
     app.get<{ Querystring: { from?: string; to?: string } }>('/api/owner/money', { schema: { querystring: { type: 'object', properties: { from: date, to: date } } } }, async (req, reply) => {
       const now = new Date(), day = (d: Date) => d.toISOString().slice(0, 10), from = req.query.from ?? day(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))), to = req.query.to ?? day(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)))
       if (!(from < to) || Date.parse(to) - Date.parse(from) > 366 * 864e5 || new Date(from + 'T00:00Z').toISOString().slice(0, 10) !== from || new Date(to + 'T00:00Z').toISOString().slice(0, 10) !== to) return reply.code(400).send({ code: 'request', message: 'Choose a period of up to one year.' })
-      const m = (await db.system('select desk_money($1,$2,$3) m', [me(req), from, to]))[0].m as { months: object[]; companies: any[]; invoices: object[] }
+      const m = (await db.system('select desk_money($1,$2,$3) m', [me(req), from, to]))[0].m as { paidCents: number; refundedCents: number; months: object[]; companies: any[]; invoices: object[] }
+      // Paid and refunded for the period come from all invoices and refunds, deleted companies included; the list is per company that still exists.
       // What each subscribed company will be billed at the end of its month, by the same sum its own billing page shows.
       for (const c of m.companies) c.expectedCents = c.subscribed ? (await db.tenant(c.id, async q => expectedBill(q, await mine(q)))).expected : 0
-      return { from, to, months: m.months, companies: m.companies, invoices: m.invoices, expectedCents: m.companies.reduce((n, c) => n + c.expectedCents, 0), paidCents: m.companies.reduce((n, c) => n + c.paidCents, 0), refundedCents: m.companies.reduce((n, c) => n + c.refundedCents, 0), netCents: m.companies.reduce((n, c) => n + c.netCents, 0), owedCents: m.companies.reduce((n, c) => n + c.owedCents, 0) }
+      return { from, to, months: m.months, companies: m.companies, invoices: m.invoices, expectedCents: m.companies.reduce((n, c) => n + c.expectedCents, 0), paidCents: m.paidCents, refundedCents: m.refundedCents, netCents: m.paidCents - m.refundedCents, owedCents: m.companies.reduce((n, c) => n + c.owedCents, 0) }
     })
     const missing = { code: 'request', message: 'Company not found.' }, noPlan = { code: 'plan', message: 'This company is not on a plan.' }, shut = { code: 'closed', message: 'This company is closed. Reopen it first.' }
     // Before Stripe is asked anything; the database refuses too.
