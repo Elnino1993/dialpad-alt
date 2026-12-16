@@ -45,6 +45,7 @@ import { grade as soundGrade, parseLeg, QUALITY, verdict } from '../src/quality.
 import { measure, Warning, type Sample } from '../../web/src/stand/linkStats.ts'
 import { purgeClosed } from '../src/leaving.ts'
 import { E911_TEXT } from '../src/carrierWork.ts'
+import { checkPin, hashPin } from '../src/rooms.ts'
 import { DEFAULT_TEXT, speechFile } from '../src/voice.ts'
 import { crc32, inflateRawSync } from 'node:zlib'
 
@@ -3105,4 +3106,79 @@ test('BulkVS adapter, the rest of the API against the pretend BulkVS: 911 addres
   const wrong = bulkvs({ url: api, user: 'u', key: 'other-secret' }); for (const f of [() => wrong.validateAddress(place), () => wrong.releaseNumber('+13052000100'), () => wrong.registerCampaign(camp)]) await assert.rejects(f(), (e: unknown) => e instanceof CarrierRefused && !/secret/.test((e as Error).message) && /API key/.test((e as Error).message))
   await post('/_test/next', { path: 'PUT /campaigns', status: 500, body: 'oops' }); await assert.rejects(c.registerCampaign(camp), (e: unknown) => !(e instanceof CarrierRefused) && !/secret|dTpzZWNyZXQ/.test((e as Error).message))
   await new Promise(ok => srv.close(ok))
+})
+
+// ---------- conference rooms
+test('rooms: PINs are kept as salted scrypt hashes and checked in constant time', async () => {
+  const a = await hashPin('1234'), b = await hashPin('1234'); assert.notEqual(a, b, 'a salt of its own'); assert.ok(!a.includes('1234'))
+  assert.equal(await checkPin(a, '1234'), true); assert.equal(await checkPin(a, '12345'), false); assert.equal(await checkPin(a, ''), false)
+  assert.equal(await checkPin(null, '1234'), false, 'a room without a host PIN has no host by PIN'); assert.equal(await checkPin('rubbish', '1234'), false)
+})
+test('rooms: admins add, change and delete rooms; owners change their own; everyone sees the list without PINs; another company sees nothing', async ctx => {
+  const app = web(); ctx.after(async () => { await app.close(); await t.admin('delete from conference_rooms'); await role('ann', 'agent'); await role('eve', 'agent') })
+  await role('ann', 'admin'); await role('eve', 'admin'); const [annId, bobId] = co.users
+  const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com'), eve = await client(app, 'eve@example.com')
+  const room = { name: 'Weekly planning', ownerId: bobId, guestPin: '4321', hostPin: '98765' }
+  assert.equal((await bob.post('/api/rooms', room)).statusCode, 403, 'only admins add rooms')
+  for (const bad of [{ ...room, guestPin: '123' }, { ...room, guestPin: '123456789' }, { ...room, guestPin: '12a4' }, { ...room, hostPin: '4321' }, { ...room, size: 1 }, { ...room, size: 26 }, { ...room, name: ' ' }, { ...room, guestPin: undefined }])
+    assert.equal((await ann.post('/api/rooms', bad)).statusCode, 400, JSON.stringify(bad))
+  assert.equal((await ann.post('/api/rooms', { ...room, ownerId: other.users[0] })).statusCode, 404, 'an owner from another company')
+  await t.admin('update users set active = false where id = $1', [bobId]); assert.equal((await ann.post('/api/rooms', room)).statusCode, 404, 'an owner who left'); await role('bob', 'agent')
+  const made = await ann.post('/api/rooms', room); assert.equal(made.statusCode, 200, made.body); const { id, code } = made.json(); assert.match(code, /^[1-9][0-9]{5}$/)
+  const stored = (await t.admin('select * from conference_rooms where id = $1', [id]))[0]; assert.match(stored.guest_pin_hash, /^scrypt\$/); assert.equal(await checkPin(stored.guest_pin_hash, '4321'), true); assert.equal(await checkPin(stored.host_pin_hash, '98765'), true)
+  assert.deepEqual([stored.size, stored.wait_for_host, stored.record, stored.locked_until], [10, false, false, null], 'defaults')
+  assert.deepEqual((await t.admin("select detail from audit_log where tenant_id = $1 and action = 'room_added' order by id desc limit 1", [co.id]))[0].detail, { id, name: 'Weekly planning' })
+  // Everyone in the company sees the rooms; no PIN and no hash ever leaves the server.
+  const seen = (await bob.get('/api/rooms')).json(), r = seen.rooms.find((x: any) => x.id === id); assert.equal(r.code, code); assert.equal(r.hasHostPin, true); assert.equal(r.mayEdit, true); assert.equal(seen.admin, false)
+  for (const x of [made.body, JSON.stringify(seen), JSON.stringify((await ann.get('/api/rooms')).json()), JSON.stringify((await t.admin("select detail from audit_log where tenant_id = $1 and action like 'room%'", [co.id])))]) assert.ok(!/4321|98765|scrypt|pin_hash|PinHash/i.test(x), x.slice(0, 200))
+  assert.deepEqual((await eve.get('/api/rooms')).json().rooms, [], 'another company sees no room')
+  for (const r of [await eve.patch('/api/rooms/' + id, { name: 'x' }), await eve.del('/api/rooms/' + id), await eve.post(`/api/rooms/${id}/code`), await eve.put(`/api/rooms/${id}/pins`, { guestPin: '1111' })]) assert.equal(r.statusCode, 404)
+  // The owner changes their room, not its owner, and cannot delete it. Someone else who is not an admin changes nothing.
+  assert.equal((await bob.patch('/api/rooms/' + id, { name: 'Planning', size: 25, waitForHost: true, record: true })).statusCode, 200)
+  assert.equal((await bob.patch('/api/rooms/' + id, { ownerId: annId })).statusCode, 403); assert.equal((await bob.del('/api/rooms/' + id)).statusCode, 403)
+  assert.deepEqual(Object.values((await t.admin('select name, size, wait_for_host, record, owner_id from conference_rooms where id = $1', [id]))[0]), ['Planning', 25, true, true, bobId])
+  await role('bob', 'supervisor'); const other2 = await ann.post('/api/rooms', { ...room, name: 'Ann’s room', ownerId: annId }); assert.equal(other2.statusCode, 200)
+  assert.equal((await bob.patch('/api/rooms/' + other2.json().id, { name: 'x' })).statusCode, 403, 'a supervisor does not change somebody else’s room'); assert.equal((await bob.post(`/api/rooms/${other2.json().id}/code`)).statusCode, 403); assert.equal((await bob.put(`/api/rooms/${other2.json().id}/pins`, { guestPin: '1111' })).statusCode, 403)
+  assert.equal((await bob.get('/api/rooms')).json().rooms.find((x: any) => x.id === other2.json().id).mayEdit, false); await role('bob', 'agent')
+  // Admins hand a room to someone else, only to an active person of the company.
+  assert.equal((await ann.patch('/api/rooms/' + id, { ownerId: other.users[0] })).statusCode, 404); assert.equal((await ann.patch('/api/rooms/' + id, { ownerId: annId })).statusCode, 200)
+  assert.equal((await bob.patch('/api/rooms/' + id, { name: 'y' })).statusCode, 403, 'no longer the owner')
+  await ann.patch('/api/rooms/' + id, { ownerId: bobId }); await t.admin('update users set active = false where id = $1', [bobId]); assert.equal((await ann.patch('/api/rooms/' + id, { ownerId: bobId, size: 12 })).statusCode, 200, 'the form still saves a room whose owner left'); assert.equal((await ann.patch('/api/rooms/' + id, { ownerId: annId })).statusCode, 200); await role('bob', 'agent')
+  assert.equal((await ann.del('/api/rooms/' + id)).statusCode, 200); assert.equal((await ann.del('/api/rooms/' + id)).statusCode, 404); assert.equal((await t.admin("select count(*)::int n from audit_log where tenant_id = $1 and action = 'room_deleted'", [co.id]))[0].n, 1)
+})
+test('rooms: codes are six digits and unique in the company; a new code replaces the old one; new PINs replace the old ones', async ctx => {
+  const app = web(); ctx.after(async () => { await app.close(); await t.admin('delete from conference_rooms'); await role('ann', 'agent'); await role('eve', 'agent') })
+  await role('ann', 'admin'); await role('eve', 'admin'); const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com'), eve = await client(app, 'eve@example.com')
+  const add = async (c: typeof ann, ownerId: string, n = 'Room') => { const r = await c.post('/api/rooms', { name: n, ownerId, guestPin: '2468' }); assert.equal(r.statusCode, 200, r.body); return r.json() as { id: string; code: string } }
+  const a = await add(ann, co.users[1]), b = await add(ann, co.users[0]), x = await add(eve, other.users[0]); assert.notEqual(a.code, b.code)
+  await assert.rejects(t.admin('update conference_rooms set code = $1 where id = $2', [a.code, b.id]), 'the database keeps codes unique in a company'); await t.admin('update conference_rooms set code = $1 where id = $2', [a.code, x.id]) // another company may have the same code
+  const fresh = await bob.post(`/api/rooms/${a.id}/code`); assert.equal(fresh.statusCode, 200, 'the owner makes a new code'); assert.match(fresh.json().code, /^[0-9]{6}$/); assert.notEqual(fresh.json().code, a.code)
+  assert.equal((await t.admin('select code from conference_rooms where id = $1', [a.id]))[0].code, fresh.json().code); assert.equal((await t.admin("select count(*)::int n from audit_log where tenant_id = $1 and action = 'room_code_changed'", [co.id]))[0].n, 1)
+  // New PINs: the guest PIN, the host PIN, or the host PIN taken away. Never equal to each other, even when only one is sent.
+  await t.admin("update conference_rooms set locked_until = now() + interval '1 hour' where id = $1", [a.id])
+  assert.equal((await bob.put(`/api/rooms/${a.id}/pins`, { hostPin: '2468' })).statusCode, 400, 'the same as the stored guest PIN'); assert.equal((await bob.put(`/api/rooms/${a.id}/pins`, { guestPin: '1357', hostPin: '1357' })).statusCode, 400)
+  assert.equal((await bob.put(`/api/rooms/${a.id}/pins`, {})).statusCode, 400); assert.equal((await bob.put(`/api/rooms/${a.id}/pins`, { guestPin: '12' })).statusCode, 400)
+  const set = await bob.put(`/api/rooms/${a.id}/pins`, { hostPin: '86420' }); assert.equal(set.statusCode, 200); assert.ok(!/86420|scrypt/.test(set.body))
+  let s = (await t.admin('select * from conference_rooms where id = $1', [a.id]))[0]; assert.equal(await checkPin(s.host_pin_hash, '86420'), true); assert.equal(await checkPin(s.guest_pin_hash, '2468'), true); assert.ok(s.locked_until, 'a new host PIN leaves the dial-in lock')
+  assert.equal((await bob.put(`/api/rooms/${a.id}/pins`, { guestPin: '86420' })).statusCode, 400, 'the same as the stored host PIN')
+  assert.equal((await ann.put(`/api/rooms/${a.id}/pins`, { guestPin: '97531', hostPin: null })).statusCode, 200); s = (await t.admin('select * from conference_rooms where id = $1', [a.id]))[0]
+  assert.equal(await checkPin(s.guest_pin_hash, '97531'), true); assert.equal(s.host_pin_hash, null); assert.equal(s.locked_until, null, 'a new guest PIN opens dial-in again'); assert.equal((await ann.get('/api/rooms')).json().rooms.find((r: any) => r.id === a.id).hasHostPin, false)
+  assert.deepEqual((await t.admin("select detail from audit_log where tenant_id = $1 and action = 'room_pins_changed' order by id", [co.id])).map(r => r.detail), [{ id: a.id, name: 'Room', host: 'set' }, { id: a.id, name: 'Room', guest: 'set', host: 'removed' }])
+})
+test('rooms: a number becomes the rooms line only without a department, a person or the pool; choosing one of those ends the rooms line', async ctx => {
+  const app = web(), n = '+19545550177'; ctx.after(async () => { await app.close(); await t.admin('delete from numbers where e164 = $1', [n]); await role('ann', 'agent') })
+  await role('ann', 'admin'); const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com')
+  await t.admin("insert into numbers (e164, tenant_id, carrier, department_id) values ($1,$2,'bulkvs',$3)", [n, co.id, co.dept])
+  const rooms = async () => (await t.admin('select rooms, department_id, user_id, local_pool from numbers where e164 = $1', [n]))[0]
+  assert.equal((await bob.patch('/api/admin/numbers/' + n, { rooms: true })).statusCode, 403)
+  for (const bad of [{ rooms: true, deptId: co.dept }, { rooms: true, userId: co.users[0] }, { rooms: true, pool: true }]) assert.equal((await ann.patch('/api/admin/numbers/' + n, bad)).statusCode, 400, JSON.stringify(bad))
+  assert.equal((await ann.patch('/api/admin/numbers/' + n, { rooms: true })).statusCode, 200); assert.deepEqual(await rooms(), { rooms: true, department_id: null, user_id: null, local_pool: false }, 'its department is taken off')
+  assert.equal((await ann.get('/api/admin')).json().numbers.find((x: any) => x.e164 === n).rooms, true)
+  assert.ok(!(await ann.get('/api/me')).json().numbers.some((x: any) => x.e164 === n), 'not offered as the number to call from')
+  assert.equal((await ann.patch('/api/admin/numbers/' + n, { rooms: true, deptId: null, userId: null, pool: false, active: true, skill: '' })).statusCode, 200, 'what the form sends')
+  await assert.rejects(t.admin('update numbers set department_id = $2 where e164 = $1', [n, co.dept]), 'the database refuses a rooms line with a department')
+  assert.equal((await ann.patch('/api/admin/numbers/' + n, { deptId: co.dept })).statusCode, 200); assert.deepEqual(await rooms(), { rooms: false, department_id: co.dept, user_id: null, local_pool: false })
+  await ann.patch('/api/admin/numbers/' + n, { rooms: true }); assert.equal((await ann.patch('/api/admin/numbers/' + n, { userId: co.users[1] })).statusCode, 200); assert.deepEqual(await rooms(), { rooms: false, department_id: null, user_id: co.users[1], local_pool: false })
+  await ann.patch('/api/admin/numbers/' + n, { rooms: true }); assert.equal((await ann.patch('/api/admin/numbers/' + n, { rooms: false })).statusCode, 200); assert.equal((await rooms()).rooms, false)
+  const eve = await client(app, 'eve@example.com'); await role('eve', 'admin'); assert.equal((await eve.patch('/api/admin/numbers/' + n, { rooms: true })).statusCode, 404); await role('eve', 'agent')
 })

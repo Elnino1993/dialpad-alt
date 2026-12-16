@@ -202,8 +202,8 @@ export class Calls extends EventEmitter {
   private async officeRecords(q: Query, userId: string) { return (await q('select coalesce(o.record, true) record from users u left join offices o on o.id = u.office_id where u.id = $1', [userId]))[0]?.record !== false }
   /** Same area code first, then the person's own number, then a main number. Other people's numbers are never used. A call always leaves through the carrier that owns the number. */
   private async pickLine(q: Query, userId: string, to: string, from?: string) {
-    if (from) return (await q('select e164, carrier from numbers where e164 = $1 and active and (user_id is null or user_id = $2)', [from, userId]))[0]
-    return (await q('select e164, carrier from numbers where active and (user_id is null or user_id = $2) order by (substr(e164,3,3) = $1) desc, user_id nulls last, local_pool, e164 limit 1', [to.slice(2, 5), userId]))[0]
+    if (from) return (await q('select e164, carrier from numbers where e164 = $1 and active and not rooms and (user_id is null or user_id = $2)', [from, userId]))[0]
+    return (await q('select e164, carrier from numbers where active and not rooms and (user_id is null or user_id = $2) order by (substr(e164,3,3) = $1) desc, user_id nulls last, local_pool, e164 limit 1', [to.slice(2, 5), userId]))[0]
   }
   /** Rings the person's desk phone if it is signed in, otherwise their browser. A desk phone gets a little longer, because a handset has to be picked up. */
   private agentLeg(c: { id: string; customer: string; dir: string; offer?: boolean }, uuid: string, userId: string, timeout: number, app = '&park()', extra: Record<string, string | number | boolean> = {}) {

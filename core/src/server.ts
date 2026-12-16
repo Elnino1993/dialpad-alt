@@ -45,6 +45,7 @@ import { reportScheduleRoutes } from './reports.ts'
 import type { Carrier } from './carrier.ts'
 import { numberShopRoutes } from './numbers.ts'
 import { resetRoutes } from './reset.ts'
+import { roomRoutes } from './rooms.ts'
 import { isOpen, type Hours } from './rules.ts'
 
 declare module 'fastify' { interface FastifyInstance { /** BulkVS work: 911 records, the orders staff placed, numbers to give back. */ carrierTick(): Promise<{ e911: number; released: number }> } }
@@ -176,7 +177,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   })
   app.get('/api/me', async req => ({
     user: req.user, away: away.has(req.user!.id), totp: req.totp, mustEnroll: req.mustEnroll,
-    numbers: await db.tenant(req.user!.tenantId, q => q('select n.e164, n.local_pool, d.name department from numbers n left join departments d on d.id = n.department_id where n.active and (n.user_id is null or n.user_id = $1) order by n.local_pool, n.e164', [req.user!.id])),
+    numbers: await db.tenant(req.user!.tenantId, q => q('select n.e164, n.local_pool, d.name department from numbers n left join departments d on d.id = n.department_id where n.active and not n.rooms and (n.user_id is null or n.user_id = $1) order by n.local_pool, n.e164', [req.user!.id])),
   }))
   const tabBody = { body: body(['tab'], { tab: { type: 'string', pattern: '^[0-9a-f-]{36}$' } }) }
   app.get('/api/logo', async (req, reply) => { const l = (await db.tenant(req.user!.tenantId, q => q('select logo from tenants')))[0].logo; return l ? reply.headers({ 'content-type': 'image/png', 'cache-control': 'private, max-age=86400', 'content-security-policy': "default-src 'none'" }).send(Buffer.from(l)) : reply.code(404).send({ code: 'logo', message: 'There is no logo.' }) })
@@ -214,7 +215,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   linkRoutes(app, db, links); publicApi(app, db, links, contactsChanged); calls.on('contact', (t: string, id: string) => contactsChanged(t, [id]))
   taskRoutes(app, db, { send: (t, tasks) => send(t, { tasks }), reload: t => send(t, { reload: true }) }); calls.on('tasks', (t: string, ids: string[]) => void db.tenant(t, q => taskRows(q, 'where t.id = any($1)', [ids])).then(tasks => send(t, { tasks })).catch(e => console.error('tasks:', e.message)))
   coachRoutes(app, db, { reload: t => send(t, { reload: true }), saved: (t, id) => calls.emit('saved', t, id), liveOff: t => void calls.stopLiveText(t).catch(e => console.error('live text:', e.message)) })
-  hintRoutes(app, db); suggestRoutes(app, db, calls, { suggest: cfg.suggest, recent: cfg.liveRecent })
+  hintRoutes(app, db); roomRoutes(app, db); suggestRoutes(app, db, calls, { suggest: cfg.suggest, recent: cfg.liveRecent })
   soundRoutes(app, db); textRoutes(app, db, t => send(t, { reload: true })); lineRoutes(app, db, cfg.speak, (u, ringOn) => void (ringOn ? calls.setRingOn(u.id, ringOn) : Promise.resolve()).then(() => refresh(u.tenantId)).then(() => showPresence(who.get(u.id))).catch(e => console.error('settings:', e.message))); inviteRoutes(app, db); totpRoutes(app, db, cfg.vault, 'Switchyard')
   const drop = (id: string) => { streams.get(id)?.forEach(r => r.raw.end()) }
   const mail = cfg.mail ?? mailer('log', '')
