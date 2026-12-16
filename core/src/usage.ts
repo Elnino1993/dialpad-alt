@@ -4,8 +4,8 @@ import { MINUTES_SQL } from './billing/minutes.ts'
 
 /** Calls, minutes and estimated cost grouped by key. range: the two bounds, lo and hi: the SQL for them using $1, $2 and the time zone $3. */
 export const usageBy = (q: Query, range: unknown[], tz: string, lo: string, hi: string, key: string, join = '') => q(`select ${key} "key", count(*) filter (where k.direction = 'in')::int "in", count(*) filter (where k.direction = 'out')::int "out",
-  coalesce(sum(m) filter (where k.direction = 'in'), 0)::int "inMinutes", coalesce(sum(m) filter (where k.direction = 'out'), 0)::int "outMinutes", coalesce(sum(k.cost_estimate), 0)::float cost, coalesce(sum(i.cost), 0)::float ai
-  from calls k left join insights i on i.call_id = k.id ${join} cross join lateral (select ${MINUTES_SQL} m) x
+  coalesce(sum(m) filter (where k.direction = 'in'), 0)::int "inMinutes", coalesce(sum(m) filter (where k.direction = 'out'), 0)::int "outMinutes", coalesce(sum(k.cost_estimate), 0)::float cost, coalesce(sum(i.cost), 0)::float + coalesce(sum(sg.cost), 0)::float ai
+  from calls k left join insights i on i.call_id = k.id ${join} cross join lateral (select ${MINUTES_SQL} m) x cross join lateral (select sum(a.cost) cost from ai_spend a where a.call_id = k.id) sg
   where k.ended_at is not null and k.started_at >= ${lo} and k.started_at < ${hi} and $3::text is not null group by 1`, [...range, tz])
 
 /** What calls cost, by day, person, department and number. No call is longer than four hours with waiting; a longer one was cut off by a failure and closed later. The carrier's invoice is what counts; this is our estimate from minutes. */

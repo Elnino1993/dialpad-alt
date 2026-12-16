@@ -10,7 +10,7 @@ export const sees = (u: { id: string; role: string; team?: string[] | null }): s
 /** The same in SQL: $n is the result of sees(). */
 export const maySql = (n: number) => `($${n}::uuid[] is null or coalesce(c.user_id, c.direct_user_id) is null or coalesce(c.user_id, c.direct_user_id) = any($${n}))`
 export type Patch = { contacts?: Row[]; activities?: Row[]; callbacks?: Row[]; lists?: Row[]; users?: Row[]; queue?: object[]; parked?: object[]; tasks?: Row[]; reload?: boolean }
-export interface Hub { send(tenantId: string, patch: Patch): void; presence(tenantId: string): Promise<Row[]>; waiting(tenantId: string): object[]; parked(tenantId: string): object[] }
+export interface Hub { /** The server can ask Claude (ANTHROPIC_API_KEY set). */ ai?: boolean; send(tenantId: string, patch: Patch): void; presence(tenantId: string): Promise<Row[]>; waiting(tenantId: string): object[]; parked(tenantId: string): object[] }
 
 const DAYS = 14
 export const OUTCOMES = ['Quote sent', 'Booked', 'Follow up', 'Left voicemail', 'No answer', 'Not interested', 'Wrong number', 'Do not call']
@@ -64,7 +64,7 @@ export function crmRoutes(app: FastifyInstance, db: Db, hub: Hub) {
   app.get('/api/state', async req => {
     const u = me(req), users = await hub.presence(u.tenantId)
     return db.tenant(u.tenantId, async q => ({
-      company: (await q('select name, md5(logo) logo from tenants'))[0], offices: await q('select id, name from offices order by name'), tasks: (await taskRows(q, "where t.done_at is null or t.done_at > now() - interval '7 days' order by t.due_at")).filter(x => maySeeTask(u, x)), me: u, users, queue: hub.waiting(u.tenantId), parked: hub.parked(u.tenantId), former: await q('select id, name from users where not active'),
+      company: (await q('select name, md5(logo) logo, ai_enabled and live_text and $1 "liveAi" from tenants', [!!hub.ai]))[0], offices: await q('select id, name from offices order by name'), tasks: (await taskRows(q, "where t.done_at is null or t.done_at > now() - interval '7 days' order by t.due_at")).filter(x => maySeeTask(u, x)), me: u, users, queue: hub.waiting(u.tenantId), parked: hub.parked(u.tenantId), former: await q('select id, name from users where not active'),
       depts: await q(`select d.id, d.name, d.ring_seconds "ringSecs", case d.ring_mode when 'all' then 'Everyone at once' when 'idle' then 'Longest free first' when 'turn' then 'In turn' else 'Fixed order' end ring, 'Voicemail + callback' fallback, 'Always open' hours, true recording, '' greeting, false "textBack", coalesce(d.extension, '') extension, coalesce((select e164 from numbers n where n.department_id = d.id and n.active and not n.local_pool order by e164 limit 1), '') number,
         coalesce((select json_agg(m.user_id) from department_members m where m.department_id = d.id), '[]') "memberIds" from departments d order by d.name`),
       numbers: await q(`select n.e164 id, n.e164 number, '' city, case when n.e164 ~ '^\\+18(00|33|44|55|66|77|88)' then 'Toll-free' else 'Local' end as type, case n.carrier when 'bulkvs' then 'BulkVS' else 'Telnyx' end carrier,

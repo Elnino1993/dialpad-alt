@@ -70,3 +70,17 @@ mark { background: #ffe08a; color: #1b2333; border-radius: 3px; padding: 0 2px; 
 .roomlist small { color: #cfe3d8; }
 .roomlist .iconbtn { color: #fff; width: 30px; height: 30px; }
 .roomlist .iconbtn:hover, .roomlist .iconbtn.on { background: rgb(255 255 255 / .2); color: #fff; }
+/* Live text under the call strip: what both sides said, hints, and the suggested answer. */
+.livetext { display: grid; gap: 8px; padding: 10px 20px; background: var(--surface); border-bottom: 1px solid var(--line); }
+.livelines { display: grid; gap: 4px; max-height: 180px; overflow-y: auto; }
+.livelines p { display: grid; grid-template-columns: 84px 1fr; gap: 10px; }
+.livelines p b { font-weight: 600; color: var(--dim); }
+.livelines p.customer b { color: var(--accent); }
+.livepause { color: var(--warn); background: var(--warn-s); border-radius: 8px; padding: 6px 11px; }
+.livehints { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+.livehints li { display: flex; gap: 8px; align-items: flex-start; background: var(--accent-s); border-radius: 8px; padding: 6px 11px; }
+.livehints li svg { flex: none; margin-top: 3px; color: var(--accent); }
+.livehints li.suggestion { background: var(--good-s); }
+.livehints li.suggestion svg { color: var(--good); }
+.alarms { display: grid; gap: 6px; padding: 8px 20px; background: var(--surface); border-bottom: 1px solid var(--line); }
+.alarms .banner { align-items: center; background: var(--bad-s); color: var(--bad); }

@@ -17,7 +17,7 @@ export type Hear = (file: string, channel: number, vocabulary: string) => Promis
 /** Card and account numbers do not belong in searchable text. Phone numbers, up to 11 digits, stay. */
 export const hideNumbers = (s: string) => s.replace(/\d(?:[ .,-]{0,2}\d){11,}/g, '[number removed]')
 /** "[BLANK_AUDIO]", "(music)" and similar remarks are not speech. */
-const clean = (s: string) => s.replace(/\[[^\]]*\]|\([^)]*\)|[♪*]/g, ' ').replace(/\s+/g, ' ').trim()
+export const clean = (s: string) => s.replace(/\[[^\]]*\]|\([^)]*\)|[♪*]/g, ' ').replace(/\s+/g, ' ').trim()
 
 /** Puts both sides in order and joins what one person said without a break. */
 export function dialogue(sides: { who: Line['who']; segments: Segment[] }[]): Line[] {

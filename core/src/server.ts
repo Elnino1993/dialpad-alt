@@ -15,6 +15,10 @@ import { checkPassword, COOKIE, NOT_FOUND, same, sha256, SipLogins, token, turn 
 import { deviceRoutes } from './devices.ts'
 import { CallError, sipUser, type Calls, type CallView, type MonitorMode, type MonitorView } from './calls.ts'
 import { coachRoutes } from './coach.ts'
+import { hintRoutes } from './live/hints.ts'
+import type { LiveLine } from './live/hear.ts'
+import { suggestRoutes } from './live/suggest.ts'
+import type { Suggest } from './insight.ts'
 import type { Db } from './db.ts'
 import { linkRoutes, publicApi } from './links.ts'
 import { lineRoutes } from './line.ts'
@@ -44,7 +48,7 @@ import { resetRoutes } from './reset.ts'
 import { isOpen, type Hours } from './rules.ts'
 
 declare module 'fastify' { interface FastifyInstance { /** BulkVS work: 911 records, the orders staff placed, numbers to give back. */ carrierTick(): Promise<{ e911: number; released: number }> } }
-export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** Null when Stripe is not set up. */ pay?: Payments | null; mail?: Mailer; /** Where disputes are reported. */ operatorMail?: string; /** Null when number buying is not set up. */ carrier?: Carrier | null; /** For tests. */ get?: typeof fetch; /** SIP capture for the operator; without it the routes are not there. */ capture?: Capture }
+export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** Null when Stripe is not set up. */ pay?: Payments | null; mail?: Mailer; /** Where disputes are reported. */ operatorMail?: string; /** Null when number buying is not set up. */ carrier?: Carrier | null; /** For tests. */ get?: typeof fetch; /** SIP capture for the operator; without it the routes are not there. */ capture?: Capture; /** Why live text is paused on a call, if it is. */ livePaused?: (callId: string) => string | null; /** The call's live text of the last few minutes, kept only in memory. */ liveRecent?: (callId: string) => LiveLine[]; /** Without it (no ANTHROPIC_API_KEY) the agent gets no suggested answers. */ suggest?: Suggest }
 declare module 'fastify' { interface FastifyRequest { user?: Person; totp?: boolean; mustEnroll?: boolean; session?: string } }
 
 const SESSION = 12 * 3600
@@ -106,7 +110,17 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   calls.on('parked', (tenantId: string) => send(tenantId, { parked: calls.parkedOf(tenantId) }))
   // Whoever parks a call is not finished with a customer, so there is nothing to write down yet.
   calls.on('call', (id: string, c: CallView) => { if (c.state === 'ended' && c.mine && c.status !== 'parked' && streams.get(id)?.size) { const ms = pause.get(who.get(id)?.tenantId ?? '') ?? 180_000; wrap.set(id, Date.now() + ms); setTimeout(() => showPresence(who.get(id)), ms + 50).unref() } write(id, 'call', c); showPresence(who.get(id)) })
-  calls.on('monitor', (id: string, m: MonitorView | null) => { write(id, 'monitor', m); showPresence(who.get(id)) })
+  /** Someone who starts listening, or opens the app during a call, gets its recent lines and learns whether live text is paused or off. */
+  const catchUp = (id: string, callId: string) => {
+    if (!calls.audience(callId).includes(id)) return
+    for (const l of cfg.liveRecent?.(callId) ?? []) write(id, 'live', l)
+    const reason = calls.liveCall(callId)?.liveOff ? 'off' : cfg.livePaused?.(callId); if (reason) write(id, 'live-paused', { callId, reason })
+  }
+  calls.on('monitor', (id: string, m: MonitorView | null) => { write(id, 'monitor', m); showPresence(who.get(id)); if (m?.ready) catchUp(id, m.callId) })
+  // Live text: only the agent of the call and the supervisors listening to it, never the whole company.
+  calls.on('live', (callId: string, event: string, data: unknown) => { for (const id of calls.audience(callId)) write(id, event, data) })
+  // Hints for the agent and alarms for supervisors: only to people of the call's company.
+  calls.on('live-to', (tenantId: string, ids: string[], event: string, data: unknown) => { for (const id of ids) if (who.get(id)?.tenantId === tenantId) write(id, event, data) })
   calls.on('saved', (tenantId: string, callId: string) => void db.tenant(tenantId, q => callPatch(q, callId)).then(p => send(tenantId, p)).catch(e => console.error('call update:', e.message)))
   app.register(cookie)
   app.setErrorHandler((e: Error & { statusCode?: number; validation?: unknown }, _req, reply) => {
@@ -186,6 +200,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
     reply.raw.write(`event: phone\ndata: ${JSON.stringify({ tab: holder.get(id) ?? null })}\n\n`)
     reply.raw.write(`event: call\ndata: ${JSON.stringify(calls.current(id))}\n\n`)
     reply.raw.write(`event: monitor\ndata: ${JSON.stringify(calls.monitorOf(id))}\n\n`)
+    for (const callId of new Set([calls.current(id)?.id, calls.monitorOf(id)?.callId])) if (callId) catchUp(id, callId)
     const beat = setInterval(() => reply.raw.write(': ok\n\n'), 10_000)
     reply.raw.on('close', () => { clearInterval(beat); set.delete(reply); showPresence(who.get(id)); if (req.query.tab && holder.get(id) === req.query.tab) handOver(id, req.query.tab) })
   })
@@ -198,13 +213,14 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   const links = { origin: cfg.origin, vault: cfg.vault, recordingsDir: cfg.recordingsDir, reload: (t: string) => send(t, { reload: true }), get: cfg.get }, contactsChanged = (t: string, ids: string[]) => void db.tenant(t, q => contactRows(q, ids)).then(contacts => send(t, { contacts })).catch(e => console.error('contacts:', e.message))
   linkRoutes(app, db, links); publicApi(app, db, links, contactsChanged); calls.on('contact', (t: string, id: string) => contactsChanged(t, [id]))
   taskRoutes(app, db, { send: (t, tasks) => send(t, { tasks }), reload: t => send(t, { reload: true }) }); calls.on('tasks', (t: string, ids: string[]) => void db.tenant(t, q => taskRows(q, 'where t.id = any($1)', [ids])).then(tasks => send(t, { tasks })).catch(e => console.error('tasks:', e.message)))
-  coachRoutes(app, db, { reload: t => send(t, { reload: true }), saved: (t, id) => calls.emit('saved', t, id) })
+  coachRoutes(app, db, { reload: t => send(t, { reload: true }), saved: (t, id) => calls.emit('saved', t, id), liveOff: t => void calls.stopLiveText(t).catch(e => console.error('live text:', e.message)) })
+  hintRoutes(app, db); suggestRoutes(app, db, calls, { suggest: cfg.suggest, recent: cfg.liveRecent })
   soundRoutes(app, db); textRoutes(app, db, t => send(t, { reload: true })); lineRoutes(app, db, cfg.speak, (u, ringOn) => void (ringOn ? calls.setRingOn(u.id, ringOn) : Promise.resolve()).then(() => refresh(u.tenantId)).then(() => showPresence(who.get(u.id))).catch(e => console.error('settings:', e.message))); inviteRoutes(app, db); totpRoutes(app, db, cfg.vault, 'Switchyard')
   const drop = (id: string) => { streams.get(id)?.forEach(r => r.raw.end()) }
   const mail = cfg.mail ?? mailer('log', '')
   const kick = (id: string) => { logins.revoke(sipUser(id)); drop(id) }
-  /** A paused or closed company: everyone's phone and screens go. */
-  const stopCompany = (t: string) => { for (const [id, u] of who) if (u.tenantId === t) kick(id) }
+  /** A paused or closed company: everyone's phone and screens go, and so does live text on its calls. */
+  const stopCompany = (t: string) => { for (const [id, u] of who) if (u.tenantId === t) kick(id); void calls.stopLiveText(t).catch(e => console.error('live text:', e.message)) }
   adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick }, mail, cfg.origin); resetRoutes(app, db, mail, cfg.origin, kick)
   usageRoutes(app, db); reportRoutes(app, db); qualityRoutes(app, db, (t, id) => calls.resend(t, id)); reportScheduleRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, mail, cfg.origin, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: stopCompany, carrier: cfg.carrier ?? null })
   e911Routes(app, db, reload, cfg.carrier ?? null); termsRoutes(app, db, reload); publicDocumentRoutes(app, db)
@@ -218,7 +234,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   planRoutes(app, db, cfg.pay ?? null, mail); billingRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail, reload }); signupRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail })
   // Its own scope: the signature is checked over the exact bytes Stripe sent, so JSON stays unparsed here.
   app.register(async scope => { scope.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, raw, done) => done(null, raw)); webhookRoutes(scope, db, cfg.pay ?? null, mail, cfg.origin, cfg.operatorMail) })
-  crmRoutes(app, db, { send, waiting: t => calls.waiting(t), parked: t => calls.parkedOf(t), presence: t => db.tenant(t, async q => (await q(`select u.id, u.name, u.email, u.office_id "officeId", coalesce(u.extension, '') extension, coalesce((select min(e164) from numbers n where n.user_id = u.id and n.active), '') number, initcap(u.role) as role, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u where u.active order by u.name`)).map(u => ({ ...u, ...presenceOf(u.id) }))) })
+  crmRoutes(app, db, { ai: !!cfg.suggest, send, waiting: t => calls.waiting(t), parked: t => calls.parkedOf(t), presence: t => db.tenant(t, async q => (await q(`select u.id, u.name, u.email, u.office_id "officeId", coalesce(u.extension, '') extension, coalesce((select min(e164) from numbers n where n.user_id = u.id and n.active), '') number, initcap(u.role) as role, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u where u.active order by u.name`)).map(u => ({ ...u, ...presenceOf(u.id) }))) })
   app.post<{ Body: { to: string; from?: string; overrideReason?: string } }>('/api/calls', { schema: { body: body(['to'], { to: str(30), from: str(16), overrideReason: str(200) }) } }, async req => calls.dial(req.user!, req.body.to, req.body))
   app.post<{ Params: { id: string } }>('/api/calls/:id/hangup', { schema: { params: idParams } }, async req => { await calls.hangup(req.user!.id, req.params.id); return { ok: true } })
   app.post<{ Params: { id: string }; Body: { paused: boolean } }>('/api/calls/:id/recording', { schema: { params: idParams, body: body(['paused'], { paused: { type: 'boolean' } }) } }, async req => { await calls.pauseRecording(req.user!.id, req.params.id, req.body.paused); return { ok: true } })

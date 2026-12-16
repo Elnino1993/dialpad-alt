@@ -13,12 +13,13 @@ import { deskUser, deviceOf } from './devices.ts'
 import { DEFAULT_TEXT, type Speak } from './voice.ts'
 import { parseLeg, saveLeg, type Side } from './quality.ts'
 import type { Status } from './watch.ts'
+import type { LiveAudio } from './live/audio.ts'
 
 export interface Config { sipDomain: string; soundsDir: string; recordingsDir: string; maxCallSeconds: number; speak: Speak; menuWait?: number; digitWait?: number; queueTick?: number; /** When a parked customer rings back. */ parkBack?: number; /** Shorter calls are not rated. */ surveyAfter?: number }
 export type LiveState = 'connecting' | 'queued' | 'ringing' | 'notice' | 'active' | 'voicemail' | 'parked'
 interface Live {
   id: string; tenantId: string; dir: 'in' | 'out'; customer: string; line: string; carrier: string; state: LiveState; startedAt: number; answeredAt?: number
-  userId?: string; agentUuid?: string; customerUuid: string; legs: Map<string, string>; over: boolean; recording: boolean; /** Decided when the call starts and only ever turns off: nothing is recorded and no notice is played. */ record: boolean; recordFile?: string; voicemailAt?: number
+  userId?: string; agentUuid?: string; customerUuid: string; legs: Map<string, string>; over: boolean; recording: boolean; /** Live text hears this call: FreeSWITCH streams its audio to the core. */ stream?: boolean; /** Live text must not hear the call now (recording paused, on hold), even while its stream is still starting. */ streamPaused?: boolean; /** The company switched live text off during this call. */ liveOff?: boolean; /** Decided when the call starts and only ever turns off: nothing is recorded and no notice is played. */ record: boolean; recordFile?: string; voicemailAt?: number
   /** A person's mobile that is being rung or is in use, and since when it costs money. */
   mobile?: { userId: string; uuid: string }; mobileAt?: number; onMobile?: boolean
   /** A colleague or an outside number that was brought into this call. */
@@ -50,7 +51,7 @@ type RingMode = 'all' | 'idle' | 'order' | 'turn'
 interface Line { id: string; record: boolean; ring: number; open: boolean; greeting: string; missedTo: string | null; mobile: string | null; mobileMode: 'off' | 'missed' | 'both' }
 interface Monitor { id: string; tenantId: string; userId: string; uuid: string; agentId: string; callId: string; mode: MonitorMode; ready: boolean }
 export type MonitorMode = 'listen' | 'whisper' | 'join'
-export interface MonitorView { id: string; agentId: string; mode: MonitorMode; ready: boolean }
+export interface MonitorView { id: string; agentId: string; callId: string; mode: MonitorMode; ready: boolean }
 /** Keys understood by FreeSWITCH's eavesdrop when it is attached to the agent's leg: 0 silent, 2 only the agent hears, 3 everyone hears. */
 const MODE_KEY: Record<MonitorMode, string> = { listen: '0', whisper: '2', join: '3' }
 interface Desk { id: string; later: boolean; areas: { codes: string[]; deptId: string }[]; ring: number; mode: RingMode; wait: number; waitText: string; members: string[]; lastCall: Map<string, number>; hours: Hours; closedTo: string | null; greeting: string; closedText: string; menuText: string; menu: { key: string; deptId: string | null; skill?: string }[]; record: boolean; open: boolean; skills: Map<string, string[]>; skillWait: number | null }
@@ -93,6 +94,7 @@ export class Calls extends EventEmitter {
   private db: Db
   private esl: Esl
   private cfg: Config
+  private audio?: Pick<LiveAudio, 'open' | 'pause' | 'end'>
 
   constructor(db: Db, esl: Esl, cfg: Config) {
     super()
@@ -101,6 +103,26 @@ export class Calls extends EventEmitter {
     esl.on('up', () => { void this.reconcile().catch(e => console.error('reconcile:', e.message)); void this.loadDesks() })
     esl.on('event', (e: Headers) => { if (e['Event-Name'] !== 'CUSTOM' || e['profile-name'] !== 'phones') return; const id = deviceOf(e['from-user'] ?? e['user'] ?? ''); if (id) void this.deskEvent(id, e['Event-Subclass'] === 'sofia::register').catch(err => console.error('desk phone:', err.message)) })
   }
+
+  setLiveAudio(a: Pick<LiveAudio, 'open' | 'pause' | 'end'>) { this.audio = a }
+  // ---------- live text: it hears a call only while the call is recorded
+  private async streamStart(c: Live) {
+    const url = await this.audio?.open(c.tenantId, c.id); if (!url) return
+    // A recording paused meanwhile only pauses the stream: it starts paused and resumes with the recording.
+    if (c.over || c.liveOff) return this.audio!.end(c.id)
+    if (c.streamPaused) this.audio!.pause(c.id, true)
+    const r = await this.quiet(`uuid_audio_stream ${c.customerUuid} start ${url} stereo 16k`)
+    if (!r.startsWith('+OK')) { console.error('live text: the stream did not start, is mod_audio_stream loaded?', r.trim()); return this.audio!.end(c.id) } // the call goes on without it
+    c.stream = true
+    if (c.over || c.liveOff) await this.streamStop(c); else if (c.streamPaused) await this.quiet(`uuid_audio_stream ${c.customerUuid} pause`) // paused or put on hold while it started
+  }
+  /** Noted at once and paused in the core first, so nothing that FreeSWITCH still sends is used, even while the stream is starting. */
+  private async streamPause(c: Live, paused: boolean) { c.streamPaused = paused; this.audio?.pause(c.id, paused); if (c.stream) await this.quiet(`uuid_audio_stream ${c.customerUuid} ${paused ? 'pause' : 'resume'}`) }
+  /** The company switched live text off: every stream it has ends now, the calls go on. Its people see live text as off. */
+  async stopLiveText(tenantId: string) {
+    for (const c of [...this.live.values()]) if (c.tenantId === tenantId && !c.over) { c.liveOff = true; if (c.state === 'active') this.emit('live', c.id, 'live-paused', { callId: c.id, reason: 'off' }); await this.streamStop(c) }
+  }
+  private async streamStop(c: Live) { this.audio?.end(c.id); if (!c.stream) return; c.stream = false; await this.quiet(`uuid_audio_stream ${c.customerUuid} stop`) }
 
   // ---------- desk phones
   hasDesk(userId: string) { return this.desks.has(userId) }
@@ -534,6 +556,7 @@ export class Calls extends EventEmitter {
     if (c.over) return
     if (!ok) return this.end(c, 'failed', 'BRIDGE')
     c.answeredAt ??= Date.now(); c.state = 'active'; this.tell(c)
+    if (c.recording) void this.streamStart(c).catch(e => console.error('live text:', e.message))
     await this.db.tenant(c.tenantId, q => q('update calls set answered_at = $2, user_id = $3 where id = $1', [c.id, new Date(c.answeredAt!), c.userId]))
     await this.log(c, 'connected', { user: c.userId, recording: c.recording })
   }
@@ -618,7 +641,7 @@ export class Calls extends EventEmitter {
     if (c.userId !== userId || c.state !== 'active') throw new CallError({ code: 'state', message: 'This works only during a conversation.' })
     if (c.third) throw new CallError({ code: 'state', message: 'Finish with the third person first.' })
     if (c.room) throw new CallError({ code: 'state', message: 'In a group call you can only end the call.' })
-    if (c.recordFile) await this.quiet(`uuid_record ${c.customerUuid} stop ${c.recordFile}`)
+    await this.streamStop(c); if (c.recordFile) await this.quiet(`uuid_record ${c.customerUuid} stop ${c.recordFile}`)
     await this.quiet(`uuid_setvar ${c.customerUuid} hangup_after_bridge false`)
     if (seconds) await this.quiet(`uuid_setvar ${c.customerUuid} park_timeout ${seconds}`)
     // Parking the customer drops the agent's leg. Forget that leg first, or its hangup would end the whole call.
@@ -701,7 +724,7 @@ export class Calls extends EventEmitter {
     return { phone, name }
   }
   private async holdForThird(c: Live, k: Third) {
-    if (c.recordFile) await this.quiet(`uuid_record ${c.customerUuid} mask ${c.recordFile}`) // what the customer says to themselves on hold is nobody's business
+    await this.streamPause(c, true); if (c.recordFile) await this.quiet(`uuid_record ${c.customerUuid} mask ${c.recordFile}`) // what the customer says to themselves on hold is nobody's business
     await this.afterBridge(c.customerUuid, true); await this.afterBridge(c.agentUuid!, true)
     await this.quiet(`uuid_setvar ${c.customerUuid} park_timeout 900`) // if this service dies now, the customer is not left with silence for hours
     if (!await this.park(c.customerUuid, c.agentUuid)) { this.unleg(k.uuid); c.third = undefined; throw new CallError({ code: 'gone', message: 'The customer has already hung up.' }) }
@@ -773,7 +796,7 @@ export class Calls extends EventEmitter {
   private async rejoin(c: Live, k: Third) {
     await k.stopMusic(); for (const u of [c.customerUuid, c.agentUuid!]) await this.afterBridge(u, false); await this.quiet(`uuid_setvar ${c.customerUuid} park_timeout`)
     if (c.over) return false; if (!await this.bridge(c.customerUuid, c.agentUuid!)) { if (!c.over) await this.end(c, 'answered', 'BRIDGE'); return false }
-    if (c.recordFile && c.recording) await this.quiet(`uuid_record ${c.customerUuid} unmask ${c.recordFile}`); return !c.over
+    if (c.recordFile && c.recording && (await this.quiet(`uuid_record ${c.customerUuid} unmask ${c.recordFile}`)).startsWith('+OK')) await this.streamPause(c, false); return !c.over
   }
   private forget(c: Live, k: Third) { this.bill(c, k); this.unleg(k.uuid); c.third = undefined; void this.kill(k.uuid); if (k.userId) this.emit('call', k.userId, { id: c.id, dir: 'in', customer: c.customer, line: c.line, state: 'ended', startedAt: c.startedAt, recording: false, status: 'answered-elsewhere', mine: false, guest: true } satisfies CallView) }
   private async backToCustomer(c: Live, k: Third, news?: string) {
@@ -799,7 +822,7 @@ export class Calls extends EventEmitter {
     const id = await this.db.tenant(old.tenantId, async q => (await q("insert into calls (tenant_id, direction, customer, line, carrier, transferred_from, direct_user_id) values ($1,'in',$2,$3,$4,$5,$6) returning id", [old.tenantId, old.customer, old.line, old.carrier, old.id, k.userId]))[0].id as string)
     const c: Live = { id, tenantId: old.tenantId, dir: 'in', customer: old.customer, line: old.line, carrier: old.carrier, state: 'connecting', startedAt: Date.now(), userId: k.userId, agentUuid: k.uuid, customerUuid: old.customerUuid, legs: new Map(), over: false, recording: false, record: old.record, extraCost: 0 }
     const lost = old.over || old.third !== k
-    if (!lost) { old.third = undefined; await k.stopMusic(); if (old.recordFile) await this.quiet(`uuid_record ${old.customerUuid} stop ${old.recordFile}`) }
+    if (!lost) { old.third = undefined; await k.stopMusic(); await this.streamStop(old); if (old.recordFile) await this.quiet(`uuid_record ${old.customerUuid} stop ${old.recordFile}`) }
     // The customer left before the colleague got them: marked so nobody is mailed about a missed call.
     this.live.set(c.id, c); if (lost || old.over) return this.end(c, 'abandoned', 'GONE_BEFORE_HANDOVER', lost)
     this.unleg(old.agentUuid!); this.byLeg.set(c.customerUuid, c.id); this.byLeg.set(c.agentUuid!, c.id)
@@ -870,7 +893,7 @@ export class Calls extends EventEmitter {
 
   // ---------- supervisors
   private endMonitor(m: Monitor) { if (this.monitors.get(m.userId) !== m) return; this.monitors.delete(m.userId); void this.kill(m.uuid); this.emit('monitor', m.userId, null) }
-  monitorOf(userId: string): MonitorView | null { const m = this.monitors.get(userId); return m ? { id: m.id, agentId: m.agentId, mode: m.mode, ready: m.ready } : null }
+  monitorOf(userId: string): MonitorView | null { const m = this.monitors.get(userId); return m ? { id: m.id, agentId: m.agentId, callId: m.callId, mode: m.mode, ready: m.ready } : null }
   async monitor(user: { id: string; tenantId: string }, agentId: string, mode: MonitorMode) {
     const now = this.monitors.get(user.id)
     if (now && now.agentId === agentId) { // only switching between listen, whisper and join
@@ -890,20 +913,25 @@ export class Calls extends EventEmitter {
       m.ready = true; this.emit('monitor', user.id, this.monitorOf(user.id))
     }).catch(() => this.endMonitor(m))
   }
+  /** Who may see what is said on a call as it happens: its agent and the supervisors listening to it. Nobody once it has ended. */
+  audience(callId: string): string[] { const c = this.live.get(callId); if (!c?.userId || c.over) return []; return [c.userId, ...[...this.monitors.values()].filter(m => m.callId === callId && m.tenantId === c.tenantId && m.ready).map(m => m.userId)] }
+  /** The company and the agent of a call in progress, for its hints. */
+  liveCall(callId: string) { const c = this.live.get(callId); return c?.userId && !c.over ? { tenantId: c.tenantId, userId: c.userId, liveOff: !!c.liveOff } : null }
   stopMonitor(userId: string) { const m = this.monitors.get(userId); if (m) this.endMonitor(m) }
   private auditMonitor(u: { id: string; tenantId: string }, m: Monitor) { return this.db.tenant(u.tenantId, q => q("insert into audit_log (tenant_id, user_id, action, detail) values ($1,$2,'call_monitored',$3)", [u.tenantId, u.id, JSON.stringify({ id: m.agentId, mode: m.mode, call: m.callId })])) }
 
   async pauseRecording(userId: string, callId: string, paused: boolean) {
     const c = this.mine(userId, callId)
     if (c.userId !== userId || c.state !== 'active' || !c.recordFile || (c.third && c.third.state !== 'together')) throw new CallError({ code: 'state', message: 'There is no recording to change.' })
+    if (paused) await this.streamPause(c, true) // even if the mask fails: what follows may be card details
     if (!(await this.quiet(`uuid_record ${c.customerUuid} ${paused ? 'mask' : 'unmask'} ${c.recordFile}`)).startsWith('+OK')) throw new CallError({ code: 'recording', message: 'The recording could not be changed. Do not read card details aloud.' })
-    c.recording = !paused; this.tell(c)
+    c.recording = !paused; this.tell(c); if (!paused) await this.streamPause(c, false)
     await this.log(c, paused ? 'recording_paused' : 'recording_resumed')
   }
   /** keepCustomer: this person is done, but the customer stays on the line for someone or something else. shown: the status to show on screen. */
   private async end(c: Live, status: string, why: string, keepCustomer = false, shown = status) {
     if (c.over) return
-    c.over = true
+    c.over = true; void this.streamStop(c)
     const people = this.people(c), legs = [...c.legs.values(), ...(c.room?.members.map(m => m.uuid) ?? [])]; for (const m of c.room?.members ?? []) if (m.phone && m.answeredAt) c.extraCost += cost((Date.now() - m.answeredAt) / 1000, 'out'); if (c.third) { void c.third.stopMusic(); this.bill(c, c.third); legs.push(c.third.uuid) }
     for (const leg of [c.agentUuid, c.mobile?.uuid, keepCustomer ? undefined : c.customerUuid, ...legs]) if (leg) { this.unleg(leg); void this.kill(leg) }
     this.live.delete(c.id); if (c.userId) this.lastCall.set(c.userId, Date.now()); const p = this.parked.find(x => x.c === c); if (p) { this.unpark(p); void p.stop() }
