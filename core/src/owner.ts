@@ -8,6 +8,7 @@ import type { Db, Row } from './db.ts'
 import type { Mailer } from './mail.ts'
 import { inviteMail, sendLater } from './notices.ts'
 import { E911_NOTICE } from './e911.ts'
+import { REQUIRED } from './terms.ts'
 import { destination, normalize } from './rules.ts'
 
 const uuid = { type: 'string', format: 'uuid' }, idParams = { type: 'object', properties: { id: uuid } }, bool = { type: 'boolean' }, HOURS = 72
@@ -15,6 +16,8 @@ const str = (maxLength: number) => ({ type: 'string', minLength: 1, maxLength, p
 const VERSION = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version
 /** Where a company stands on 911: the notice accepted (null when not, or an older text) and people with no address. */
 const e911Of = (r?: Row) => ({ acceptedAt: r?.ack_at && r.ack_version === E911_NOTICE.version ? r.ack_at : null, version: r?.ack_version ?? null, missing: r?.missing ?? 0 })
+/** Per kind of text: the version in force and who accepted which. Empty when nothing is published. */
+const termsOf = (rows: Row[]) => rows.map(r => ({ kind: r.kind, current: r.current_version, accepted: r.accepted_version, at: r.at, by: r.by_name, ip: r.ip }))
 const no = (message: string, statusCode = 409) => Object.assign(new Error(message), { statusCode })
 
 /** For every /api/owner/* route. The database checks the right once more. */
@@ -41,7 +44,10 @@ export function ownerRoutes(root: FastifyInstance, db: Db, mail: Mailer, origin:
     // The health of the whole server, for whoever looks after it.
     app.get('/api/owner/system', companies, async () => ({ checks: await hooks.system(), server: { version: VERSION, node: process.version, startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(), liveCalls: hooks.live(), memoryMb: Math.round(process.memoryUsage().rss / 1048576) } }))
     app.get('/api/owner/journal', async req => db.system('select * from desk_journal($1)', [me(req)]))
-    app.get<{ Params: { id: string } }>('/api/owner/companies/:id', { schema: { params: idParams } }, async req => { const c = (await db.system('select * from desk_company($1,$2)', [me(req), req.params.id]))[0]; return c && { ...c, e911: req.user!.operatorRole === 'billing' ? null : e911Of((await db.system('select * from desk_e911($1,$2)', [me(req), req.params.id]))[0]) } })
+    app.get<{ Params: { id: string } }>('/api/owner/companies/:id', { schema: { params: idParams } }, async req => { const c = (await db.system('select * from desk_company($1,$2)', [me(req), req.params.id]))[0]; return c && { ...c, e911: req.user!.operatorRole === 'billing' ? null : e911Of((await db.system('select * from desk_e911($1,$2)', [me(req), req.params.id]))[0]), terms: req.user!.operatorRole === 'billing' ? null : termsOf(await db.system('select * from desk_terms($1,$2)', [me(req), req.params.id])) } })
+    // Texts the company owners accept. Owners publish a new version; support reads. A published version is never changed.
+    app.get('/api/owner/documents', companies, async req => (await db.system('select * from desk_documents($1)', [me(req)])).map(d => ({ id: d.id, kind: d.kind, version: d.version, title: d.title, publishedAt: d.published_at, by: d.published_by })))
+    app.post<{ Body: { kind: string; title: string; text: string } }>('/api/owner/documents', { preHandler: operatorIs('owner'), schema: { body: body({ kind: { enum: [...REQUIRED, 'e911'] }, title: { type: 'string', minLength: 1, maxLength: 120, pattern: '\\S' }, text: { type: 'string', minLength: 1, maxLength: 200000, pattern: '\\S' } }) } }, async req => ({ version: (await db.system('select desk_publish_document($1,$2,$3,$4) v', [me(req), req.body.kind, req.body.title.trim(), req.body.text]))[0].v }))
     // What the company's admin screens show, read-only, only while its owner has allowed support in. The database checks the role and the window, and writes the view to both journals.
     app.get<{ Params: { id: string } }>('/api/owner/companies/:id/support', { ...companies, schema: { params: idParams } }, async req => ({ until: (await db.system('select desk_support_until($1,$2) u', [me(req), req.params.id]))[0].u }))
     app.get<{ Params: { id: string } }>('/api/owner/companies/:id/settings', { ...companies, schema: { params: idParams } }, async req => {

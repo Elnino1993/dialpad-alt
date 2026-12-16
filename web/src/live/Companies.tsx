@@ -9,23 +9,24 @@ import { api } from './api'
 import { SupportView } from './SupportView'
 import { CompanyBilling, PlansPage } from './Plans'
 import { PortingQueue } from './Porting'
+import { Documents, TermsStatus, type TermsRow } from './Terms'
 
 interface E911 { acceptedAt: string | null; missing: number }
 interface Company { e911: E911 | null; id: string; name: string; since: string; pausedAt: string | null; people: number; numbers: number; maxCalls: number; maxSpend: number; maxAi: number; ownNumbers: boolean; live: number; calls: number; minutes: number; /** Empty for support: it does not see money. */ spent: number | null; spentToday: number | null; ai: number | null; lastCall: string | null; mine: boolean; planId: string | null; plan: string | null; billingState: string | null; failedAt: string | null; newUntil: string | null }
-interface Details { e911: E911 | null; admins: { id: string; name: string; email: string; owner: boolean }[]; numbers: { e164: string; carrier: string; pool: boolean; active: boolean }[] }
+interface Details { terms: TermsRow[] | null; e911: E911 | null; admins: { id: string; name: string; email: string; owner: boolean }[]; numbers: { e164: string; carrier: string; pool: boolean; active: boolean }[] }
 interface Link { name: string; email: string; token: string; hours: number }
 const usd = (n: number) => '$' + n.toFixed(2), clean = (s: string) => s.replace(/[^\d.]/g, '')
 const ErrorText = ({ children }: { children: string }) => children ? <p role="alert" style={{ color: 'var(--bad)' }}>{children}</p> : null
 
 /** For whoever runs this service. Figures and settings of all companies, never their customers or calls, except the SIP messages of calls on a number the operator captures. */
-type Tab = 'companies' | 'money' | 'plans' | 'porting' | 'server' | 'sip' | 'journal' | 'staff'
+type Tab = 'companies' | 'money' | 'plans' | 'porting' | 'documents' | 'server' | 'sip' | 'journal' | 'staff'
 /** The tabs each staff role sees. The server refuses the rest anyway. */
-const TABS: [Tab, string, string][] = [['companies', 'Companies', 'owner support billing'], ['money', 'Money', 'owner billing'], ['plans', 'Plans', 'owner billing'], ['porting', 'Porting', 'owner support'], ['server', 'Server', 'owner support'], ['sip', 'SIP capture', 'owner support'], ['journal', 'Your steps', 'owner support billing'], ['staff', 'Staff', 'owner']]
+const TABS: [Tab, string, string][] = [['companies', 'Companies', 'owner support billing'], ['money', 'Money', 'owner billing'], ['plans', 'Plans', 'owner billing'], ['porting', 'Porting', 'owner support'], ['documents', 'Documents', 'owner support'], ['server', 'Server', 'owner support'], ['sip', 'SIP capture', 'owner support'], ['journal', 'Your steps', 'owner support billing'], ['staff', 'Staff', 'owner']]
 /** What the role of the person signed in lets them do here. */
 const useRole = () => { const r = useStore(s => s.rights.operatorRole) ?? ''; return { role: r, companies: r === 'owner' || r === 'support', money: r === 'owner' || r === 'billing' } }
 export function CompaniesPage() {
   const { role } = useRole(), tabs = TABS.filter(t => t[2].split(' ').includes(role)).map(([v, l]) => [v, l] as const), [tab, setTab] = useState<Tab>('companies'), seg = <Seg label="Show" value={tab} onChange={setTab} options={tabs} />
-  return tab === 'money' ? <Money seg={seg} /> : tab === 'plans' ? <PlansPage seg={seg} /> : tab === 'porting' ? <PortingQueue seg={seg} /> : tab === 'server' ? <Server seg={seg} /> : tab === 'sip' ? <SipCapture seg={seg} /> : tab === 'journal' ? <Journal seg={seg} /> : tab === 'staff' ? <Staff seg={seg} /> : <Companies seg={seg} />
+  return tab === 'money' ? <Money seg={seg} /> : tab === 'plans' ? <PlansPage seg={seg} /> : tab === 'porting' ? <PortingQueue seg={seg} /> : tab === 'documents' ? <Documents seg={seg} /> : tab === 'server' ? <Server seg={seg} /> : tab === 'sip' ? <SipCapture seg={seg} /> : tab === 'journal' ? <Journal seg={seg} /> : tab === 'staff' ? <Staff seg={seg} /> : <Companies seg={seg} />
 }
 interface Member { id: string; name: string; email: string; company: string; role: string; secondStep: boolean; me: boolean }
 const ROLE: Record<string, string> = { owner: 'Owner', support: 'Support', billing: 'Billing' }
@@ -129,6 +130,7 @@ function CompanyDetails({ c, reload, onLink, onClose }: { c: Company; reload: ()
     {may.money && <CompanyBilling c={c} act={act} />}
     <section className="stack"><h3>Phone numbers</h3>{d?.numbers.map(n => <div className="row nowrap" key={n.e164}><b>{fmtPhone(n.e164)}</b><small>{n.carrier === 'bulkvs' ? 'BulkVS' : 'Telnyx'}{n.pool ? ', local pool' : ''}{n.active ? '' : ', switched off'}</small>{may.companies && <Btn kind="quiet" className="push" aria-label={`Take away ${fmtPhone(n.e164)}`} onClick={() => setDrop(n.e164)}>Take away</Btn>}</div>)}{d && !d.numbers.length && <small>No numbers yet. Nobody can call this company.</small>}
       {may.companies && <><div className="row"><input aria-label="New number" inputMode="tel" placeholder="(305) 555-0123" style={{ width: 150 }} value={num} onChange={e => setNum(e.target.value)} /><select aria-label="Carrier" value={carrier} onChange={e => setCarrier(e.target.value)}><option value="bulkvs">BulkVS</option><option value="telnyx">Telnyx</option></select><label className="row nowrap"><input type="checkbox" checked={pool} onChange={e => setPool(e.target.checked)} />Local pool</label><Btn disabled={!toE164(num)} onClick={() => void act(() => api(base + '/numbers', { number: num, carrier, pool }), 'Number added.').then(() => setNum(''))}>Add number</Btn></div><small>It leads to their first department until their admin changes it. This does not buy a number.</small></>}</section>
+    {d?.terms && <TermsStatus rows={d.terms} />}
     {d?.e911 && <section className="stack"><h3>911</h3><small>{d.e911.acceptedAt ? `The owner accepted the notice on ${dayTime(Date.parse(d.e911.acceptedAt))}.` : 'The owner has not accepted the 911 notice.'} {d.e911.missing} active {d.e911.missing === 1 ? 'person has' : 'people have'} no address.</small></section>}<section className="stack"><h3>Admins</h3>{d?.admins.map(a => <div className="row nowrap" key={a.id}><span><b>{a.name}</b>{a.owner && <> <Tag tone="info">Owner</Tag></>}<br /><small>{a.email}</small></span>{may.companies && <Btn className="push" aria-label={`New password link for ${a.name}`} onClick={() => void api<{ invite: string; hours: number }>(base + '/invite', { userId: a.id }).then(r => onLink({ name: a.name, email: a.email, token: r.invite, hours: r.hours })).catch(e => setErr(e.message))}>New password link</Btn>}</div>)}<small>Every step you take here is written to that company’s audit log.</small></section>
     {look && until && <SupportView id={c.id} until={until} onClose={() => setLook(false)} />}
     {ask && <Dialog title={`Pause ${c.name}?`} onClose={() => setAsk(false)} foot={<><Btn onClick={() => setAsk(false)}>Keep it running</Btn><Btn kind="danger" onClick={() => { setAsk(false); void act(() => api(base + '/pause', { paused: true }), `${c.name} is paused.`) }}>Pause company</Btn></>}><p>All {c.people} people are signed out and cannot place calls. Conversations in progress go on. Their callers hear the greeting and can leave a message. Nothing is deleted.</p></Dialog>}

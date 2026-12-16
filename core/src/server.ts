@@ -27,6 +27,7 @@ import { checks, watchEnv, type Status } from './watch.ts'
 import { callPatch, contactRows, crmRoutes, mayHear, maySql, sees, type Patch, type Person } from './crm.ts'
 import { ownerRoutes } from './owner.ts'
 import { e911Routes } from './e911.ts'
+import { publicDocumentRoutes, termsRoutes } from './terms.ts'
 import { portingRoutes } from './porting.ts'
 import { captureRoutes, type Capture } from './capture.ts'
 import { mailer, type Mailer } from './mail.ts'
@@ -50,7 +51,7 @@ const BILLING = new Set(['/api/me', '/api/logout', '/api/totp/begin', '/api/totp
 /** Stripe signs its events instead of sending a session or our origin. */
 const STRIPE = '/stripe/webhook'
 /** The only addresses that work without signing in. */
-const OPEN = new Set(['/api/login', '/api/login/code', '/api/health', '/api/invite/check', '/api/invite/accept', '/api/password/forgot', '/api/password/reset', '/api/crm/zoho/callback', '/api/board', '/prov/:key/:file', '/api/plans', '/api/signup/start', '/api/signup/confirm', '/api/signup/checkout', STRIPE])
+const OPEN = new Set(['/api/login', '/api/login/code', '/api/health', '/api/invite/check', '/api/invite/accept', '/api/password/forgot', '/api/password/reset', '/api/crm/zoho/callback', '/api/board', '/prov/:key/:file', '/api/plans', '/api/documents', '/api/documents/:kind/:version', '/api/signup/start', '/api/signup/confirm', '/api/signup/checkout', STRIPE])
 /** Other programs. They bring a key instead of a session and have no web page of ours as their origin. */
 const isV1 = (url?: string) => !!url?.startsWith('/api/v1/')
 const str = (maxLength: number) => ({ type: 'string', maxLength })
@@ -197,7 +198,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   const kick = (id: string) => { logins.revoke(sipUser(id)); drop(id) }
   adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick }, mail, cfg.origin); resetRoutes(app, db, mail, cfg.origin, kick)
   usageRoutes(app, db); reportRoutes(app, db); qualityRoutes(app, db, (t, id) => calls.resend(t, id)); reportScheduleRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, mail, cfg.origin, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: t => { for (const [id, u] of who) if (u.tenantId === t) { logins.revoke(sipUser(id)); drop(id) } } })
-  e911Routes(app, db, reload)
+  e911Routes(app, db, reload); termsRoutes(app, db, reload); publicDocumentRoutes(app, db)
   portingRoutes(app, db, { vault: cfg.vault, mail, origin: cfg.origin, recordingsDir: cfg.recordingsDir, reload })
   if (cfg.capture) captureRoutes(app, db, cfg.capture)
   planRoutes(app, db, cfg.pay ?? null, mail); billingRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail, reload }); signupRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail })
