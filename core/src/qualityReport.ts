@@ -8,7 +8,7 @@ const empty = (): Count => ({ judged: 0, good: 0, noise: 0, poor: 0, poorShare: 
 const RANK: Record<string, number> = { good: 0, noise: 1, poor: 2 }
 
 /** How clear the calls of a period were, for the people the viewer may see. Every call is judged by verdict(), the same as on its card. */
-export function qualityRoutes(app: FastifyInstance, db: Db) {
+export function qualityRoutes(app: FastifyInstance, db: Db, saved: (tenantId: string, callId: string) => void) {
   const date = { type: 'string', pattern: '^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$' }, real = (d: string) => new Date(d + 'T00:00Z').toISOString().slice(0, 10) === d
   app.get<{ Querystring: { from: string; to: string } }>('/api/quality', { schema: { querystring: { type: 'object', required: ['from', 'to'], properties: { from: date, to: date } } } }, async (req, reply) => {
     const u = req.user as Person, { from, to } = req.query, span = (Date.parse(to) - Date.parse(from)) / 864e5
@@ -34,5 +34,17 @@ export function qualityRoutes(app: FastifyInstance, db: Db) {
       return { tz, thresholds: QUALITY, total, days: [...days].map(([day, c]) => ({ day, ...c })), people: [...people.values()].sort((a, b) => b.poorShare - a.poorShare || b.judged - a.judged), lines: [...lines].map(([line, c]) => ({ line, ...c })).sort((a, b) => b.poorShare - a.poorShare || b.judged - a.judged),
         worst: worst.slice(0, 20).map(w => ({ ...w, ...sound(w) })) }
     })
+  })
+  const n = (max: number) => ({ type: 'number', minimum: 0, maximum: max })
+  /** What the person's own browser received from us, sent once when their call ends. */
+  app.post<{ Params: { id: string }; Body: { lossPct: number; jitterMs?: number; rttMs?: number } }>('/api/calls/:id/quality', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } }, body: { type: 'object', additionalProperties: false, required: ['lossPct'], properties: { lossPct: n(100), jitterMs: n(5000), rttMs: n(5000) } } } }, async (req, reply) => {
+    const u = req.user as Person, { lossPct, jitterMs, rttMs } = req.body
+    const r = await db.tenant(u.tenantId, async q => {
+      if (!(await q('select 1 from calls where id = $1 and answered_at is not null and (user_id = $2 or direct_user_id = $2)', [req.params.id, u.id])).length) return 404
+      return (await q("insert into call_quality (tenant_id, call_id, side, user_id, loss_pct, jitter_ms, rtt_ms) values ($1,$2,'client',$3,$4,$5,$6) on conflict do nothing returning id", [u.tenantId, req.params.id, u.id, lossPct, jitterMs ?? null, rttMs ?? null])).length ? 200 : 409
+    })
+    if (r === 404) return reply.code(404).send({ code: 'gone', message: 'That call is not yours.' })
+    if (r === 409) return reply.code(409).send({ code: 'request', message: 'Already reported.' })
+    saved(u.tenantId, req.params.id); return { ok: true }
   })
 }

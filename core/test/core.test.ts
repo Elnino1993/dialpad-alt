@@ -872,6 +872,17 @@ test('connection quality: the call view carries the verdict, the report counts t
   await role('bob', 'agent'); const refused = await bob.get(url); assert.equal(refused.statusCode, 403)
   await t.admin('update users set team_only = false'); await t.admin('insert into department_members values ($1,$2,$3) on conflict do nothing', [co.id, co.dept, b]); await t.admin('delete from call_quality'); await role('ann', 'agent'); await app.close()
 })
+test('connection quality: the person on the call reports their browser once, with sane values, and the card counts it as their side', async () => {
+  const app = web(), [a] = co.users, ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com'), eve = await client(app, 'eve@example.com')
+  const call = await ended(co, { user: a }), none = await ended(co, { user: a, status: 'missed' }), url = (id: string) => `/api/calls/${id}/quality`, rows = (id: string) => t.admin("select side, user_id, loss_pct::float, jitter_ms::float, rtt_ms::float from call_quality where call_id = $1", [id])
+  for (const bad of [{ lossPct: -1, jitterMs: 1, rttMs: 1 }, { lossPct: 101, jitterMs: 1, rttMs: 1 }, { lossPct: 1, jitterMs: 5001, rttMs: 1 }, { lossPct: 1, jitterMs: 1, rttMs: -5 }, { jitterMs: 1, rttMs: 1 }, { lossPct: 'x', jitterMs: 1, rttMs: 1 }, { lossPct: 1, jitterMs: 1, rttMs: 1, extra: 1 }]) assert.equal((await ann.post(url(call), bad)).statusCode, 400, JSON.stringify(bad))
+  assert.equal((await bob.post(url(call), { lossPct: 1, jitterMs: 1, rttMs: 1 })).statusCode, 404, 'not their call'); assert.equal((await eve.post(url(call), { lossPct: 1, jitterMs: 1, rttMs: 1 })).statusCode, 404, 'another company')
+  assert.equal((await ann.post(url(none), { lossPct: 1, jitterMs: 1, rttMs: 1 })).statusCode, 404, 'never answered'); assert.deepEqual(await rows(call), [])
+  assert.equal((await ann.post(url(call), { lossPct: 9.5, jitterMs: 60, rttMs: 450 })).statusCode, 200); assert.deepEqual(await rows(call), [{ side: 'client', user_id: a, loss_pct: 9.5, jitter_ms: 60, rtt_ms: 450 }])
+  assert.equal((await ann.post(url(call), { lossPct: 0, jitterMs: 0, rttMs: 0 })).statusCode, 409); assert.equal((await rows(call)).length, 1)
+  const card = (await ann.state()).activities.find((x: any) => x.id === call); assert.equal(card.quality.grade, 'poor'); assert.equal(card.quality.fault, 'agent')
+  await t.admin('delete from call_quality'); await app.close()
+})
 test('connection quality: the finished call is sent again once its legs are measured, both legs in one patch', async () => {
   await t.admin('delete from call_quality'); const x = await talking(), seen: { id: string; n: number }[] = []
   const on = (tenant: string, id: string) => { if (id === x.id) void t.db.tenant(tenant, async q => (await q('select count(*)::int n from call_quality where call_id = $1', [id]))[0].n).then(n => seen.push({ id, n })) }; calls.on('saved', on)

@@ -558,7 +558,7 @@ export class Calls extends EventEmitter {
     } catch (err) { console.error('call quality:', (err as Error).message) }
   }
   /** The legs close after the call is saved; one more patch (for both legs together) brings the verdict to the screens. */
-  private resend(tenantId: string, callId: string) {
+  resend(tenantId: string, callId: string) {
     clearTimeout(this.resaving.get(callId)); this.resaving.set(callId, setTimeout(() => { this.resaving.delete(callId); this.emit('saved', tenantId, callId) }, 1000).unref())
   }
   private resaving = new Map<string, NodeJS.Timeout>()
