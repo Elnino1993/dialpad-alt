@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto'
 import { CallError, Calls, sipUser, type CallView } from '../src/calls.ts'
 import { EslClient, Frames, inboundServer } from '../src/esl.ts'
 import { cost, destination, isEmergency, isOpen, normalize, refuse, withinHours, type Guard } from '../src/rules.ts'
-import { SipLogins } from '../src/auth.ts'
+import { NOT_FOUND, SipLogins } from '../src/auth.ts'
 import { build, buildDirectory } from '../src/server.ts'
 import { base32, codeAt, matchStep, stepNow, Vault } from '../src/totp.ts'
 import { housekeeping } from '../src/housekeeping.ts'
@@ -229,23 +229,24 @@ test('mail: invitations go to the person with the same link the admin sees, a fa
   await t.admin('delete from user_totp'); await t.admin('update users set operator = false'); await t.admin("delete from users where email in ('dee@example.com','eli@example.com','fay@example.com')"); await t.admin('delete from invites where user_id = (select id from users where email = $1)', ['gus@fifth.test']); for (const tb of ['audit_log', 'department_members', 'departments', 'users']) await t.admin(`delete from ${tb} where tenant_id = $1`, [made.id]); await t.admin('delete from tenants where id = $1', [made.id]); await app.close()
 })
 test('password reset: the same answer for any address, capped, a link works once within the hour, ends other sessions, keeps the second step and a pause', async () => {
-  const mail = new MemoryMailer(), app = build(t.db, calls, new SipLogins('phone.test'), { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k'), mail })
+  const mail = new MemoryMailer(), logins = new SipLogins('phone.test'), app = build(t.db, calls, logins, { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k'), mail }), phone = () => logins.directory(sipUser(co.users[1]), 'phone.test') !== NOT_FOUND
   const kept = await t.admin("select email, password_hash from users where email in ('ann@example.com','bob@example.com','eve@example.com')"), bob = await client(app, 'bob@example.com')
   const from = (ip: string) => (url: string, payload: object) => app.inject({ method: 'POST', url, payload, headers: { origin: ORIGIN, 'x-forwarded-for': ip } }), a = from('203.0.113.7'), b = from('2001:db8:1:2::5'), c = from('198.51.100.9')
   const link = (i: number) => /#\/reset\/([\w-]+)$/m.exec(mail.sent[i].text)![1], forgot = async (email: string, go = b) => { const n = mail.sent.length; assert.deepEqual((await go('/api/password/forgot', { email })).json(), { ok: true }); await until(() => mail.sent.length === n + 1); return link(n) }
   const login = (email: string, password: string) => app.inject({ method: 'POST', url: '/api/login', payload: { email, password }, headers: { origin: ORIGIN } }), NEW = 'a brand new long password'
   const unknown = await a('/api/password/forgot', { email: 'nobody@example.com' }); assert.equal(unknown.statusCode, 200); assert.deepEqual(unknown.json(), { ok: true })
-  const known = await a('/api/password/forgot', { email: 'BOB@example.com' }); assert.equal(known.statusCode, 200); assert.deepEqual(known.json(), unknown.json()); await until(() => mail.sent.length === 1); await wait(50)
+  const known = await a('/api/password/forgot', { email: 'BOB@example.com' }); assert.equal(known.statusCode, 200); assert.deepEqual(known.json(), unknown.json()); await until(() => mail.sent.length === 1); await wait(300)
   assert.equal(mail.sent.length, 1, 'nothing for an unknown address'); assert.equal(mail.sent[0].to, 'bob@example.com'); assert.ok(mail.sent[0].text.includes(`${ORIGIN}/app.html#/reset/${link(0)}`) && mail.sent[0].subject.includes('Switchyard') && mail.sent[0].text.includes('1 hour'))
   for (let i = 0; i < 2; i++) assert.deepEqual((await a('/api/password/forgot', { email: 'bob@example.com' })).json(), { ok: true }); await until(() => mail.sent.length === 3)
-  assert.deepEqual((await a('/api/password/forgot', { email: 'bob@example.com' })).json(), { ok: true }); await wait(50); assert.equal(mail.sent.length, 3, 'a fourth request in the hour mails nothing')
+  assert.deepEqual((await a('/api/password/forgot', { email: 'bob@example.com' })).json(), { ok: true }); await wait(300); assert.equal(mail.sent.length, 3, 'a fourth request in the hour mails nothing')
   const sixth = await a('/api/password/forgot', { email: 'nobody@example.com' }); assert.equal(sixth.statusCode, 429, 'the sixth from one address'); assert.equal((await from('2001:db8:1:2::99')('/api/password/forgot', { email: 'x@example.com' })).statusCode, 200, 'another network')
   const tokens = [0, 1, 2].map(link); assert.equal(new Set(tokens).size, 3); assert.ok(tokens.every(x => x.length >= 43)); const stored = JSON.stringify(await t.admin('select * from password_resets')); assert.ok(tokens.every(x => !stored.includes(x)), 'only the hash is kept')
   await assert.rejects(t.db.system('select * from password_resets'), 'the service reads it only through the functions')
   assert.equal((await c('/api/password/reset', { token: tokens[2], password: 'short' })).statusCode, 400); assert.equal((await c('/api/password/reset', { token: 'x'.repeat(43), password: NEW })).json().code, 'expired')
+  assert.equal((await bob.post('/api/phone-login', { tab: randomUUID() })).statusCode, 200); assert.ok(phone(), 'the phone is signed in')
   const ok = await c('/api/password/reset', { token: tokens[2], password: NEW }); assert.equal(ok.statusCode, 200); assert.deepEqual(ok.json(), { ok: true })
   for (const x of [tokens[2], tokens[0]]) { const r = await c('/api/password/reset', { token: x, password: NEW + '!' }); assert.equal(r.statusCode, 410); assert.equal(r.json().code, 'expired') }
-  assert.equal((await bob.get('/api/me')).statusCode, 401, 'other sessions are gone'); assert.equal((await login('bob@example.com', 'correct horse battery')).statusCode, 401); assert.equal((await login('bob@example.com', NEW)).statusCode, 200)
+  assert.equal((await bob.get('/api/me')).statusCode, 401, 'other sessions are gone'); assert.ok(!phone(), 'the phone is signed out too'); assert.equal((await login('bob@example.com', 'correct horse battery')).statusCode, 401); assert.equal((await login('bob@example.com', NEW)).statusCode, 200)
   let x = await forgot('ann@example.com'); await t.admin("update password_resets set created_at = created_at - interval '61 minutes'"); assert.equal((await c('/api/password/reset', { token: x, password: NEW })).json().code, 'expired', 'after an hour')
   x = await forgot('ann@example.com'); await t.admin("update users set active = false where email = 'ann@example.com'"); assert.equal((await c('/api/password/reset', { token: x, password: NEW })).statusCode, 410, 'deactivated'); await t.admin("update users set active = true where email = 'ann@example.com'")
   assert.equal((await c('/api/password/reset', { token: x, password: NEW })).statusCode, 410, 'a refused link is spent too'); assert.equal((await login('ann@example.com', 'correct horse battery')).statusCode, 200, 'nothing changed')
