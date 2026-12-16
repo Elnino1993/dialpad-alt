@@ -32,13 +32,16 @@ export function bulkvs(o: { url: string; user: string; key: string; trunkGroup?:
         if (out.length >= limit) break
         const r = await call('GET', `/orderTn?Npa=${areaCode}&Nxx=${x.Prefix.slice(3)}&Limit=${limit - out.length}`)
         if (r.status === 404) continue; if (r.status !== 200) throw new Error(`BulkVS orderTn search: ${r.status}`)
-        for (const n of (Array.isArray(r.json) ? r.json : []) as Record<string, string>[]) if (/^1?[2-9][0-9]{9}$/.test(n.TN ?? '')) out.push({ e164: plus(n.TN), city: n['Rate Center'] || undefined, state: n.State || undefined })
+        // Tier 0 only until BulkVS's prices for the other tiers are checked: their monthly cost may be above what the plan charges.
+        for (const n of (Array.isArray(r.json) ? r.json : []) as Record<string, string>[]) if (/^1?[2-9][0-9]{9}$/.test(n.TN ?? '') && String(n.Tier) === '0') out.push({ e164: plus(n.TN), city: n['Rate Center'] || undefined, state: n.State || undefined })
       }
       return out.slice(0, limit)
     },
     async buyNumber(e164) {
       const r = await call('POST', '/orderTn', { TN: digits(e164), ...(o.trunkGroup ? { 'Trunk Group': o.trunkGroup } : {}) })
-      if (r.status === 200 && r.json?.Status !== 'Failed') return { ok: true }
+      // Bought only when BulkVS says this very number is active; any other 200 (a page, a pending status) is not known to be bought or not.
+      if (r.status === 200 && r.json?.Status === 'Active' && r.json?.TN === digits(e164)) return { ok: true }
+      if (r.status === 200) throw new Error(`BulkVS orderTn: unexpected answer ${r.text.slice(0, 200)}`)
       // 400, 403 and 404 mean the order was not placed; 5xx and timeouts may have gone through.
       if ([400, 401, 403, 404].includes(r.status)) throw new CarrierRefused(r.json?.Description || (r.status === 403 ? 'The carrier account has no funds or this service is not enabled.' : r.status === 401 ? 'The carrier refused our API key.' : 'The carrier could not sell this number.'))
       throw new Error(`BulkVS orderTn: ${r.status} ${r.text.slice(0, 200)}`)

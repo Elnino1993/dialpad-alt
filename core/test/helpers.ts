@@ -123,14 +123,15 @@ export class FakePayments implements Payments {
   event(raw: Buffer, signature: string): StripeEvent { this.note('event', raw, signature); return stripePayments('sk_test_offline', this.webhookSecret).event(raw, signature) }
 }
 
-/** A carrier with numbers for sale in 305, as tests set them. `failing`: the next purchase gets no clear answer; `refusing`: the next one is refused. */
+/** A carrier with numbers for sale in 305, as tests set them; one in the fictional 555 exchange, which is never offered. `failing`: the next purchase gets no clear answer;
+ * `refusing`: the next one is refused; `onBuy` runs while the carrier sells, as when something changes meanwhile. */
 export class FakeCarrier implements Carrier {
-  stock: Available[] = [{ e164: '+13055550190', city: 'Miami', state: 'FL' }, { e164: '+13055550191', city: 'Miami', state: 'FL' }, { e164: '+13055550192', city: 'Miami', state: 'FL' }]
-  searched: string[] = []; bought: string[] = []; failing = false; refusing = false
+  stock: Available[] = [...Array.from({ length: 7 }, (_, i) => ({ e164: `+1305200019${i}`, city: 'Miami', state: 'FL' })), { e164: '+13055550199', city: 'Miami', state: 'FL' }]
+  searched: string[] = []; bought: string[] = []; failing = false; refusing = false; onBuy?: (e164: string) => Promise<unknown>
   async searchNumbers(o: { areaCode: string; limit?: number }) { this.searched.push(o.areaCode); return this.stock.filter(n => n.e164.startsWith('+1' + o.areaCode)).slice(0, o.limit ?? 20) }
   async buyNumber(e164: string) {
     if (this.refusing) { this.refusing = false; throw new CarrierRefused('Telephone Number not available to Purchase') }
     if (this.failing) { this.failing = false; throw new Error('socket hang up') }
-    this.bought.push(e164); this.stock = this.stock.filter(n => n.e164 !== e164); return { ok: true as const }
+    await this.onBuy?.(e164); this.bought.push(e164); this.stock = this.stock.filter(n => n.e164 !== e164); return { ok: true as const }
   }
 }
