@@ -30,6 +30,8 @@ export function ownerRoutes(root: FastifyInstance, db: Db, mail: Mailer, origin:
     const companies = { preHandler: operatorIs('owner', 'support') }
     const sent = (what: string, to: { email: string; name: string }, company: string, t: string) => sendLater(what, () => inviteMail(mail, origin, to, company, t, HOURS))
     const me = (r: { user?: Person }) => r.user!.id, link = () => { const t = token(); return { t, hash: sha256(t), until: new Date(Date.now() + HOURS * 3600_000) } }
+    /** The database refuses a lower role acting against staff of the service. */
+    const reach = (e: { code?: string }): never => { if (e.code === '42501') throw no('Only an owner of this service can do this to a company or person on its staff.', 403); throw e }
     const taken = (e: { code?: string; constraint?: string }): never => { if (e.code === '23505') throw no(e.constraint === 'numbers_pkey' ? 'This number already belongs to a company.' : 'This email is already in use.'); if (e.code === '23503') throw no('Company not found.', 404); throw e }
     app.get('/api/owner/companies', async req => (await db.system('select * from desk_companies($1)', [me(req)])).map(c => ({ id: c.id, name: c.name, since: c.created_at, pausedAt: c.suspended_at, people: c.people, numbers: c.numbers, maxCalls: c.calls_ceiling, maxSpend: c.spend_ceiling, maxAi: c.ai_ceiling, ownNumbers: c.can_add_numbers, live: c.live, calls: c.calls, minutes: c.minutes, spent: c.spent, spentToday: c.spent_today, ai: c.ai, lastCall: c.last_call, mine: c.id === req.user!.tenantId, planId: c.plan_id, plan: c.plan, billingState: c.billing_state, failedAt: c.failed_at, newUntil: c.new_until })))
     // The health of the whole server, for whoever looks after it.
@@ -44,9 +46,9 @@ export function ownerRoutes(root: FastifyInstance, db: Db, mail: Mailer, origin:
     })
     app.post<{ Params: { id: string }; Body: { paused: boolean } }>('/api/owner/companies/:id/pause', { ...companies, schema: { params: idParams, body: body({ paused: bool }) } }, async req => {
       if (req.params.id === req.user!.tenantId) throw no('This is your own company. You would lock yourself out.')
-      if (!(await db.system('select desk_suspend($1,$2,$3) ok', [me(req), req.params.id, req.body.paused]))[0].ok) throw no('Company not found.', 404); if (req.body.paused) hooks.paused(req.params.id); return { ok: true }
+      if (!(await db.system('select desk_suspend($1,$2,$3) ok', [me(req), req.params.id, req.body.paused]).catch(reach))[0].ok) throw no('Company not found.', 404); if (req.body.paused) hooks.paused(req.params.id); return { ok: true }
     })
-    app.post<{ Params: { id: string }; Body: { userId: string } }>('/api/owner/companies/:id/invite', { ...companies, schema: { params: idParams, body: body({ userId: uuid }) } }, async req => { const l = link(); if (!(await db.system('select desk_invite($1,$2,$3,$4,$5) ok', [me(req), req.params.id, req.body.userId, l.hash, l.until]))[0].ok) throw no('Admin not found.', 404)
+    app.post<{ Params: { id: string }; Body: { userId: string } }>('/api/owner/companies/:id/invite', { ...companies, schema: { params: idParams, body: body({ userId: uuid }) } }, async req => { const l = link(); if (!(await db.system('select desk_invite($1,$2,$3,$4,$5) ok', [me(req), req.params.id, req.body.userId, l.hash, l.until]).catch(reach))[0].ok) throw no('Admin not found.', 404)
       const admin = req.body.userId, tenant = req.params.id, by = me(req)
       sendLater('invitation mail', async () => {
         const who = ((await db.system('select * from desk_company($1,$2)', [by, tenant]))[0]?.admins as { id: string; name: string; email: string }[] | undefined)?.find(a => a.id === admin), name = (await db.tenant(tenant, q => q('select name from tenants')))[0]?.name

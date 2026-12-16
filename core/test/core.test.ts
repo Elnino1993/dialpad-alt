@@ -811,7 +811,7 @@ test('operator staff: support never touches money or plans, billing never SIP ca
   // y: allowed (any answer but 403), n: 403, -: not tried, as it would change something real.
   type C = typeof own; const tries: [string, (x: C) => Promise<{ statusCode: number }>, string][] = [ // owner, support, billing
     ['companies', x => x.get('/api/owner/companies'), 'yyy'], ['one company', x => x.get(c), 'yyy'], ['journal', x => x.get('/api/owner/journal'), 'yyy'],
-    ['server', x => x.get('/api/owner/system'), 'yyn'], ['limits', x => x.patch(c, limits), 'yyn'], ['pause', x => x.post(`${c}/pause`, { paused: false }), 'yyn'],
+    ['server', x => x.get('/api/owner/system'), 'yyn'], ['limits', x => x.patch(c, limits), 'yyn'], ['pause', x => x.post(`${c}/pause`, { paused: false }), 'ynn'], // B has staff: support may not, see below
     ['SIP capture list', x => x.get('/api/owner/sip'), 'yyn'], ['SIP capture start', x => x.post('/api/owner/sip', { number: CUSTOMER, profile: 'carrier', minutes: 1 }), 'yyn'],
     ['plans', x => x.get('/api/owner/plans'), 'yny'], ['change a plan', x => x.patch(`/api/owner/plans/${randomUUID()}`, { name: 'X' }), 'yny'],
     ['refund', x => x.post(`${c}/refund`, { cents: 100, requestId: randomUUID() }), 'yny'], ['discount', x => x.post(`${c}/discount`, { percent: 10, months: 1, requestId: randomUUID() }), 'yny'],
@@ -820,6 +820,14 @@ test('operator staff: support never touches money or plans, billing never SIP ca
   ]
   for (const [what, f, may] of tries) for (const [i, x] of [own, sup, bil].entries()) if (may[i] !== '-') { const code = (await f(x)).statusCode, who = `${what} for ${['owner', 'support', 'billing'][i]}`; if (may[i] === 'y') assert.notEqual(code, 403, who); else assert.equal(code, 403, who) }
   await t.admin('delete from sip_captures')
+  // A lower role never acts against a higher one: support pauses or makes password links only where no staff is.
+  await role('eve', 'admin'); await t.admin("update users set operator_role = null where id = $1", [eve]); assert.equal((await sup.post(`${c}/pause`, { paused: false })).statusCode, 200, 'no staff in B now'); assert.equal((await sup.post(`${c}/invite`, { userId: eve })).statusCode, 200)
+  await t.admin("update users set operator_role = 'billing' where id = $1", [eve]); for (const r of [await sup.post(`${c}/pause`, { paused: true }), await sup.post(`${c}/invite`, { userId: eve })]) assert.equal(r.statusCode, 403)
+  await assert.rejects(t.db.system('select desk_suspend($1,$2,true)', [bob, other.id]), /only an owner/); assert.equal((await t.admin('select suspended_at from tenants where id = $1', [other.id]))[0].suspended_at, null, 'not paused')
+  assert.equal((await own.post(`${c}/invite`, { userId: eve })).statusCode, 200); assert.equal((await own.post(`${c}/pause`, { paused: false })).statusCode, 200, 'an owner may'); await t.admin('delete from invites where user_id = $1', [eve]); await role('eve', 'agent')
+  // Support sees plans and payment state, not money.
+  const seen = async (x: C) => (await x.get('/api/owner/companies')).json().map((k: any) => [k.spent, k.spentToday, k.ai]).flat()
+  assert.ok((await seen(sup)).every((v: unknown) => v === null)); assert.ok((await seen(own)).every((v: unknown) => typeof v === 'number')); assert.ok((await seen(bil)).every((v: unknown) => typeof v === 'number'))
   // The database says no as well, whatever the route.
   for (const [sql, by] of [['select * from desk_plans($1)', bob], ['select * from desk_request_drop($1, gen_random_uuid())', bob], ['select * from sip_capture_list($1)', eve], [`select desk_suspend($1, '${other.id}', false)`, eve], ['select * from desk_staff($1)', bob]] as const) await assert.rejects(t.db.system(sql, [by]), /not for this operator role/, sql)
   // The owner manages staff: by the email of an existing person; they set up the second step before the desk opens.
