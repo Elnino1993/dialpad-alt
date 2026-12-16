@@ -8,6 +8,7 @@ import { InviteLink } from './AdminTools'
 import { api } from './api'
 import { SupportView } from './SupportView'
 import { CompanyBilling, PlansPage } from './Plans'
+import { PortingQueue } from './Porting'
 
 interface Company { id: string; name: string; since: string; pausedAt: string | null; people: number; numbers: number; maxCalls: number; maxSpend: number; maxAi: number; ownNumbers: boolean; live: number; calls: number; minutes: number; /** Empty for support: it does not see money. */ spent: number | null; spentToday: number | null; ai: number | null; lastCall: string | null; mine: boolean; planId: string | null; plan: string | null; billingState: string | null; failedAt: string | null; newUntil: string | null }
 interface Details { admins: { id: string; name: string; email: string; owner: boolean }[]; numbers: { e164: string; carrier: string; pool: boolean; active: boolean }[] }
@@ -16,14 +17,14 @@ const usd = (n: number) => '$' + n.toFixed(2), clean = (s: string) => s.replace(
 const ErrorText = ({ children }: { children: string }) => children ? <p role="alert" style={{ color: 'var(--bad)' }}>{children}</p> : null
 
 /** For whoever runs this service. Figures and settings of all companies, never their customers or calls, except the SIP messages of calls on a number the operator captures. */
-type Tab = 'companies' | 'money' | 'plans' | 'server' | 'sip' | 'journal' | 'staff'
+type Tab = 'companies' | 'money' | 'plans' | 'porting' | 'server' | 'sip' | 'journal' | 'staff'
 /** The tabs each staff role sees. The server refuses the rest anyway. */
-const TABS: [Tab, string, string][] = [['companies', 'Companies', 'owner support billing'], ['money', 'Money', 'owner billing'], ['plans', 'Plans', 'owner billing'], ['server', 'Server', 'owner support'], ['sip', 'SIP capture', 'owner support'], ['journal', 'Your steps', 'owner support billing'], ['staff', 'Staff', 'owner']]
+const TABS: [Tab, string, string][] = [['companies', 'Companies', 'owner support billing'], ['money', 'Money', 'owner billing'], ['plans', 'Plans', 'owner billing'], ['porting', 'Porting', 'owner support'], ['server', 'Server', 'owner support'], ['sip', 'SIP capture', 'owner support'], ['journal', 'Your steps', 'owner support billing'], ['staff', 'Staff', 'owner']]
 /** What the role of the person signed in lets them do here. */
 const useRole = () => { const r = useStore(s => s.rights.operatorRole) ?? ''; return { role: r, companies: r === 'owner' || r === 'support', money: r === 'owner' || r === 'billing' } }
 export function CompaniesPage() {
   const { role } = useRole(), tabs = TABS.filter(t => t[2].split(' ').includes(role)).map(([v, l]) => [v, l] as const), [tab, setTab] = useState<Tab>('companies'), seg = <Seg label="Show" value={tab} onChange={setTab} options={tabs} />
-  return tab === 'money' ? <Money seg={seg} /> : tab === 'plans' ? <PlansPage seg={seg} /> : tab === 'server' ? <Server seg={seg} /> : tab === 'sip' ? <SipCapture seg={seg} /> : tab === 'journal' ? <Journal seg={seg} /> : tab === 'staff' ? <Staff seg={seg} /> : <Companies seg={seg} />
+  return tab === 'money' ? <Money seg={seg} /> : tab === 'plans' ? <PlansPage seg={seg} /> : tab === 'porting' ? <PortingQueue seg={seg} /> : tab === 'server' ? <Server seg={seg} /> : tab === 'sip' ? <SipCapture seg={seg} /> : tab === 'journal' ? <Journal seg={seg} /> : tab === 'staff' ? <Staff seg={seg} /> : <Companies seg={seg} />
 }
 interface Member { id: string; name: string; email: string; company: string; role: string; secondStep: boolean; me: boolean }
 const ROLE: Record<string, string> = { owner: 'Owner', support: 'Support', billing: 'Billing' }
@@ -68,7 +69,7 @@ function SipCapture({ seg }: { seg: ReactNode }) {
     <section className="stack"><h3>Running now</h3>{d.active.map(c => <div className="row nowrap" key={c.id}><b>{fmtPhone(c.e164)}</b><small>{PROFILE[c.profile] ?? c.profile}, {left(c.until)} min left, by {c.by}</small><Btn kind="quiet" className="push" aria-label={`Stop capture of ${fmtPhone(c.e164)}`} onClick={() => void act(() => api(`/owner/sip/${c.id}`, undefined, 'DELETE'), 'Capture stopped.')}>Stop</Btn></div>)}{!d.active.length && <small>Nothing is captured.</small>}</section>
     <section className="stack"><h3>Captured calls</h3><Table rows={d.calls} empty="No call captured yet" cols={[{ key: 'at', label: 'When', sort: x => x.at, render: x => dayTime(Date.parse(x.at)) }, { key: 'customer', label: 'Number', render: x => fmtPhone(x.customer) }, { key: 'line', label: 'Line', render: x => fmtPhone(x.line) }, { key: 'size', label: 'Size', num: true, sort: x => x.size, render: x => `${Math.max(1, Math.round(x.size / 1000))} KB` }, { key: 'dl', label: '', render: x => <Btn kind="quiet" onClick={() => void save(x.id)}>Download</Btn> }]} /></section></>}</Page>
 }
-const STEP: Record<string, string> = { company_created: 'Created the company', limits_changed: 'Changed the ceilings', company_paused: 'Paused the company', company_resumed: 'Resumed the company', number_added: 'Added a number', number_removed: 'Took a number away', password_link_created: 'Made a password link for an admin', sip_capture_started: 'Started a SIP capture', support_viewed: 'Looked at the settings, with the company\'s consent', sip_capture_stopped: 'Stopped a SIP capture', staff_added: 'Added to staff', staff_role_changed: 'Changed a staff role', staff_removed: 'Removed from staff' }
+const STEP: Record<string, string> = { port_status_changed: 'Changed a number move', port_pin_shown: 'Looked at the PIN of a number move', port_bill_opened: 'Opened the bill of a number move', port_out_checked: 'Checked a port-out request', company_created: 'Created the company', limits_changed: 'Changed the ceilings', company_paused: 'Paused the company', company_resumed: 'Resumed the company', number_added: 'Added a number', number_removed: 'Took a number away', password_link_created: 'Made a password link for an admin', sip_capture_started: 'Started a SIP capture', support_viewed: 'Looked at the settings, with the company\'s consent', sip_capture_stopped: 'Stopped a SIP capture', staff_added: 'Added to staff', staff_role_changed: 'Changed a staff role', staff_removed: 'Removed from staff' }
 /** Every step of every operator, so nobody can change a company unnoticed. The companies see the same in their own audit log. */
 interface MoneyData { from: string; to: string; months: { month: string; cents: number; refundedCents: number; netCents: number }[]; expectedCents: number; paidCents: number; refundedCents: number; netCents: number; owedCents: number
   companies: { id: string; name: string; plan: string | null; state: string | null; seats: number; paidCents: number; refundedCents: number; netCents: number; owedCents: number; overdueDays: number; carrierCost: number; aiCost: number; margin: number; expectedCents: number }[]
