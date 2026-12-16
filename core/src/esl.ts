@@ -27,7 +27,7 @@ export function parseHeaders(text: string): Headers {
   return h
 }
 export interface Esl extends EventEmitter { readonly ready: boolean; api(cmd: string): Promise<string>; bgapi(cmd: string): Promise<string> }
-const EVENTS = 'CHANNEL_ANSWER CHANNEL_HANGUP_COMPLETE CHANNEL_BRIDGE CHANNEL_PARK PLAYBACK_STOP DTMF BACKGROUND_JOB CUSTOM sofia::register sofia::unregister sofia::expire sofia::register_failure'
+const EVENTS = 'CHANNEL_ANSWER CHANNEL_HANGUP_COMPLETE CHANNEL_BRIDGE CHANNEL_PARK PLAYBACK_STOP DTMF BACKGROUND_JOB CUSTOM sofia::register sofia::unregister sofia::expire sofia::register_failure conference::maintenance'
 
 export class EslClient extends EventEmitter implements Esl {
   ready = false

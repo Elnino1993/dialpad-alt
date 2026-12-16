@@ -10,7 +10,8 @@
     <!-- Conference rooms: callers dial in with a room code and a PIN, people of the company join from the app. The core decides who may enter,
          plays the recording notice, keeps guests on hold music until the host is in, starts the room's recording and ends a meeting at its time limit. -->
     <profile name="rooms">
-      <param name="rate" value="16000"/><param name="interval" value="20"/><param name="energy-level" value="0"/>
+      <!-- energy-level 100, as in FreeSWITCH's own sample profiles: a quiet line counts as silent, so the app can show who is talking (start-talking / stop-talking events). -->
+      <param name="rate" value="16000"/><param name="interval" value="20"/><param name="energy-level" value="100"/>
       <param name="caller-controls" value="none"/><param name="comfort-noise" value="false"/><param name="max-members" value="25"/>
       <!-- No sounds of our own, and no hold music: it would go into the room's recording. Guests waiting for the host hear music from the core, outside the room. -->
     </profile>

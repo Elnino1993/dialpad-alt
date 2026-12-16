@@ -3337,3 +3337,98 @@ test('rooms: deleting a room keeps its calls and recordings; room columns change
   await t.db.tenant(co.id, q => q('delete from conference_rooms where id = $1', [r.id])); assert.equal((await row(id)).room_id, null); assert.equal((await t.admin("select room_id from room_recordings where path = 'x.wav'"))[0].room_id, null)
   assert.deepEqual(await t.db.tenant(other.id, q => q('select * from room_recordings')), [], 'another company sees none')
 })
+
+// ---------- conference rooms from the app and host controls (FreeSWITCH as FakeEsl)
+/** cy is an admin, dee an agent; bob owns the test rooms, ann is an agent. */
+const roomPeople = async (ctx: { after: (fn: () => unknown) => void }) => {
+  const hash = (await t.admin("select password_hash from users where email = 'ann@example.com'"))[0].password_hash
+  const person = async (name: string, r: string) => (await t.admin("insert into users (tenant_id, email, name, password_hash, role) values ($1,$2,$3,$4,$5) on conflict (lower(email)) do update set active = true, role = $5, name = $3 returning id", [co.id, name + '@example.com', name, hash, r]))[0].id as string
+  const ids = { cy: await person('cy', 'admin'), dee: await person('dee', 'agent') }; ctx.after(() => t.admin('update users set active = false where id = any($1)', [[ids.cy, ids.dee]])); return ids
+}
+const appRoom = async (ctx: { after: (fn: () => unknown) => void }, more: Partial<WebConfig> = {}) => {
+  const app = web(more), [ann, bob, cy, dee, eve] = [await client(app, 'ann@example.com'), await client(app, 'bob@example.com'), await client(app, 'cy@example.com'), await client(app, 'dee@example.com'), await client(app, 'eve@example.com')]
+  const open: { close(): void }[] = []; ctx.after(() => { for (const x of open) x.close(); return app.close() }) // event streams first, or closing waits for them
+  return { app, ann, bob, cy, dee, eve, open }
+}
+const roomNow = async (c: { get(u: string): Promise<{ json(): any }> }, id: string) => (await c.get('/api/rooms')).json().rooms?.find((r: any) => r.id === id)?.live ?? null
+/** Joins from the app and answers the browser leg, as the web phone does by itself. */
+const joinApp = async (c: { post(u: string, b?: object): Promise<{ statusCode: number; json(): any }> }, roomId: string, userId: string) => { const r = await c.post(`/api/rooms/${roomId}/join`); assert.equal(r.statusCode, 200, JSON.stringify(r.json())); const leg = await esl.answer(sipUser(userId)); await until(() => inRoom(leg, roomId), 'in the room'); return { leg, host: r.json().host as boolean } }
+test('rooms app: the owner and admins join as hosts and others as guests through their browser phone, with no calls row; a full or closed room refuses with the same sentence', async ctx => {
+  await roomsLine(ctx); const { cy, dee } = await roomPeople(ctx), p = await appRoom(ctx), r = await addRoom({ owner: co.users[1], size: 3 }), rows = async () => (await t.admin('select count(*)::int n from calls'))[0].n, before = await rows()
+  const b = await joinApp(p.bob, r.id, co.users[1]); assert.equal(b.host, true, 'the owner is a host'); assert.ok(esl.sent.some(s => s.startsWith('originate') && s.includes(`sofia/browser/${sipUser(co.users[1])}`) && s.includes('X-Switchyard-Answer=auto')), 'the browser answers by itself')
+  assert.ok(esl.sent.includes(`uuid_transfer ${b.leg} conference:${roomOf(r.id)}@rooms+flags{moderator} inline`)); assert.ok(calls.busy(co.users[1]), 'gets no calls meanwhile')
+  const a = await joinApp(p.ann, r.id, co.users[0]); assert.equal(a.host, false); assert.ok(esl.sent.includes(`uuid_transfer ${a.leg} conference:${roomOf(r.id)}@rooms inline`), 'a guest has no moderator flag')
+  assert.equal((await p.ann.post(`/api/rooms/${r.id}/join`)).statusCode, 409, 'already in'); assert.equal((await p.eve.post(`/api/rooms/${r.id}/join`)).statusCode, 404, 'another company')
+  const c = await joinApp(p.cy, r.id, cy); assert.equal(c.host, true, 'an admin is a host')
+  const full = await p.dee.post(`/api/rooms/${r.id}/join`); assert.equal(full.statusCode, 409); assert.equal(full.json().message, 'This room is full.')
+  esl.drop(c.leg); await until(async () => (await roomNow(p.bob, r.id)).members.length === 2); calls.lockRoom(co.id, r.id, true)
+  const shut = await p.dee.post(`/api/rooms/${r.id}/join`); assert.equal(shut.json().message, 'This room is closed.'); assert.ok(!calls.busy(dee))
+  assert.equal(await rows(), before, 'joining from the app is nobody’s call: no row, no minutes, not in reports')
+  assert.deepEqual((await t.admin("select detail from audit_log where action = 'room_joined' and tenant_id = $1 order by at", [co.id])).map(x => x.detail.host), [true, false, true])
+  assert.equal((await p.ann.post(`/api/rooms/${r.id}/leave`)).statusCode, 200); await until(() => !esl.up.has(a.leg)); assert.equal((await p.ann.post(`/api/rooms/${r.id}/leave`)).statusCode, 409, 'not in it any more')
+  await t.admin('update tenants set suspended_at = now() where id = $1', [co.id]); assert.ok([401, 403].includes((await p.dee.post(`/api/rooms/${r.id}/join`)).statusCode), 'a paused company cannot join'); await t.admin('update tenants set suspended_at = null where id = $1', [co.id])
+})
+test('rooms app: hosts mute, unmute, mute the others, remove, lock and end; guests cannot; another company does not find the room', async ctx => {
+  await roomsLine(ctx); const { cy } = await roomPeople(ctx), p = await appRoom(ctx), r = await addRoom({ owner: co.users[1] }), act = (c: typeof p.ann, action: string, key?: string) => c.post(`/api/rooms/${r.id}/control`, { action, ...(key ? { key } : {}) })
+  const x = dialIn('+13055550281'); await enter(x.uuid, r.code, '2468'); await x.done; const g = await joinApp(p.ann, r.id, co.users[0])
+  const view = await roomNow(p.bob, r.id), key = view.members.find((m: any) => m.name === '…0281').key, annKey = view.members.find((m: any) => m.name === 'ann').key
+  assert.equal(view.control, true, 'the owner sees the controls without being in the room'); assert.equal((await roomNow(p.ann, r.id)).control, false); assert.equal(await roomNow(p.dee, r.id), null, 'not in it, not its owner, not an admin')
+  for (const a of ['mute', 'unmute', 'remove']) assert.equal((await act(p.ann, a, key)).statusCode, 403, 'a guest: ' + a); for (const a of ['mute-others', 'lock', 'unlock', 'end']) assert.equal((await act(p.ann, a)).statusCode, 403, 'a guest: ' + a)
+  for (const a of ['mute', 'lock', 'end']) assert.equal((await act(p.eve, a, key)).statusCode, 404, 'another company: ' + a)
+  const id = async (uuid: string) => JSON.parse(await esl.api(`conference ${roomOf(r.id)} json_list`))[0].members.find((m: any) => m.uuid === uuid).id
+  assert.equal((await act(p.bob, 'mute', key)).statusCode, 200); assert.ok(esl.sent.includes(`conference ${roomOf(r.id)} mute ${await id(x.uuid)}`)); assert.equal((await roomNow(p.bob, r.id)).members.find((m: any) => m.key === key).muted, true)
+  assert.equal((await act(p.bob, 'unmute', key)).statusCode, 200); assert.ok(esl.sent.includes(`conference ${roomOf(r.id)} unmute ${await id(x.uuid)}`)); assert.equal((await roomNow(p.bob, r.id)).members.find((m: any) => m.key === key).muted, false)
+  // An admin who joined as host and is no longer admin keeps the controls of this meeting; the others are muted, not the host.
+  const c = await joinApp(p.cy, r.id, cy); await role('cy', 'agent'); const was = esl.sent.length; assert.equal((await act(p.cy, 'mute-others')).statusCode, 200)
+  const muted = esl.sent.slice(was).filter(s => / mute \d+$/.test(s)); assert.deepEqual(muted.sort(), [`conference ${roomOf(r.id)} mute ${await id(x.uuid)}`, `conference ${roomOf(r.id)} mute ${await id(g.leg)}`].sort()); assert.ok(!muted.includes(`conference ${roomOf(r.id)} mute ${await id(c.leg)}`))
+  assert.deepEqual((await roomNow(p.cy, r.id)).members.map((m: any) => [m.name, m.muted, m.host]).sort(), [['ann', true, false], ['cy', false, true], ['…0281', true, false]])
+  assert.equal((await act(p.cy, 'remove', annKey)).statusCode, 200); await until(() => !esl.up.has(g.leg), 'ann is out'); assert.ok(!calls.busy(co.users[0]))
+  assert.equal((await act(p.cy, 'lock')).statusCode, 200); assert.equal((await roomNow(p.bob, r.id)).locked, true)
+  const y = dialIn('+13055550282'); await enter(y.uuid, r.code, '2468'); await y.done; assert.equal(heard(y.uuid).at(-1), 'roomClosed'); assert.equal((await p.ann.post(`/api/rooms/${r.id}/join`)).json().message, 'This room is closed.')
+  assert.equal((await act(p.cy, 'unlock')).statusCode, 200); assert.equal((await roomNow(p.bob, r.id)).locked, false)
+  assert.equal((await act(p.bob, 'remove', 'deadbeef')).statusCode, 409, 'nobody with that key'); assert.equal((await act(p.bob, 'mute')).statusCode, 400, 'whom?')
+  assert.equal((await act(p.bob, 'end')).statusCode, 200); assert.ok(esl.sent.includes(`conference ${roomOf(r.id)} hup all`)); await until(() => !esl.up.has(x.uuid) && !esl.up.has(c.leg), 'everyone is out')
+  await until(async () => (await t.admin("select hangup_cause from calls where customer = '+13055550281'"))[0].hangup_cause === 'ROOM_ENDED'); assert.equal(await roomNow(p.bob, r.id), null, 'the meeting is over'); assert.equal((await act(p.bob, 'lock')).statusCode, 409, 'nothing to lock')
+  assert.deepEqual((await t.admin("select detail->>'action' a from audit_log where action = 'room_controlled' and tenant_id = $1 order by at", [co.id])).map(x => x.a), ['mute', 'unmute', 'mute-others', 'remove', 'lock', 'unlock', 'end'])
+})
+test('rooms app: live room state reaches only the room’s people, with callers’ numbers masked, and shows who talks', async ctx => {
+  await roomsLine(ctx); const { cy } = await roomPeople(ctx), p = await appRoom(ctx); await p.app.listen({ port: 0, host: '127.0.0.1' }); const base = `http://127.0.0.1:${(p.app.server.address() as net.AddressInfo).port}`
+  const s = { ann: await eventStream(base, p.ann.cookie), bob: await eventStream(base, p.bob.cookie), cy: await eventStream(base, p.cy.cookie), dee: await eventStream(base, p.dee.cookie), eve: await eventStream(base, p.eve.cookie) }; p.open.push(...Object.values(s))
+  const r = await addRoom({ owner: co.users[1] }), x = dialIn('+13055550287'); await enter(x.uuid, r.code, '2468'); await x.done; const a = await joinApp(p.ann, r.id, co.users[0])
+  await until(() => s.ann.of('room').at(-1)?.members.length === 2 && s.cy.of('room').at(-1)?.members.length === 2, 'told')
+  const last = (who: keyof typeof s) => s[who].of('room').at(-1)
+  assert.equal(last('ann').you, last('ann').members.find((m: any) => m.name === 'ann').key); assert.equal(last('ann').control, false); assert.equal(last('bob').control, true, 'the owner'); assert.equal(last('cy').control, true, 'an admin'); assert.equal(last('bob').you, null)
+  assert.deepEqual(last('bob').members.map((m: any) => m.name).sort(), ['ann', '…0287']); assert.equal(last('bob').hostIn, false)
+  assert.equal(s.dee.of('room').length, 0, 'a colleague who is not in it'); assert.equal(s.eve.of('room').length, 0, 'another company')
+  assert.ok(!JSON.stringify([...s.ann.got, ...s.bob.got, ...s.cy.got]).includes('5550287'), 'never the whole number')
+  esl.fire('CUSTOM', x.uuid, { 'Event-Subclass': 'conference::maintenance', Action: 'start-talking', 'Conference-Name': roomOf(r.id) }); await until(() => last('ann').members.find((m: any) => m.name === '…0287').talking, 'talking')
+  esl.fire('CUSTOM', x.uuid, { 'Event-Subclass': 'conference::maintenance', Action: 'stop-talking', 'Conference-Name': roomOf(r.id) }); await until(() => !last('ann').members.find((m: any) => m.name === '…0287').talking, 'quiet')
+  esl.fire('CUSTOM', x.uuid, { 'Event-Subclass': 'conference::maintenance', Action: 'start-talking', 'Conference-Name': 'rmsomeoneelse' }); await wait(20); assert.equal(last('ann').members.find((m: any) => m.name === '…0287').talking, false)
+  const presence = async () => (await p.bob.state()).users.find((u: any) => u.id === co.users[0]).presence; assert.equal(await presence(), 'on-call')
+  await p.ann.post(`/api/rooms/${r.id}/leave`); await until(() => last('ann').you === null && last('ann').members.length === 1, 'ann learns she is out'); const n = s.ann.of('room').length
+  esl.drop(x.uuid); await until(() => last('bob').members.length === 0, 'the meeting is over'); await wait(20); assert.equal(s.ann.of('room').length, n, 'no longer told'); assert.notEqual(await presence(), 'on-call'); void a; void cy
+})
+test('rooms app: someone joining a recording room hears the notice first; the last one out closes the meeting’s file, which the owner and admins can play', async ctx => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'rooms-')); ctx.after(() => rm(dir, { recursive: true, force: true }))
+  await roomsLine(ctx); await roomPeople(ctx); const p = await appRoom(ctx, { recordingsDir: dir }), r = await addRoom({ owner: co.users[1], record: true })
+  const a = await joinApp(p.ann, r.id, co.users[0]); const notice = esl.sent.indexOf(`uuid_broadcast ${a.leg} /s/notice.wav aleg`); assert.ok(notice >= 0 && notice < esl.sent.indexOf(`uuid_transfer ${a.leg} conference:${roomOf(r.id)}@rooms inline`), 'the notice before joining')
+  await until(() => esl.sent.some(s => s.startsWith(`conference ${roomOf(r.id)} record `)), 'the meeting records')
+  const x = dialIn('+13055550288'); await enter(x.uuid, r.code, '2468'); await x.done; esl.drop(x.uuid); await wait(30); assert.ok(!esl.sent.some(s => s.includes('norecord')), 'ann is still in')
+  await p.ann.post(`/api/rooms/${r.id}/leave`); await until(async () => (await t.admin('select 1 from room_recordings where room_id = $1', [r.id])).length, 'the file is kept'); assert.ok(esl.sent.some(s => s.startsWith(`conference ${roomOf(r.id)} norecord `)))
+  assert.equal(await roomNow(p.bob, r.id), null, 'the last leave ends the meeting')
+  const list = (await p.bob.get(`/api/rooms/${r.id}/recordings`)).json().recordings; assert.equal(list.length, 1, 'the owner'); assert.equal((await p.cy.get(`/api/rooms/${r.id}/recordings`)).json().recordings.length, 1, 'an admin')
+  assert.equal((await p.ann.get(`/api/rooms/${r.id}/recordings`)).statusCode, 403, 'a guest of the meeting'); assert.equal((await p.eve.get(`/api/rooms/${r.id}/recordings`)).statusCode, 404)
+  const rec = (await t.admin('select id, path from room_recordings where room_id = $1', [r.id]))[0]; await mkdir(path.join(dir, co.id), { recursive: true }); await writeFile(path.join(dir, rec.path), Buffer.alloc(100, 1))
+  const play = await p.bob.get(`/api/rooms/${r.id}/recordings/${rec.id}`); assert.equal(play.statusCode, 200); assert.equal(play.headers['content-type'], 'audio/wav'); assert.equal(play.rawPayload.length, 100)
+  assert.equal((await p.ann.get(`/api/rooms/${r.id}/recordings/${rec.id}`)).statusCode, 404); assert.equal((await p.eve.get(`/api/rooms/${r.id}/recordings/${rec.id}`)).statusCode, 404)
+  assert.deepEqual((await t.admin("select detail from audit_log where action = 'recording_opened' and detail ? 'recording'"))[0].detail, { room: r.id, recording: rec.id })
+  const plain = await addRoom({ owner: co.users[1] }), b = await joinApp(p.ann, plain.id, co.users[0]); assert.ok(!heard(b.leg).includes('notice')); await p.ann.post(`/api/rooms/${plain.id}/leave`); await wait(30)
+  assert.ok(!esl.sent.some(s => s.startsWith(`conference ${roomOf(plain.id)} record`))); assert.equal((await t.admin('select count(*)::int n from room_recordings where room_id = $1', [plain.id]))[0].n, 0)
+  const profile = /<profile name="rooms">[\s\S]*?<\/profile>/.exec(await readFile(new URL('../../deploy/freeswitch/autoload_configs/conference.conf.xml', import.meta.url), 'utf8'))![0]; assert.match(profile, /"energy-level" value="100"/, 'talking is told apart from a quiet line')
+})
+test('rooms app: once a meeting reached its time limit, a host cannot open it again', async ctx => {
+  await roomsLine(ctx); await roomPeople(ctx); const p = await appRoom(ctx), r = await addRoom({ owner: co.users[1] }); cfg({ maxCallSeconds: 0.5 }); ctx.after(() => { cfg({ maxCallSeconds: 7200 }); esl.holdNotice = false })
+  const b = await joinApp(p.bob, r.id, co.users[1]); esl.holdNotice = true // everyone is still hearing the goodbye
+  await until(() => heard(b.leg).includes('roomTimeUp'), 'time is up'); assert.equal(calls.lockRoom(co.id, r.id, false), false); assert.equal((await p.bob.post(`/api/rooms/${r.id}/control`, { action: 'unlock' })).statusCode, 409)
+  assert.equal((await p.ann.post(`/api/rooms/${r.id}/join`)).json().message, 'This room is closed.'); esl.holdNotice = false; esl.drop(b.leg); await until(() => !calls.busy(co.users[1]))
+})

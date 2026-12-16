@@ -95,7 +95,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   const wrapping = (id: string) => (wrap.get(id) ?? 0) > Date.now()
   const app_ = (id: string) => !!streams.get(id)?.size && holder.has(id), reachable = (id: string) => calls.canRing(id, app_(id))
   const presenceOf = (id: string) => {
-    const now = calls.current(id), presence = now?.mine || (now?.guest && now.state === 'active') || calls.monitorOf(id) ? 'on-call' : !reachable(id) ? 'offline' : away.get(id) ?? (offShift(id) ? 'offline' : wrapping(id) ? 'wrap-up' : 'available'), old = shown.get(id)
+    const now = calls.current(id), presence = now?.mine || (now?.guest && now.state === 'active') || calls.monitorOf(id) || calls.inRoom(id) ? 'on-call' : !reachable(id) ? 'offline' : away.get(id) ?? (offShift(id) ? 'offline' : wrapping(id) ? 'wrap-up' : 'available'), old = shown.get(id)
     if (old?.presence !== presence) shown.set(id, { presence, since: Date.now() })
     return shown.get(id)!
   }
@@ -122,6 +122,9 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   calls.on('live', (callId: string, event: string, data: unknown) => { for (const id of calls.audience(callId)) write(id, event, data) })
   // Hints for the agent and alarms for supervisors: only to people of the call's company.
   calls.on('live-to', (tenantId: string, ids: string[], event: string, data: unknown) => { for (const id of ids) if (who.get(id)?.tenantId === tenantId) write(id, event, data) })
+  // Conference rooms: only to people of the room's company who are in it, own it or are admins; each sees it with their own rights.
+  calls.on('room', (tenantId: string, view: (u: Person) => unknown) => { for (const [id, u] of who) if (u.tenantId === tenantId && streams.get(id)?.size) { const v = view(u); if (v) write(id, 'room', v) } })
+  calls.on('presence', (tenantId: string, userId: string) => { const u = who.get(userId); if (u?.tenantId === tenantId) showPresence(u) })
   calls.on('saved', (tenantId: string, callId: string) => void db.tenant(tenantId, q => callPatch(q, callId)).then(p => send(tenantId, p)).catch(e => console.error('call update:', e.message)))
   app.register(cookie)
   app.setErrorHandler((e: Error & { statusCode?: number; validation?: unknown }, _req, reply) => {
@@ -215,7 +218,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   linkRoutes(app, db, links); publicApi(app, db, links, contactsChanged); calls.on('contact', (t: string, id: string) => contactsChanged(t, [id]))
   taskRoutes(app, db, { send: (t, tasks) => send(t, { tasks }), reload: t => send(t, { reload: true }) }); calls.on('tasks', (t: string, ids: string[]) => void db.tenant(t, q => taskRows(q, 'where t.id = any($1)', [ids])).then(tasks => send(t, { tasks })).catch(e => console.error('tasks:', e.message)))
   coachRoutes(app, db, { reload: t => send(t, { reload: true }), saved: (t, id) => calls.emit('saved', t, id), liveOff: t => void calls.stopLiveText(t).catch(e => console.error('live text:', e.message)) })
-  hintRoutes(app, db); roomRoutes(app, db); suggestRoutes(app, db, calls, { suggest: cfg.suggest, recent: cfg.liveRecent })
+  hintRoutes(app, db); roomRoutes(app, db, calls); suggestRoutes(app, db, calls, { suggest: cfg.suggest, recent: cfg.liveRecent })
   soundRoutes(app, db); textRoutes(app, db, t => send(t, { reload: true })); lineRoutes(app, db, cfg.speak, (u, ringOn) => void (ringOn ? calls.setRingOn(u.id, ringOn) : Promise.resolve()).then(() => refresh(u.tenantId)).then(() => showPresence(who.get(u.id))).catch(e => console.error('settings:', e.message))); inviteRoutes(app, db); totpRoutes(app, db, cfg.vault, 'Switchyard')
   const drop = (id: string) => { streams.get(id)?.forEach(r => r.raw.end()) }
   const mail = cfg.mail ?? mailer('log', '')
@@ -257,17 +260,25 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   app.delete('/api/monitor', async req => { calls.stopMonitor(req.user!.id); return { ok: true } })
   app.get('/api/calls', async req => db.tenant(req.user!.tenantId, q => q(`select c.id, c.direction, c.customer, c.line, c.status, c.started_at, c.answered_at, c.ended_at, c.hangup_cause, c.outcome, c.note, c.cost_estimate::float, u.name as person, r.kind as recording
     from calls c left join users u on u.id = c.user_id left join recordings r on r.call_id = c.id where ${maySql(1)} order by c.started_at desc limit 100`, [sees(req.user!)])))
-  app.get<{ Params: { id: string } }>('/api/recordings/:id', { schema: { params: idParams } }, async (req, reply) => {
-    const u = req.user!, root = path.resolve(cfg.recordingsDir)
-    const r = (await db.tenant(u.tenantId, q => q(`select r.path from recordings r join calls c on c.id = r.call_id where r.call_id = $1 and ${maySql(2)}`, [req.params.id, sees(u)])))[0]
-    const file = r && path.resolve(root, r.path), size = file?.startsWith(root + path.sep) ? (await stat(file).catch(() => null))?.size : 0
-    if (!size) return reply.code(404).send({ code: 'recording', message: 'This recording is not available.' })
+  /** A recording file in parts, as players ask for it; opening it from the start goes into the audit log. */
+  const sendWav = async (req: FastifyRequest, reply: FastifyReply, rel: string | undefined, detail: object) => {
+    const u = req.user!, root = path.resolve(cfg.recordingsDir), file = rel && path.resolve(root, rel), size = file?.startsWith(root + path.sep) ? (await stat(file).catch(() => null))?.size : 0
+    if (!file || !size) return reply.code(404).send({ code: 'recording', message: 'This recording is not available.' })
     const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? ''), a = m ? +m[1] : 0, b = m?.[2] ? Math.min(+m[2], size - 1) : size - 1
     if (a > b) return reply.code(416).header('content-range', `bytes */${size}`).send()
-    if (a === 0) await db.tenant(u.tenantId, q => q("insert into audit_log (tenant_id, user_id, action, detail) values ($1,$2,'recording_opened',$3)", [u.tenantId, u.id, JSON.stringify({ call: req.params.id })]))
+    if (a === 0) await db.tenant(u.tenantId, q => q("insert into audit_log (tenant_id, user_id, action, detail) values ($1,$2,'recording_opened',$3)", [u.tenantId, u.id, JSON.stringify(detail)]))
     reply.headers({ 'content-type': 'audio/wav', 'accept-ranges': 'bytes', 'content-length': b - a + 1 })
     if (m) reply.code(206).header('content-range', `bytes ${a}-${b}/${size}`)
     return reply.send(createReadStream(file, { start: a, end: b }))
+  }
+  app.get<{ Params: { id: string } }>('/api/recordings/:id', { schema: { params: idParams } }, async (req, reply) => {
+    const u = req.user!, r = (await db.tenant(u.tenantId, q => q(`select r.path from recordings r join calls c on c.id = r.call_id where r.call_id = $1 and ${maySql(2)}`, [req.params.id, sees(u)])))[0]
+    return sendWav(req, reply, r?.path, { call: req.params.id })
+  })
+  // A room's meeting recordings: for the room's owner and the admins.
+  app.get<{ Params: { id: string; rid: string } }>('/api/rooms/:id/recordings/:rid', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' }, rid: { type: 'string', format: 'uuid' } } } } }, async (req, reply) => {
+    const u = req.user!, r = (await db.tenant(u.tenantId, q => q('select g.path from room_recordings g join conference_rooms r on r.id = g.room_id where g.id = $1 and r.id = $2 and ($3 or r.owner_id = $4)', [req.params.rid, req.params.id, u.role === 'admin', u.id])))[0]
+    return sendWav(req, reply, r?.path, { room: req.params.id, recording: req.params.rid })
   })
   return app
 }

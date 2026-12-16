@@ -33,9 +33,17 @@ interface Live {
   room?: { name: string; members: Member[] }
   /** A caller on the rooms line: never routed, forwarded or turned into a callback. roomId: the room it was let into. */
   roomCall?: boolean; roomId?: string
+  /** A person of the company who joined a room from the app: their browser phone is this call's only leg (customerUuid). It has no calls row. */
+  appUser?: string
 }
 /** A conference room in use: everyone let in, also those still hearing the notice or waiting for the host. */
-interface RoomRun { id: string; tenantId: string; name: string; record: boolean; waitForHost: boolean; members: Map<string, { c: Live; host: boolean; inside: boolean }>; hostSeen: boolean; locked: boolean; recording?: RoomRecording; /** Ends the meeting at its time limit. */ timer?: NodeJS.Timeout }
+interface RoomRun { id: string; tenantId: string; ownerId: string; name: string; record: boolean; waitForHost: boolean; members: Map<string, RoomMember>; hostSeen: boolean; locked: boolean; recording?: RoomRecording; /** Ends the meeting at its time limit. */ timer?: NodeJS.Timeout; /** The meeting is being ended for everyone: it never opens again. */ ending?: boolean }
+/** key: what screens use to point at a member. name: a person's name, or only the last four digits of a caller's number. */
+interface RoomMember { c: Live; host: boolean; inside: boolean; key: string; name: string; muted: boolean; talking: boolean }
+/** What the people of a room see: everyone in it and who may change it. you: this person's own key when they are in it; control: whether they may mute, remove, lock or end. */
+export interface RoomView { roomId: string; members: { key: string; name: string; host: boolean; muted: boolean; talking: boolean; waiting?: true }[]; locked: boolean; hostIn: boolean; you: string | null; control: boolean }
+export type RoomAction = 'mute' | 'unmute' | 'mute-others' | 'remove' | 'lock' | 'unlock' | 'end'
+const masked = (phone: string) => /\d{4}$/.test(phone) ? '…' + phone.slice(-4) : 'Hidden number'
 /** ready: whether FreeSWITCH took the record command; the file is kept only then. */
 interface RoomRecording { rel: string; at: number; ready: Promise<boolean> }
 /** What a caller on the rooms line has typed and not used yet. */
@@ -114,6 +122,7 @@ export class Calls extends EventEmitter {
     this.db = db; this.esl = esl; this.cfg = cfg
     esl.on('event', (e: Headers) => { if (e['Event-Name'] === 'CHANNEL_HANGUP_COMPLETE') { this.measure(e); this.onHangup(e['Unique-ID'], e['Hangup-Cause'] ?? ''); this.closedLeg(e['Unique-ID']); for (const m of this.monitors.values()) if (m.uuid === e['Unique-ID']) this.endMonitor(m); for (const i of this.intercoms.values()) if (i.a === e['Unique-ID'] || (i.b === e['Unique-ID'] && i.answeredAt)) this.endIntercom(i) } })
     esl.on('up', () => { void this.reconcile().catch(e => console.error('reconcile:', e.message)); void this.loadDesks() })
+    esl.on('event', (e: Headers) => { if (e['Event-Name'] === 'CUSTOM' && e['Event-Subclass'] === 'conference::maintenance') this.roomTalk(e) })
     esl.on('event', (e: Headers) => { if (e['Event-Name'] !== 'CUSTOM' || e['profile-name'] !== 'phones') return; const id = deviceOf(e['from-user'] ?? e['user'] ?? ''); if (id) void this.deskEvent(id, e['Event-Subclass'] === 'sofia::register').catch(err => console.error('desk phone:', err.message)) })
   }
 
@@ -159,7 +168,7 @@ export class Calls extends EventEmitter {
   /** Who is at work, even if they are finishing a call. Nobody should wait for people who went home. */
   setPresent(fn: (userId: string) => boolean) { this.present = fn }
   waiting(tenantId: string): WaitingView[] { return this.queue.filter(w => w.c.tenantId === tenantId && !w.ringing).map(w => ({ id: w.c.id, deptId: w.dept, customer: w.c.customer, since: w.since, later: !!w.later })) }
-  private ofUser(userId: string) { for (const c of this.live.values()) if (c.userId === userId || c.legs.has(userId) || c.mobile?.userId === userId || c.third?.userId === userId || c.room?.members.some(m => m.userId === userId)) return c; return undefined }
+  private ofUser(userId: string) { for (const c of this.live.values()) if (c.userId === userId || c.appUser === userId || c.legs.has(userId) || c.mobile?.userId === userId || c.third?.userId === userId || c.room?.members.some(m => m.userId === userId)) return c; return undefined }
   private intercomOf(userId: string) { for (const i of this.intercoms.values()) if (i.from === userId || i.to === userId) return i; return undefined }
   busy(userId: string) { return !!this.ofUser(userId) || this.monitors.has(userId) || !!this.intercomOf(userId) }
   current(userId: string): CallView | null { const i = this.intercomOf(userId); if (i) return this.intercomView(i, userId); const c = this.ofUser(userId); return c && (c.userId === userId || c.legs.has(userId) || c.third?.userId === userId || c.room?.members.some(m => m.userId === userId)) ? this.view(c, userId) : null }
@@ -538,28 +547,38 @@ export class Calls extends EventEmitter {
   }
   /** A room that is closed by its host, full, or one more than the company may use at once refuses the caller. Otherwise: the recording notice, the wait for the host, the room. */
   private async enterRoom(c: Live, r: Row, host: boolean) {
-    const run: RoomRun = this.rooms.get(r.id) ?? { id: r.id, tenantId: c.tenantId, name: 'rm' + r.id.replace(/-/g, ''), record: r.record, waitForHost: r.wait_for_host, members: new Map(), hostSeen: false, locked: false }
+    if (c.over) return
+    const no = this.roomSeat(c, r, host, masked(c.customer))
+    if (no) { void this.log(c, 'room_refused', { room: r.id, why: no[1] }); await this.say(c, DEFAULT_TEXT[no[0]]); return this.end(c, 'failed', no[1]) }
+    await this.db.tenant(c.tenantId, q => q('update calls set room_id = $2 where id = $1', [c.id, r.id])); void this.log(c, 'room', { room: r.id, host })
+    await this.intoRoom(c)
+  }
+  /** Checks and takes the seat without a pause in between, so two people cannot both take the last seat or the last room. The same for callers and for people joining from the app. */
+  private roomSeat(c: Live, r: Row, host: boolean, name: string) {
+    const run: RoomRun = this.rooms.get(r.id) ?? { id: r.id, tenantId: c.tenantId, ownerId: r.owner_id, name: 'rm' + r.id.replace(/-/g, ''), record: r.record, waitForHost: r.wait_for_host, members: new Map(), hostSeen: false, locked: false }
     const inUse = [...this.rooms.values()].filter(x => x.tenantId === c.tenantId).length
     const no = run.locked ? ['roomClosed', 'ROOM_CLOSED'] as const : run.members.size >= Math.min(r.size, this.cfg.roomMax ?? 25) ? ['roomFull', 'ROOM_FULL'] as const : !this.rooms.has(r.id) && inUse >= ROOMS_AT_ONCE ? ['roomsBusy', 'ROOMS_BUSY'] as const : null
-    if (c.over) return
-    if (no) { void this.log(c, 'room_refused', { room: r.id, why: no[1] }); await this.say(c, DEFAULT_TEXT[no[0]]); return this.end(c, 'failed', no[1]) }
-    // Taken without a pause after the checks above, so two callers cannot both take the last seat or the last room.
-    const m = { c, host, inside: false }; run.members.set(c.id, m); c.roomId = r.id; c.record = run.record
+    if (no) return no
+    run.members.set(c.id, { c, host, inside: false, key: randomUUID().slice(0, 8), name, muted: false, talking: false }); c.roomId = r.id; c.record = run.record
     if (!this.rooms.has(r.id)) { this.rooms.set(r.id, run); run.timer = setTimeout(() => void this.timeUp(run).catch(e => console.error('room time limit:', e.message)), this.cfg.maxCallSeconds * 1000); run.timer.unref() } // a meeting is as long as any call may be
-    await this.db.tenant(c.tenantId, q => q('update calls set room_id = $2 where id = $1', [c.id, r.id])); void this.log(c, 'room', { room: r.id, host })
+    this.roomChanged(run); return null
+  }
+  /** After the seat is taken: the recording notice, the wait for the host, then into the conference. */
+  private async intoRoom(c: Live) {
+    const run = this.rooms.get(c.roomId ?? ''), m = run?.members.get(c.id); if (!run || !m || c.over) return
     if (run.record) { await this.say(c, DEFAULT_TEXT.notice); if (c.over) return } // everyone in a recorded room has to know, also who comes late
-    if (run.waitForHost && !host && !run.hostSeen) {
+    if (run.waitForHost && !m.host && !run.hostSeen) {
       // Only until the first host comes: when the host leaves later, the meeting goes on. The music is ours, outside the room, so it is never in the recording.
       c.state = 'queued'; await this.say(c, DEFAULT_TEXT.roomWait); const stop = this.music(c)
       while (!c.over && !run.hostSeen) await new Promise(ok => setTimeout(ok, this.cfg.queueTick ?? 500))
       await stop(); if (c.over) return
     }
     await this.quiet(`uuid_setvar ${c.customerUuid} socket_resume false`)
-    if (!(await this.quiet(`uuid_transfer ${c.customerUuid} conference:${run.name}@rooms${host ? '+flags{moderator}' : ''} inline`)).startsWith('+OK')) return this.end(c, 'failed', 'ROOM')
+    if (!(await this.quiet(`uuid_transfer ${c.customerUuid} conference:${run.name}@rooms${m.host ? '+flags{moderator}' : ''} inline`)).startsWith('+OK')) return this.end(c, 'failed', 'ROOM')
     if (c.over) return
-    m.inside = true; if (host) run.hostSeen = true
-    c.answeredAt = Date.now(); c.state = 'active'
-    await this.db.tenant(c.tenantId, q => q('update calls set answered_at = $2 where id = $1', [c.id, new Date(c.answeredAt!)]))
+    m.inside = true; if (m.host) run.hostSeen = true
+    c.answeredAt = Date.now(); c.state = 'active'; this.roomChanged(run)
+    if (!c.appUser) await this.db.tenant(c.tenantId, q => q('update calls set answered_at = $2 where id = $1', [c.id, new Date(c.answeredAt!)]))
     if (run.record && !run.recording) await this.recordRoom(run)
   }
   /** One file for the meeting, started once the room exists, that is, once its first member is in. Only a clear -ERR counts as failed: the answer's wording differs between versions. */
@@ -578,6 +597,7 @@ export class Calls extends EventEmitter {
     const run = c.roomId ? this.rooms.get(c.roomId) : undefined; if (!run?.members.delete(c.id)) return
     if (run.recording && ![...run.members.values()].some(m => m.inside)) { const rec = run.recording; run.recording = undefined; void this.roomRecorded(run, rec).catch(e => console.error('room recording:', e.message)) }
     if (!run.members.size) { clearTimeout(run.timer); this.rooms.delete(run.id) }
+    this.roomChanged(run, c.appUser) // who left from the app learns it too
   }
   /** Kept only when the recording really started. */
   private async roomRecorded(run: RoomRun, rec: RoomRecording) {
@@ -585,15 +605,79 @@ export class Calls extends EventEmitter {
     await this.quiet(`conference ${run.name} norecord ${this.cfg.recordingsDir}/${rec.rel}`) // usually the room has closed with its last member, which ends the file anyway
     await this.db.tenant(run.tenantId, q => q('insert into room_recordings (tenant_id, room_id, path, started_at) values ($1,$2,$3,$4)', [run.tenantId, run.id, rec.rel, new Date(rec.at)]))
   }
-  /** The meeting has lasted as long as any call may: everyone hears why, then the room ends. Nobody new comes in meanwhile. */
+  /** The meeting has lasted as long as any call may: everyone hears why, then the room ends. Nobody new comes in meanwhile, and no host can open it again. */
   private async timeUp(run: RoomRun) {
     if (this.rooms.get(run.id) !== run) return
-    run.locked = true; const file = await this.cfg.speak(DEFAULT_TEXT.roomTimeUp), all = [...run.members.values()].map(m => m.c)
+    run.locked = true; run.ending = true; this.roomChanged(run); const file = await this.cfg.speak(DEFAULT_TEXT.roomTimeUp), all = [...run.members.values()].map(m => m.c)
     await Promise.all(all.map(async c => { if (c.over) return; await this.quiet(`uuid_break ${c.customerUuid} all`); await this.play(c.customerUuid, file) }))
     for (const c of all) if (!c.over) await this.end(c, c.state === 'active' ? 'answered' : 'failed', 'ROOM_TIME_LIMIT')
   }
-  /** Closes a room in use to new people, or opens it again. Only for the room's current meeting. */
-  lockRoom(tenantId: string, roomId: string, locked: boolean) { const run = this.rooms.get(roomId); if (!run || run.tenantId !== tenantId) return false; run.locked = locked; return true }
+  /** Closes a room in use to new people, or opens it again. Only for the room's current meeting, and never once it is ending. */
+  lockRoom(tenantId: string, roomId: string, locked: boolean) { const run = this.rooms.get(roomId); if (!run || run.tenantId !== tenantId || run.ending) return false; run.locked = locked; this.roomChanged(run); return true }
+  /** Who talks right now, from the conference's own events. */
+  private roomTalk(e: Headers) {
+    const a = e['Action']; if (a !== 'start-talking' && a !== 'stop-talking') return
+    const run = [...this.rooms.values()].find(x => x.name === e['Conference-Name']), m = run && [...run.members.values()].find(x => x.c.customerUuid === e['Unique-ID'])
+    if (!m || m.talking === (a === 'start-talking')) return; m.talking = !m.talking; this.roomChanged(run)
+  }
+  /** Tells the room's people what changed: those in it from the app, its owner and the admins. Who they are is decided per person by the server, which knows their role. */
+  private roomChanged(run: RoomRun, also?: string) { this.emit('room', run.tenantId, this.roomViewer(run, also)); if (also) this.emit('presence', run.tenantId, also) }
+  private roomViewer(run: RoomRun, also?: string) {
+    const all = this.rooms.get(run.id) === run ? [...run.members.values()] : [], locked = run.locked, hostIn = all.some(m => m.host && m.inside)
+    const members = all.map(m => ({ key: m.key, name: m.name, host: m.host, muted: m.muted, talking: m.talking, ...(m.inside ? {} : { waiting: true as const }) }))
+    const apps = new Map(all.filter(m => m.c.appUser).map(m => [m.c.appUser!, m]))
+    return (u: { id: string; role: string }): RoomView | null => apps.has(u.id) || u.id === also || u.id === run.ownerId || u.role === 'admin'
+      ? { roomId: run.id, members, locked, hostIn, you: apps.get(u.id)?.key ?? null, control: u.role === 'admin' || u.id === run.ownerId || !!apps.get(u.id)?.host } : null
+  }
+  /** The room as one person sees it now, or null when it is not in use or not theirs to see. */
+  roomLive(u: { id: string; tenantId: string; role: string }, room: { id: string; owner_id: string }): RoomView | null {
+    const run = this.rooms.get(room.id); if (!run || run.tenantId !== u.tenantId) return null
+    run.ownerId = room.owner_id; return this.roomViewer(run)(u)
+  }
+  /** A person in the room from the app, or null. */
+  private appMember(run: RoomRun | undefined, userId: string) { return run && [...run.members.values()].find(m => m.c.appUser === userId) }
+  /** Whether this person joined the room from the app as a host. */
+  roomHost(tenantId: string, roomId: string, userId: string) { const run = this.rooms.get(roomId); return run?.tenantId === tenantId && !!this.appMember(run, userId)?.host }
+  inRoom(userId: string) { for (const c of this.live.values()) if (c.appUser === userId) return true; return false }
+  /** A person of the company joins from the app: their browser phone is rung and answers by itself, then they go the same way as a caller.
+   * No calls row: it is nobody's customer call, it costs nothing at the carrier and stays out of reports and minutes. */
+  async joinRoom(user: { id: string; tenantId: string; name: string }, r: Row, host: boolean): Promise<{ id: string }> {
+    if (!this.esl.ready) throw new CallError({ code: 'offline', message: 'The phone system is restarting. Try again in a moment.' })
+    if (this.busy(user.id)) throw new CallError({ code: 'busy', message: 'Finish the current call first.' })
+    const c: Live = { id: randomUUID(), tenantId: user.tenantId, dir: 'in', customer: '', line: '', carrier: '', state: 'connecting', startedAt: Date.now(), customerUuid: randomUUID(), legs: new Map(), over: false, recording: false, record: false, extraCost: 0, roomCall: true, appUser: user.id }
+    const no = this.roomSeat(c, r, host, user.name); if (no) throw new CallError({ code: 'room', message: DEFAULT_TEXT[no[0]] })
+    this.live.set(c.id, c); this.byLeg.set(c.customerUuid, c.id); this.emit('presence', c.tenantId, user.id)
+    void (async () => {
+      const a = await this.agentLeg({ id: c.id, customer: 'room', dir: 'out' }, c.customerUuid, user.id, 20).catch(() => '-ERR UNKNOWN')
+      c.customerUuid = this.adopt(c.customerUuid, a)
+      if (c.over) return void await this.kill(c.customerUuid)
+      if (!a.startsWith('+OK')) return this.end(c, 'failed', causeOf(a))
+      await this.intoRoom(c)
+    })().catch(e => { console.error('room join:', e.message); return this.end(c, 'failed', 'ROOM') })
+    return { id: c.id }
+  }
+  /** The person leaves the room they joined from the app. */
+  async quitRoom(userId: string, roomId: string) { const m = this.appMember(this.rooms.get(roomId), userId); if (!m) throw new CallError({ code: 'gone', message: 'You are not in this room.' }); await this.end(m.c, 'answered', 'NORMAL_CLEARING') }
+  /** A host's change to a room in use. Who may do it is checked by the caller. Returns the name of the member it touched, for the audit log. */
+  async roomAct(u: { id: string; tenantId: string }, roomId: string, what: RoomAction, key?: string): Promise<string | undefined> {
+    const run = this.rooms.get(roomId); if (!run || run.tenantId !== u.tenantId || run.ending) throw new CallError({ code: 'gone', message: 'This room is not in use.' })
+    if (what === 'lock' || what === 'unlock') { if (!this.lockRoom(u.tenantId, roomId, what === 'lock')) throw new CallError({ code: 'gone', message: 'This room is not in use.' }); return }
+    if (what === 'end') {
+      run.ending = true; run.locked = true; await this.quiet(`conference ${run.name} hup all`)
+      for (const m of [...run.members.values()]) await this.end(m.c, m.c.state === 'active' ? 'answered' : 'failed', 'ROOM_ENDED'); return
+    }
+    const ids = new Map((await this.members(run.name)).map(x => [x.uuid, x.id])), mine = this.appMember(run, u.id)
+    const mute = async (m: RoomMember, on: boolean) => {
+      const id = m.inside ? ids.get(m.c.customerUuid) : undefined; if (!id) throw new CallError({ code: 'state', message: 'Wait until they have joined.' })
+      if (!(await this.quiet(`conference ${run.name} ${on ? 'mute' : 'unmute'} ${id}`)).startsWith('+OK')) throw new CallError({ code: 'state', message: 'That did not work. Try again.' })
+      m.muted = on
+    }
+    if (what === 'mute-others') { for (const m of run.members.values()) if (m !== mine && m.inside && !m.muted && ids.has(m.c.customerUuid)) await mute(m, true).catch(() => {}); this.roomChanged(run); return }
+    const m = [...run.members.values()].find(x => x.key === key); if (!m) throw new CallError({ code: 'gone', message: 'This person is no longer in the room.' })
+    if (what === 'remove') await this.end(m.c, m.c.state === 'active' ? 'answered' : 'failed', 'ROOM_REMOVED')
+    else { await mute(m, what === 'mute'); this.roomChanged(run) }
+    return m.name
+  }
 
   /** Someone dialled on a desk phone: a colleague's extension or a customer. The same rules apply as in the app; what is refused is said aloud. */
   private async fromDesk(i: InboundCall) {
@@ -701,7 +785,7 @@ export class Calls extends EventEmitter {
   }
   /** Which call a leg belongs to now, and as whose side. */
   private whose(uuid: string): LegRef | undefined {
-    const c = this.live.get(this.byLeg.get(uuid) ?? ''); if (!c) return undefined
+    const c = this.live.get(this.byLeg.get(uuid) ?? ''); if (!c || c.appUser) return undefined // a room joined from the app has no calls row to measure
     const at = (side: Side, userId?: string): LegRef => ({ tenantId: c.tenantId, callId: c.id, side, ...(userId ? { userId } : {}) })
     if (uuid === c.customerUuid) return at('customer')
     if (uuid === c.agentUuid) return at('agent', c.mobile?.uuid === uuid ? c.mobile.userId : c.userId)
@@ -1070,7 +1154,9 @@ export class Calls extends EventEmitter {
   /** keepCustomer: this person is done, but the customer stays on the line for someone or something else. shown: the status to show on screen. */
   private async end(c: Live, status: string, why: string, keepCustomer = false, shown = status) {
     if (c.over) return
-    c.over = true; void this.streamStop(c)
+    c.over = true
+    if (c.appUser) { this.unleg(c.customerUuid); void this.kill(c.customerUuid); this.live.delete(c.id); this.roomLeft(c); return } // no row to save
+    void this.streamStop(c)
     const people = this.people(c), legs = [...c.legs.values(), ...(c.room?.members.map(m => m.uuid) ?? [])]; for (const m of c.room?.members ?? []) if (m.phone && m.answeredAt) c.extraCost += cost((Date.now() - m.answeredAt) / 1000, 'out'); if (c.third) { void c.third.stopMusic(); this.bill(c, c.third); legs.push(c.third.uuid) }
     for (const leg of [c.agentUuid, c.mobile?.uuid, keepCustomer ? undefined : c.customerUuid, ...legs]) if (leg) { this.unleg(leg); void this.kill(leg) }
     this.live.delete(c.id); this.roomLeft(c); if (c.userId) this.lastCall.set(c.userId, Date.now()); const p = this.parked.find(x => x.c === c); if (p) { this.unpark(p); void p.stop() }
