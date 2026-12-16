@@ -43,7 +43,8 @@ export function ownerRoutes(root: FastifyInstance, db: Db, mail: Mailer, origin:
     app.get<{ Params: { id: string } }>('/api/owner/companies/:id/support', { ...companies, schema: { params: idParams } }, async req => ({ until: (await db.system('select desk_support_until($1,$2) u', [me(req), req.params.id]))[0].u }))
     app.get<{ Params: { id: string } }>('/api/owner/companies/:id/settings', { ...companies, schema: { params: idParams } }, async req => {
       if (!(await db.system('select desk_settings_access($1,$2) ok', [me(req), req.params.id]))[0].ok) throw no('The company has not allowed support to look at its settings, or the time is over.', 403)
-      return db.tenant(req.params.id, readAdmin)
+      const { dnc, blocked, ...d } = await db.tenant(req.params.id, readAdmin) // customers' numbers stay with the company; money only for an owner
+      return { ...d, company: { ...d.company, spentToday: req.user!.operatorRole === 'owner' ? d.company.spentToday : null }, dncCount: dnc.length, blockedCount: blocked.length }
     })
     app.post<{ Body: { name: string; admin: string; email: string } }>('/api/owner/companies', { ...companies, schema: { body: body({ name: str(80), admin: str(120), email: { type: 'string', maxLength: 200, pattern: '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$' } }) } }, async req => {
       const b = req.body, l = link(), r = (await db.system('select desk_add_company($1,$2,$3,$4,$5,$6,$7) id', [me(req), b.name.trim(), b.admin.trim(), b.email.trim(), await hashPassword(token()), l.hash, l.until]).catch(taken))[0]; sent('invitation mail', { email: b.email.trim(), name: b.admin.trim() }, b.name.trim(), l.t); return { id: r.id, invite: l.t, hours: HOURS }

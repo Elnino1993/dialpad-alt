@@ -1,6 +1,6 @@
 -- Support sees a company's settings only while the company's owner allows it: 1, 24 or 72 hours, ended early by revoking.
 -- The company reads and writes its own rows; the operator side goes through the function below, which checks the role and the window.
-create table support_grants (id bigint generated always as identity primary key, tenant_id uuid not null references tenants, granted_by uuid not null, until timestamptz not null, revoked_at timestamptz, created_at timestamptz not null default now());
+create table support_grants (id bigint generated always as identity primary key, tenant_id uuid not null references tenants, granted_by uuid not null references users on delete cascade, until timestamptz not null, revoked_at timestamptz, created_at timestamptz not null default now(), check (until <= created_at + interval '72 hours'));
 create index support_grants_tenant on support_grants (tenant_id, created_at desc);
 alter table support_grants enable row level security;
 create policy tenant on support_grants using (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid) with check (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
