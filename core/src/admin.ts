@@ -4,6 +4,8 @@ import { requireCapacity } from './billing/caps.ts'
 import type { Person } from './crm.ts'
 import type { Db, Query } from './db.ts'
 import { hoursProblem, hoursSchema } from './line.ts'
+import type { Mailer } from './mail.ts'
+import { inviteMail, sendLater } from './notices.ts'
 import { isOpen, normalize, type Holiday, type Hours } from './rules.ts'
 import { soundProblem } from './sounds.ts'
 import { DEFAULT_TEXT, MAX_TEXT, type Speak } from './voice.ts'
@@ -40,10 +42,17 @@ export function inviteRoutes(app: FastifyInstance, db: Db) {
   })
 }
 
-export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks) {
+export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks, mail: Mailer, origin: string) {
   root.register(async app => {
     app.addHook('preHandler', async (req, reply: FastifyReply) => { if (req.user?.role !== 'admin') return reply.code(403).send({ code: 'role', message: 'Only admins can change company settings.' }) })
     const me = (r: { user?: Person }) => r.user!
+    /** After the change is saved. Never awaited and never fails the request: the admin still has the link on screen.
+     * One lookup, then one mail after another, so an import of 200 people is not a burst. A failed mail does not stop the rest. */
+    const mailLinks = (u: Person, links: [string, string][]) => { if (links.length) sendLater('invitation mail', async () => {
+      const found = await db.tenant(u.tenantId, q => q('select u.id, u.name, u.email, (select name from tenants) company from users u where u.id = any($1)', [links.map(l => l[0])]))
+      for (const [id, t] of links) { const p = found.find(x => x.id === id); if (p) await inviteMail(mail, origin, p as { email: string; name: string }, p.company, t, INVITE_HOURS).catch(e => console.error('invitation mail:', e.message)) }
+    }) }
+    const mailLink = (u: Person, userId: string, t: string) => mailLinks(u, [[userId, t]])
     /** Every change goes through here: one transaction, one audit entry, then everyone's screen refreshes. */
     const change = async <T>(u: Person, action: string, detail: object, fn: (q: Query) => Promise<T>): Promise<T> => {
       const r = await db.tenant(u.tenantId, async q => {
@@ -82,16 +91,17 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks) {
 
     app.post<{ Body: { name: string; email: string; role: string; deptIds: string[]; officeId?: string | null; extension?: string; skills?: string[]; teamOnly?: boolean } }>('/api/admin/people', { schema: { body: body(['name', 'email', 'role', 'deptIds'], { name: str(120, 1), email, role, deptIds: ids, officeId: dept, extension: ext, skills, teamOnly: { type: 'boolean' } }) } }, async req => {
       const u = me(req), b = req.body, unusable = await hashPassword(token())
-      return change(u, 'person_added', { email: b.email, role: b.role }, async q => {
+      const r = await change(u, 'person_added', { email: b.email, role: b.role }, async q => {
         await requireCapacity(q, 'people')
         const id = (await q('insert into users (tenant_id, email, name, role, password_hash) values ($1,$2,$3,$4,$5) returning id', [u.tenantId, b.email.trim(), b.name.trim(), b.role, unusable]))[0].id
         await setDepts(q, u.tenantId, id, b.deptIds); await setOffice(q, 'users', id, b.officeId); await setExt(q, 'users', id, b.extension); if (b.skills) await q('update users set skills = $2 where id = $1', [id, tidySkills(b.skills)]); if (b.teamOnly) await q('update users set team_only = true where id = $1', [id]); return { id, ...await invite(q, id) }
       })
+      mailLink(u, r.id, r.invite); return r
     })
     /** Many people at once. Each gets a link of their own; a wrong line does not stop the others. */
     app.post<{ Body: { people: { name: string; email: string; role: string; department: string }[] } }>('/api/admin/people/import', { bodyLimit: 262_144, schema: { body: body(['people'], { people: { type: 'array', minItems: 1, maxItems: 200, items: body(['name', 'email', 'role', 'department'], { name: str(120), email: str(200), role: str(20), department: str(200) }) } }) } }, async req => {
       const u = me(req), unusable = await hashPassword(token())
-      return change(u, 'people_imported', { count: req.body.people.length }, async q => {
+      const ids: [string, string][] = [], r = await change(u, 'people_imported', { count: req.body.people.length }, async q => {
         const depts = new Map((await q('select id, name from departments')).map(d => [d.name.toLowerCase(), d.id as string])), out: { name: string; email: string; invite?: string; error?: string }[] = []
         for (const p of req.body.people) {
           const name = p.name.trim(), mail = p.email.trim(), r = p.role.trim().toLowerCase() || 'agent', wanted = p.department.split(/[;|]/).map(d => d.trim()).filter(Boolean), unknown = wanted.find(d => !depts.has(d.toLowerCase())), bad = (error: string) => out.push({ name, email: mail, error })
@@ -99,10 +109,11 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks) {
           else {
             await requireCapacity(q, 'people')
             const id = (await q('insert into users (tenant_id, email, name, role, password_hash) values ($1,$2,$3,$4,$5) on conflict do nothing returning id', [u.tenantId, mail, name, r, unusable]))[0]?.id; if (!id) { bad('This email is already in use.'); continue }
-            await setDepts(q, u.tenantId, id, wanted.map(d => depts.get(d.toLowerCase())!)); out.push({ name, email: mail, invite: (await invite(q, id)).invite })
+            await setDepts(q, u.tenantId, id, wanted.map(d => depts.get(d.toLowerCase())!)); const l = (await invite(q, id)).invite; ids.push([id, l]); out.push({ name, email: mail, invite: l })
           }
         } return { people: out, hours: INVITE_HOURS }
       })
+      mailLinks(u, ids); return r
     })
     app.patch<{ Params: { id: string }; Body: { name?: string; email?: string; role?: string; deptIds?: string[]; active?: boolean; officeId?: string | null; extension?: string; skills?: string[]; teamOnly?: boolean } }>('/api/admin/people/:id', { schema: { params: idParams, body: body([], { name: str(120, 1), email, role, deptIds: ids, officeId: dept, extension: ext, skills, teamOnly: { type: 'boolean' }, active: { type: 'boolean' } }, 1) } }, async req => {
       const u = me(req), id = req.params.id, b = req.body
@@ -124,7 +135,7 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks) {
     })
     // Only the owner, and only to an active person of the same company. They become an admin, the old owner stays one.
     app.post<{ Body: { userId: string } }>('/api/admin/owner', { schema: { body: body(['userId'], { userId: uuid }) } }, async req => change(me(req), 'owner_changed', { id: req.body.userId }, async q => { if (!(await q('select owner_hand_over($1,$2) ok', [me(req).id, req.body.userId]))[0].ok) throw new Refused('Only the owner can hand the company over, and only to someone who works here.', 403); return { ok: true } }))
-    app.post<{ Params: { id: string } }>('/api/admin/people/:id/invite', { schema: { params: idParams } }, async req => change(me(req), 'password_link_created', { id: req.params.id }, q => invite(q, req.params.id)))
+    app.post<{ Params: { id: string } }>('/api/admin/people/:id/invite', { schema: { params: idParams } }, async req => { const u = me(req), r = await change(u, 'password_link_created', { id: req.params.id }, q => invite(q, req.params.id)); mailLink(u, req.params.id, r.invite); return r })
 
     app.post<{ Body: { name: string } }>('/api/admin/departments', { schema: { body: body(['name'], { name: str(80, 1) }) } }, async req => { const u = me(req); return change(u, 'department_added', req.body, async q => (await q('insert into departments (tenant_id, name) values ($1,$2) returning id', [u.tenantId, req.body.name.trim()]))[0]) })
     app.patch<{ Params: { id: string }; Body: DeptBody }>('/api/admin/departments/:id', { schema: { params: idParams, body: body([], { name: str(80, 1), ringSecs: { type: 'integer', minimum: 10, maximum: 60 }, memberIds: ids, hours: hoursSchema, ringMode: { enum: ['all', 'idle', 'order', 'turn'] }, extension: ext, skillWait: { anyOf: [{ type: 'integer', minimum: 0, maximum: 1800 }, { type: 'null' }] }, waitSecs: { type: 'integer', minimum: 0, maximum: 1800 }, waitText: text, callBack: { type: 'boolean' }, officeId: dept, areas: { type: 'array', maxItems: 20, items: { type: 'object', additionalProperties: false, required: ['codes', 'deptId'], properties: { codes: { type: 'array', minItems: 1, maxItems: 60, uniqueItems: true, items: { type: 'string', pattern: '^[2-9][0-9]{2}$' } }, deptId: uuid } } }, closedTo: dept, greeting: text, closedText: text, menuText: text, menu }, 1) } }, async req => {

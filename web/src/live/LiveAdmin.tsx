@@ -13,7 +13,7 @@ import { CompanyPage } from './Company'
 import { AutomationsPage, OfficeSelect, OfficesPage, type Office } from './Tasks'
 import { ApiPage, CrmPage } from './Links'
 import { RatingPage, ScreensPage } from './Screens'
-import { CallRules, ImportPeople, InviteLink, UsagePage } from './AdminTools'
+import { CallRules, ImportPeople, InviteLink, ReportsPage, UsagePage } from './AdminTools'
 import { DeskPhonesPage } from './DeskPhones'
 import { BillingPage } from './Billing'
 import { DeptEditor, emptyDept, hoursText, type Dept } from './DeptEditor'
@@ -31,7 +31,7 @@ const navGroups: [string, [string, string][]][] = [
   ['Incoming calls', [['departments', 'Departments'], ['holidays', 'Holidays and time zone'], ['numbers', 'Phone numbers'], ['phones', 'Desk phones'], ['sounds', 'Recordings for callers'], ['rating', 'Rating after a call'], ['blocked', 'Blocked callers']]],
   ['Outgoing calls', [['calling', 'Calling rules'], ['limits', 'Calling limits'], ['dnc', 'Do not call'], ['message', 'Voicemail message']]],
   ['After the call', [['transcription', 'Transcription'], ['summaries', 'Call summaries'], ['rules', 'Automatic tasks']]],
-  ['Costs and screens', [['usage', 'Usage and costs'], ['billing', 'Billing'], ['screens', 'Wall screens']]],
+  ['Costs and screens', [['usage', 'Usage and costs'], ['reports', 'Reports by mail'], ['billing', 'Billing'], ['screens', 'Wall screens']]],
   ['Connections', [['crm', 'CRM'], ['api', 'API and webhooks']]],
 ]
 export const liveAdminNav: [string, string][] = navGroups.flatMap(g => g[1])
@@ -47,17 +47,17 @@ function Skills({ known, value, onChange }: { known: string[]; value: string[]; 
   return <fieldset className="stack" style={{ border: 0, padding: 0, margin: 0, gap: 8 }}><legend style={{ fontWeight: 600, paddingBottom: 6 }}>Skills</legend>{all.length > 0 && <div className="chips">{all.map(s => <button type="button" className="chip" key={s} aria-pressed={has(s)} onClick={() => onChange(has(s) ? value.filter(v => v.toLowerCase() !== s.toLowerCase()) : [...value, s])}>{s}</button>)}</div>}<div className="row nowrap"><input style={{ flex: 1 }} aria-label="New skill" maxLength={40} placeholder="New skill, for example Spanish" value={add} onChange={e => setAdd(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); plus() } }} /><Btn disabled={!add.trim()} onClick={plus}>Add skill</Btn></div><small>Callers who need a skill ring these people first.</small></fieldset>
 }
 function People({ d, run }: Props) {
-  const [hand, setHand] = useState<Person>(), [list, setList] = useState(false), [q, setQ] = useState(''), [tab, setTab] = useState<'active' | 'removed'>('active'), [edit, setEdit] = useState<Person>(), [link, setLink] = useState<{ name: string; token: string; hours: number }>(), [err, setErr] = useState(''), [busy, setBusy] = useState(false)
+  const [hand, setHand] = useState<Person>(), [list, setList] = useState(false), [q, setQ] = useState(''), [tab, setTab] = useState<'active' | 'removed'>('active'), [edit, setEdit] = useState<Person>(), [link, setLink] = useState<{ name: string; email: string; token: string; hours: number }>(), [err, setErr] = useState(''), [busy, setBusy] = useState(false)
   const fresh = !edit?.id, active = d.people.filter(p => p.active), removed = d.people.filter(p => !p.active)
   const attempt = async (f: () => Promise<void>) => { setBusy(true); setErr(''); try { await f() } catch (e) { setErr((e as Error).message) } finally { setBusy(false) } }
   const save = () => attempt(async () => {
     if (!edit) return
     const body = { name: edit.name.trim(), email: edit.email.trim(), role: edit.role, deptIds: edit.deptIds, officeId: edit.officeId, extension: edit.extension, skills: edit.skills, teamOnly: edit.role === 'supervisor' && edit.teamOnly }
     if (!body.name || !/^\S+@\S+\.\S+$/.test(body.email)) throw new Error('Enter a name and a valid email.')
-    if (fresh) { const r = await api<{ invite: string; hours: number }>('/admin/people', body); setLink({ name: body.name, token: r.invite, hours: r.hours }) } else { await api('/admin/people/' + edit.id, body, 'PATCH'); toast('Changes saved.') }
+    if (fresh) { const r = await api<{ invite: string; hours: number }>('/admin/people', body); setLink({ name: body.name, email: body.email, token: r.invite, hours: r.hours }) } else { await api('/admin/people/' + edit.id, body, 'PATCH'); toast('Changes saved.') }
     setEdit(undefined); await run(async () => {})
   })
-  const reset = (p: Person) => attempt(async () => { const r = await api<{ invite: string; hours: number }>(`/admin/people/${p.id}/invite`, {}); setEdit(undefined); setLink({ name: p.name, token: r.invite, hours: r.hours }) })
+  const reset = (p: Person) => attempt(async () => { const r = await api<{ invite: string; hours: number }>(`/admin/people/${p.id}/invite`, {}); setEdit(undefined); setLink({ name: p.name, email: p.email, token: r.invite, hours: r.hours }) })
   const resetStep = (p: Person) => attempt(async () => { await api(`/admin/people/${p.id}/reset-second-step`, {}); setEdit(undefined); toast(`${p.name} is signed out and can sign in with the password alone.`); await run(async () => {}) })
   const remove = (p: Person) => attempt(async () => { await api('/admin/people/' + p.id, { active: false }, 'PATCH'); setEdit(undefined); toast(`${p.name} is signed out and can no longer sign in. Their calls are kept.`); await run(async () => {}) })
   return <Page title="People and roles" intro={`Agents see their own calls. Supervisors see the whole team or their departments. Admins also change settings.${d.owner ? ` ${d.owner.name} owns the company: other admins cannot remove or demote them.` : ''}`} actions={<><Seg label="Show" value={tab} onChange={setTab} options={[['active', `Active, ${active.length}`], ['removed', `Removed, ${removed.length}`]]} /><Btn onClick={() => setList(true)}>Add from a list</Btn><Btn kind="primary" icon={Plus} onClick={() => { setErr(''); setEdit({ id: '', name: '', email: '', role: 'agent', active: true, officeId: null, extension: '', skills: [], teamOnly: false, owner: false, deptIds: d.departments.length === 1 ? [d.departments[0].id] : [] }) }}>Add person</Btn></>}>
@@ -151,7 +151,7 @@ function Audit({ d }: Props) {
   const rows = d.audit.filter(x => !q || [x.who, ACTION[x.action] ?? x.action, about(x)].some(s => String(s).toLowerCase().includes(q.toLowerCase())))
   return <Page title="Audit log" intro="Who changed settings, opened recordings or called outside hours. The last 500 entries. Nobody can edit it here."><div><SearchBox placeholder="Person or action" value={q} onChange={setQ} /></div><Table rows={rows} cols={[{ key: 'at', label: 'When', sort: x => x.at, render: x => dayTime(Date.parse(x.at)) }, { key: 'who', label: 'Person', sort: x => x.who, render: x => x.detail.by === 'service operator' ? 'Service operator' : x.who }, { key: 'a', label: 'Action', render: x => ACTION[x.action] ?? x.action }, { key: 'd', label: 'Details', render: about }]} /></Page>
 }
-const PAGES: Record<string, (p: Props) => ReactNode> = { people: People, company: CompanyPage, offices: OfficesPage, rules: AutomationsPage, departments: Departments, holidays: Holidays, sounds: SoundsPage, message: Message, rating: RatingPage, screens: ScreensPage, numbers: Numbers, limits: Limits, calling: CallRules, phones: DeskPhonesPage, usage: UsagePage, billing: BillingPage, dnc: Dnc, blocked: BlockedPage, transcription: Transcription, summaries: Summaries, crm: CrmPage, api: ApiPage, security: Security, audit: Audit }
+const PAGES: Record<string, (p: Props) => ReactNode> = { people: People, company: CompanyPage, offices: OfficesPage, rules: AutomationsPage, departments: Departments, holidays: Holidays, sounds: SoundsPage, message: Message, rating: RatingPage, screens: ScreensPage, numbers: Numbers, limits: Limits, calling: CallRules, phones: DeskPhonesPage, usage: UsagePage, reports: ReportsPage, billing: BillingPage, dnc: Dnc, blocked: BlockedPage, transcription: Transcription, summaries: Summaries, crm: CrmPage, api: ApiPage, security: Security, audit: Audit }
 
 export default function LiveAdmin() {
   const { section = 'people' } = useParams(), [d, setD] = useState<Data>(), [err, setErr] = useState(''), changed = useStore(s => s.reloads), P = PAGES[section]

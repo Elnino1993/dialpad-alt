@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react'
-import { Btn, Empty, Field } from '../components/ui'
+import { Btn, Empty, Field, Toggle } from '../components/ui'
 import { fmtPhone } from '../lib'
 import { toast, useStore } from '../store'
 import { api } from './api'
 import { WeekHours, WORKWEEK, type Week } from './DeptEditor'
 import { VoiceText } from './Sounds'
 
-interface Line { ringOn: 'auto' | 'app' | 'desk' | 'both'; hasDesk: boolean; shift: Week | null; ringSecs: number; hours: Week | null; greeting: string; missedTo: string | null; mobile: string; mobileMode: 'off' | 'missed' | 'both'; numbers: string[]; tz: string; defaultGreeting: string }
+interface Line { ringOn: 'auto' | 'app' | 'desk' | 'both'; hasDesk: boolean; shift: Week | null; ringSecs: number; hours: Week | null; greeting: string; missedTo: string | null; mobile: string; mobileMode: 'off' | 'missed' | 'both'; mailMissed: boolean; numbers: string[]; tz: string; defaultGreeting: string }
 /** When this person works. Outside these hours department calls skip them, the same as "Off shift". */
 export function MyShift() {
   const [d, setD] = useState<Line>(), [w, setW] = useState<Week | null>(null), [err, setErr] = useState(''), [busy, setBusy] = useState(false)
@@ -16,6 +16,13 @@ export function MyShift() {
   return <><section className="panel pad stack"><h2>When I work</h2><div className="seg" role="group" aria-label="Working hours"><button type="button" aria-pressed={!w} onClick={() => setW(null)}>Whenever I am available</button><button type="button" aria-pressed={!!w} onClick={() => setW(d.shift ?? WORKWEEK)}>On a schedule</button></div>
     {w && <WeekHours value={w} tz={d.tz} onChange={setW} />}<small>Outside these hours you show as off shift and department calls skip you. Calls to your own number follow My number.</small></section>
     {err && <p role="alert" style={{ color: 'var(--bad)' }}>{err}</p>}<div><Btn kind="primary" disabled={busy || JSON.stringify(w) === JSON.stringify(d.shift)} onClick={() => void save()}>Save</Btn></div></>
+}
+/** The switch for mail about missed calls and voicemails. Saved at once and sends nothing else of the line settings. */
+export function MailMissed() {
+  const [on, setOn] = useState<boolean>(), [err, setErr] = useState('')
+  useEffect(() => { void api<Line>('/me/line').then(x => setOn(x.mailMissed)).catch(e => setErr(e.message)) }, [])
+  const save = async (mailMissed: boolean) => { setErr(''); try { setOn((await api<Line>('/me/line', { mailMissed }, 'PATCH')).mailMissed); toast(mailMissed ? 'Saved. We mail you about missed calls and voicemails.' : 'Saved. No more mail about missed calls.') } catch (e) { setErr((e as Error).message) } }
+  return <section className="panel">{on !== undefined && <Toggle label="Mail me about missed calls and voicemails" hint="Calls to your number and to your departments. At most 20 mails an hour." value={on} onChange={v => void save(v)} />}{err && <p role="alert" className="pad" style={{ color: 'var(--bad)' }}>{err}</p>}</section>
 }
 /** A person's own number: when it rings, where, and what happens when nobody answers. */
 export function MyLine() {

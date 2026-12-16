@@ -11,6 +11,7 @@ export class MemoryMailer implements Mailer {
 export function mailer(url: string, from: string): Mailer {
   if (url === 'log') return { async send(to, subject, text) { console.log(`mail to ${to}: ${subject}\n${text}`) } }
   if (!/^smtps?:\/\//.test(url)) throw new Error('Unsupported MAIL_URL: use log, smtp:// or smtps://')
-  const transport = nodemailer.createTransport(url)
+  // A few kept connections and about 10 mails a second, so a burst of invitations or notices does not trip the mail service's limits.
+  const transport = nodemailer.createTransport({ url, pool: true, maxConnections: 3, rateLimit: 10, rateDelta: 1000 })
   return { async send(to, subject, text) { await transport.sendMail({ from, to, subject, text }) } }
 }

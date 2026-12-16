@@ -757,7 +757,8 @@ export class Calls extends EventEmitter {
     const c: Live = { id, tenantId: old.tenantId, dir: 'in', customer: old.customer, line: old.line, carrier: old.carrier, state: 'connecting', startedAt: Date.now(), userId: k.userId, agentUuid: k.uuid, customerUuid: old.customerUuid, legs: new Map(), over: false, recording: false, extraCost: 0 }
     const lost = old.over || old.third !== k
     if (!lost) { old.third = undefined; await k.stopMusic(); if (old.recordFile) await this.quiet(`uuid_record ${old.customerUuid} stop ${old.recordFile}`) }
-    this.live.set(c.id, c); if (lost || old.over) return this.end(c, 'abandoned', 'GONE', lost)
+    // The customer left before the colleague got them: marked so nobody is mailed about a missed call.
+    this.live.set(c.id, c); if (lost || old.over) return this.end(c, 'abandoned', 'GONE_BEFORE_HANDOVER', lost)
     this.byLeg.delete(old.agentUuid!); this.byLeg.set(c.customerUuid, c.id); this.byLeg.set(c.agentUuid!, c.id)
     // The colleague first: in a three-way talk they hang on the agent's leg, which closes as soon as the customer is taken off it.
     for (const u of k.state === 'together' ? [k.uuid, old.customerUuid] : [k.uuid]) { if (u === old.customerUuid) await this.afterBridge(u, true); await this.park(u) }
@@ -865,15 +866,18 @@ export class Calls extends EventEmitter {
     this.live.delete(c.id); if (c.userId) this.lastCall.set(c.userId, Date.now()); const p = this.parked.find(x => x.c === c); if (p) { this.unpark(p); void p.stop() }
     const from = c.dir === 'in' ? c.startedAt : c.answeredAt, secs = from ? (Date.now() - from) / 1000 : 0
     const keep = c.recordFile && (status === 'voicemail' || status === 'answered')
+    let saved = false
     try {
       await this.db.tenant(c.tenantId, async q => {
         await q('update calls set ended_at = now(), status = $2, hangup_cause = $3, answered_at = coalesce(answered_at, $4), cost_estimate = $5 where id = $1', [c.id, status, why.slice(0, 60), c.answeredAt ? new Date(c.answeredAt) : null, cost(secs, c.dir) + (c.mobileAt ? cost((Date.now() - c.mobileAt) / 1000, 'out') : 0) + c.extraCost])
         if (keep) await q('insert into recordings (call_id, tenant_id, kind, path) values ($1,$2,$3,$4) on conflict do nothing', [c.id, c.tenantId, status === 'voicemail' ? 'voicemail' : 'call', `${c.tenantId}/${c.id}.wav`])
         await trackCallback(q, { tenantId: c.tenantId, dir: c.dir, customer: c.customer, status, callId: c.id, userId: c.userId })
-      })
+      }); saved = true
     } catch (e) { console.error('saving call:', (e as Error).message) }
     this.tell(c, people, shown)
     this.emit('saved', c.tenantId, c.id, c.userId)
+    // Listeners read the saved row, so an unsaved call has nothing for them.
+    if (saved) this.emit('ended', c.tenantId, c.id, status, c.voicemailAt ? Math.round((Date.now() - c.voicemailAt) / 1000) : 0)
   }
   liveCount() { return this.live.size + this.intercoms.size }
   /** For the watcher. Never throws: a broken database is part of the answer. */

@@ -7,10 +7,10 @@ import { api } from './api'
 
 type Run = (f: () => Promise<unknown>, done?: string) => Promise<boolean>
 export const inviteUrl = (token: string) => `${location.origin}${location.pathname}#/invite/${token}`
-export function InviteLink({ name, token, hours, onClose }: { name: string; token: string; hours: number; onClose: () => void }) {
+export function InviteLink({ name, email, token, hours, onClose }: { name: string; email: string; token: string; hours: number; onClose: () => void }) {
   const url = inviteUrl(token)
   const copy = async () => { try { await navigator.clipboard.writeText(url); toast('Link copied.') } catch { toast('Copying is blocked. Select the link and copy it by hand.') } }
-  return <Dialog title={`Link for ${name}`} onClose={onClose} foot={<><Btn icon={Copy} onClick={() => void copy()}>Copy link</Btn><Btn kind="primary" onClick={onClose}>Done</Btn></>}><p>Send this link to {name} yourself. They will choose their own password.</p><input readOnly aria-label="Link" value={url} onFocus={e => e.target.select()} /><p className="dim">It works once, for {hours} hours, and is not shown again. Anyone who has it can sign in as {name}, so send it privately.</p></Dialog>
+  return <Dialog title={`Link for ${name}`} onClose={onClose} foot={<><Btn icon={Copy} onClick={() => void copy()}>Copy link</Btn><Btn kind="primary" onClick={onClose}>Done</Btn></>}><p>We mailed this link to {email}. You can also copy it and send it yourself. {name} will choose their own password.</p><input readOnly aria-label="Link" value={url} onFocus={e => e.target.select()} /><p className="dim">It works once, for {hours} hours, and is not shown again. Anyone who has it can sign in as {name}, so send it privately.</p></Dialog>
 }
 
 const HOUR = (h: number) => `${h % 12 || 12} ${h < 12 ? 'AM' : 'PM'}`, WRAP: [number, string][] = [[0, 'No pause'], [15, '15 seconds'], [30, '30 seconds'], [60, '1 minute'], [120, '2 minutes'], [180, '3 minutes'], [300, '5 minutes'], [600, '10 minutes']]
@@ -51,7 +51,35 @@ export function ImportPeople({ departments, onClose }: { departments: string[]; 
   const [text, setText] = useState(''), [done, setDone] = useState<Added[]>(), [hours, setHours] = useState(72), [err, setErr] = useState(''), [busy, setBusy] = useState(false), list = readList(text), good = done?.filter(x => x.invite) ?? []
   const send = async () => { setBusy(true); setErr(''); try { const r = await api<{ people: Added[]; hours: number }>('/admin/people/import', { people: list }); setDone(r.people); setHours(r.hours) } catch (e) { setErr((e as Error).message) } finally { setBusy(false) } }
   if (done) return <Dialog title={`${good.length} of ${done.length} people added`} onClose={onClose} foot={<>{good.length > 0 && <Btn icon={Download} onClick={() => downloadCsv('invitations', ['Name', 'Email', 'Link'], good.map(x => [x.name, x.email, inviteUrl(x.invite!)]))}>Download links</Btn>}<Btn kind="primary" onClick={onClose}>Done</Btn></>}>
-    <p>Send each person their own link. It works once, for {hours} hours, and is not shown again. Whoever has a link can sign in as that person, so delete the file after sending.</p><div className="list" style={{ padding: 0 }}>{done.map((x, i) => <div className="row nowrap" key={i} style={{ padding: '8px 0' }}><span><b>{x.name || 'No name'}</b><br /><small>{x.error ?? x.email}</small></span><span className="push">{x.invite ? <Btn icon={Copy} aria-label={`Copy the link of ${x.name}`} onClick={() => void navigator.clipboard.writeText(inviteUrl(x.invite!)).then(() => toast('Link copied.')).catch(() => toast('Copying is blocked. Download the links instead.'))}>Copy link</Btn> : <Tag tone="bad">Not added</Tag>}</span></div>)}</div></Dialog>
+    <p>We mailed each person their own link. You can also copy a link or download them all as a backup. A link works once, for {hours} hours, and is not shown again. Whoever has a link can sign in as that person, so delete the file when you no longer need it.</p><div className="list" style={{ padding: 0 }}>{done.map((x, i) => <div className="row nowrap" key={i} style={{ padding: '8px 0' }}><span><b>{x.name || 'No name'}</b><br /><small>{x.error ?? x.email}</small></span><span className="push">{x.invite ? <Btn icon={Copy} aria-label={`Copy the link of ${x.name}`} onClick={() => void navigator.clipboard.writeText(inviteUrl(x.invite!)).then(() => toast('Link copied.')).catch(() => toast('Copying is blocked. Download the links instead.'))}>Copy link</Btn> : <Tag tone="bad">Not added</Tag>}</span></div>)}</div></Dialog>
   return <Dialog title="Add people from a list" onClose={onClose} foot={<Btn kind="primary" disabled={busy || !list.length || list.length > 200} onClick={() => void send()}>Add {list.length || ''} {list.length === 1 ? 'person' : 'people'}</Btn>}>
     <p>Copy the cells from a spreadsheet and paste them here. Columns: name, email, role, department. The last two may be empty.</p><Field label="People" hint={`Up to 200. Roles: agent, supervisor, admin. Departments: ${departments.join(', ') || 'none yet'}. Several departments are separated with ";".`}><textarea autoFocus rows={9} spellCheck={false} placeholder={'Dana Whitlock, dana@example.com, agent, Sales\nLuis Ortega, luis@example.com'} value={text} onChange={e => setText(e.target.value)} /></Field>{list.length > 0 && <small>{list.length} read. First: {[list[0].name, list[0].email, list[0].role || 'agent', list[0].department || 'no department'].join(', ')}</small>}{err && <p role="alert" style={{ color: 'var(--bad)' }}>{err}</p>}</Dialog>
+}
+
+interface Schedule { id: string; kind: 'team' | 'usage'; every: 'day' | 'week'; weekday: number | null; hour: number; recipients: string[] }
+const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
+export function ReportsPage({ d, run }: { d: { people: { id: string; name: string; active: boolean; role: string; teamOnly: boolean }[]; company: { tz: string } }; run: Run }) {
+  const [list, setList] = useState<{ schedules: Schedule[]; limit: number }>(), [err, setErr] = useState(''), [kind, setKind] = useState<'team' | 'usage'>('team')
+  const people = d.people.filter(p => p.active && (p.role === 'admin' || (kind === 'team' && p.role === 'supervisor' && !p.teamOnly)))
+  const [every, setEvery] = useState<'day' | 'week'>('day'), [weekday, setWeekday] = useState(1), [hour, setHour] = useState(8), [to, setTo] = useState<string[]>([])
+  const load = () => api<{ schedules: Schedule[]; limit: number }>('/admin/report-schedules').then(x => { setList(x); setErr('') }).catch(e => setErr((e as Error).message))
+  useEffect(() => { void load() }, [])
+  const shown = to.filter(id => people.some(p => p.id === id))
+  const names = (s: Schedule) => s.recipients.map(id => d.people.find(p => p.id === id)?.name ?? 'Someone who left').join(', ')
+  const add = async () => { if (await run(() => api('/admin/report-schedules', { kind, every, ...(every === 'week' && { weekday }), hour, recipients: shown }), 'The report is set up.')) { setTo([]); await load() } }
+  const del = async (s: Schedule) => { if (await run(() => api('/admin/report-schedules/' + s.id, undefined, 'DELETE'), 'The report is stopped.')) await load() }
+  return <Page title="Reports by mail" intro={`The team report or the usage figures, mailed on their own to the people you choose. The hour is on your company’s clock (${d.company.tz.replaceAll('_', ' ')}). A daily report covers the day before; a weekly one covers the week before, Monday to Sunday.`}>
+    {err && <p role="alert" style={{ color: 'var(--bad)' }}>{err}</p>}
+    <Table rows={list?.schedules ?? []} empty="No reports by mail yet" cols={[
+      { key: 'k', label: 'Report', render: s => <b>{s.kind === 'team' ? 'Team report' : 'Usage and costs'}</b> },
+      { key: 'w', label: 'When', render: s => `${s.every === 'day' ? 'Every day' : `Every ${DAYS[s.weekday! - 1]}`} at ${HOUR(s.hour)}` },
+      { key: 'to', label: 'Sent to', render: s => names(s) },
+      { key: 'x', label: '', render: s => <Btn kind="quiet" onClick={() => void del(s)}>Stop</Btn> }]} />
+    {(list?.schedules.length ?? 0) < (list?.limit ?? 10) && <section className="panel stack">
+      <div className="row"><Seg label="Report" value={kind} onChange={setKind} options={[['team', 'Team report'], ['usage', 'Usage and costs']]} /><Seg label="How often" value={every} onChange={setEvery} options={[['day', 'Every day'], ['week', 'Every week']]} /></div>
+      <div className="row">{every === 'week' && <Field label="On"><select value={weekday} onChange={e => setWeekday(+e.target.value)}>{DAYS.map((n, i) => <option key={n} value={i + 1}>{n}</option>)}</select></Field>}
+        <Field label="At"><select value={hour} onChange={e => setHour(+e.target.value)}>{Array.from({ length: 24 }, (_, h) => <option key={h} value={h}>{HOUR(h)}</option>)}</select></Field></div>
+      <fieldset style={{ border: 0, padding: 0, margin: 0, display: 'grid', gap: 8 }}><legend style={{ fontWeight: 600, paddingBottom: 6 }}>Send to</legend>{people.map(p => <label className="row nowrap" key={p.id}><input type="checkbox" checked={to.includes(p.id)} onChange={e => setTo(e.target.checked ? [...to, p.id] : to.filter(x => x !== p.id))} />{p.name}</label>)}</fieldset>
+      <div><Btn kind="primary" disabled={!shown.length} onClick={() => void add()}>Add report</Btn></div></section>}
+  </Page>
 }

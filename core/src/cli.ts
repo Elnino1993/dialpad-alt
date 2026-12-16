@@ -1,8 +1,9 @@
-/** Runs as the database owner: node src/cli.ts migrate | add-company | add-user | add-number | limits | own-numbers | reset-second-step | ai-limit | operator | billing-clock */
+/** Runs as the database owner: node src/cli.ts migrate | add-company | add-user | add-number | limits | own-numbers | reset-second-step | ai-limit | operator | billing-clock | send-reports */
 import { readdir, readFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline/promises'
 import pg from 'pg'
 import { hashPassword } from './auth.ts'
+import { sendReports } from './reports.ts'
 import { billingClock } from './billing/clock.ts'
 import { paymentsFromEnv } from './billing/payments.ts'
 import { connect } from './db.ts'
@@ -75,7 +76,12 @@ async function clock() {
   const db = connect(process.env.ADMIN_DATABASE_URL ?? die('ADMIN_DATABASE_URL is not set')), mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${process.env.DOMAIN || 'localhost'}>`)
   try { console.log(JSON.stringify(await billingClock(db, paymentsFromEnv(), mail))) } finally { await db.close() }
 }
-const commands: Record<string, (a: string[]) => Promise<void>> = { migrate, 'add-company': addCompany, 'add-user': addUser, 'add-number': addNumber, limits, 'own-numbers': ownNumbers, 'reset-second-step': resetSecondStep, 'ai-limit': aiLimit, operator, 'billing-clock': clock }
+/** Sends the mail reports that are due this hour, once each. Run it from cron on the stand; the service does the same every hour. */
+async function reports() {
+  const db = connect(process.env.ADMIN_DATABASE_URL ?? die('ADMIN_DATABASE_URL is not set')), domain = process.env.DOMAIN || 'localhost', mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${domain}>`)
+  try { console.log(JSON.stringify({ sent: await sendReports(db, mail, 'https://' + domain) })) } finally { await db.close() }
+}
+const commands: Record<string, (a: string[]) => Promise<void>> = { migrate, 'add-company': addCompany, 'add-user': addUser, 'add-number': addNumber, limits, 'own-numbers': ownNumbers, 'reset-second-step': resetSecondStep, 'ai-limit': aiLimit, operator, 'billing-clock': clock, 'send-reports': reports }
 try { const run = commands[cmd] ?? die('Commands: ' + Object.keys(commands).join(', ')); await c.connect(); await run(args) }
 catch (e) { console.error((e as Error).message); process.exitCode = 1 }
 finally { await c.end().catch(() => {}) }

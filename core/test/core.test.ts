@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto'
 import { CallError, Calls, sipUser, type CallView } from '../src/calls.ts'
 import { EslClient, Frames, inboundServer } from '../src/esl.ts'
 import { cost, destination, isEmergency, isOpen, normalize, refuse, withinHours, type Guard } from '../src/rules.ts'
-import { SipLogins } from '../src/auth.ts'
+import { NOT_FOUND, SipLogins } from '../src/auth.ts'
 import { build, buildDirectory } from '../src/server.ts'
 import { base32, codeAt, matchStep, stepNow, Vault } from '../src/totp.ts'
 import { housekeeping } from '../src/housekeeping.ts'
@@ -27,6 +27,8 @@ import Stripe from 'stripe'
 import { claude, grade, insightNext, question, Unavailable, Unusable, type Answer, type Job } from '../src/insight.ts'
 import { dialogue, hideNumbers, transcribeNext, type Hear } from '../src/transcribe.ts'
 import { mailer, MemoryMailer } from '../src/mail.ts'
+import { missedNotices } from '../src/notices.ts'
+import { sendReports } from '../src/reports.ts'
 import { billableMinutes } from '../src/billing/minutes.ts'
 import { FakeEsl, FakePayments, fakeSpeak, testDb, until, wait } from './helpers.ts'
 import { refusedByStripe, stripePayments } from '../src/billing/payments.ts'
@@ -212,6 +214,84 @@ test('admin: invitation sets the password once, a new link signs the person out'
   assert.equal((await post('/api/invite/check', { token: r.invite })).json().name, 'Cy'); assert.equal((await post('/api/invite/accept', { token: r.invite, password: 'short' })).statusCode, 400); assert.equal((await post('/api/invite/accept', { token: r.invite, password: 'correct horse battery' })).statusCode, 200); assert.equal((await post('/api/invite/accept', { token: r.invite, password: 'another long password' })).statusCode, 410)
   const cy = await client(app, 'cy@example.com'); assert.equal((await cy.get('/api/me')).statusCode, 200); const l = (await ann.post(`/api/admin/people/${r.id}/invite`)).json().invite; assert.equal((await cy.get('/api/me')).statusCode, 200, 'a link alone changes nothing'); await post('/api/invite/accept', { token: l, password: 'correct horse battery' }); assert.equal((await cy.get('/api/me')).statusCode, 401)
   const x = (await ann.post(`/api/admin/people/${r.id}/invite`)).json().invite; await t.admin("update invites set expires_at = now() - interval '1 second'"); assert.equal((await post('/api/invite/check', { token: x })).statusCode, 410); assert.equal((await post('/api/invite/accept', { token: 'x'.repeat(40), password: 'correct horse battery' })).statusCode, 410); await app.close()
+})
+test('mail: invitations go to the person with the same link the admin sees, a failing mail changes nothing', async () => {
+  const mail = new MemoryMailer(), app = build(t.db, calls, new SipLogins('phone.test'), { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k'), mail }), ann = await client(app, 'ann@example.com'), link = (t: string) => `${ORIGIN}/app.html#/invite/${t}`
+  await role('ann', 'admin'); const r = (await ann.post('/api/admin/people', { name: 'Dee', email: 'dee@example.com', role: 'agent', deptIds: [co.dept] })).json(); await until(() => mail.sent.length === 1)
+  assert.equal(mail.sent[0].to, 'dee@example.com'); assert.ok(mail.sent[0].text.includes(link(r.invite)) && mail.sent[0].text.includes('72 hours') && mail.sent[0].subject.includes('Switchyard'))
+  const again = (await ann.post(`/api/admin/people/${r.id}/invite`)).json(); await until(() => mail.sent.length === 2); assert.equal(mail.sent[1].to, 'dee@example.com'); assert.ok(mail.sent[1].text.includes(link(again.invite)) && again.invite !== r.invite)
+  const many = (await ann.post('/api/admin/people/import', { people: [{ name: 'Eli', email: 'eli@example.com', role: 'agent', department: '' }, { name: 'Bad', email: 'nope', role: 'agent', department: '' }] })).json(); await until(() => mail.sent.length === 3); assert.equal(mail.sent[2].to, 'eli@example.com'); assert.ok(mail.sent[2].text.includes(link(many.people[0].invite)))
+  mail.send = async () => { throw new Error('smtp down') }; const f = await ann.post('/api/admin/people', { name: 'Fay', email: 'fay@example.com', role: 'agent', deptIds: [co.dept] }); assert.equal(f.statusCode, 200); assert.ok(f.json().invite); assert.equal((await ann.post(`/api/admin/people/${f.json().id}/invite`)).statusCode, 200)
+  mail.send = MemoryMailer.prototype.send; mail.sent.length = 0
+  await t.admin('update users set operator = true where id = $1', [co.users[0]]); await t.admin("insert into user_totp (user_id, secret, confirmed) values ($1,'x',true)", [co.users[0]])
+  const made = (await ann.post('/api/owner/companies', { name: 'Fifth', admin: 'Gus', email: 'gus@fifth.test' })).json(); await until(() => mail.sent.length === 1); assert.equal(mail.sent[0].to, 'gus@fifth.test'); assert.ok(mail.sent[0].text.includes(link(made.invite)) && mail.sent[0].text.includes('Fifth'))
+  const gus = (await t.admin("select id from users where email = 'gus@fifth.test'"))[0].id, inv = (await ann.post(`/api/owner/companies/${made.id}/invite`, { userId: gus })).json(); await until(() => mail.sent.length === 2); assert.equal(mail.sent[1].to, 'gus@fifth.test'); assert.ok(mail.sent[1].text.includes(link(inv.invite)))
+  mail.send = async () => { throw new Error('smtp down') }; const inv2 = await ann.post(`/api/owner/companies/${made.id}/invite`, { userId: gus }); assert.equal(inv2.statusCode, 200); assert.ok(inv2.json().invite)
+  mail.send = MemoryMailer.prototype.send; const missing = await ann.post(`/api/owner/companies/${made.id}/invite`, { userId: randomUUID() }); assert.equal(missing.statusCode, 404)
+  await t.admin('delete from user_totp'); await t.admin('update users set operator = false'); await t.admin("delete from users where email in ('dee@example.com','eli@example.com','fay@example.com')"); await t.admin('delete from invites where user_id = (select id from users where email = $1)', ['gus@fifth.test']); for (const tb of ['audit_log', 'department_members', 'departments', 'users']) await t.admin(`delete from ${tb} where tenant_id = $1`, [made.id]); await t.admin('delete from tenants where id = $1', [made.id]); await app.close()
+})
+test('password reset: the same answer for any address, capped, a link works once within the hour, ends other sessions, keeps the second step and a pause', async () => {
+  const mail = new MemoryMailer(), logins = new SipLogins('phone.test'), app = build(t.db, calls, logins, { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k'), mail }), phone = () => logins.directory(sipUser(co.users[1]), 'phone.test') !== NOT_FOUND
+  const kept = await t.admin("select email, password_hash from users where email in ('ann@example.com','bob@example.com','eve@example.com')"), bob = await client(app, 'bob@example.com')
+  const from = (ip: string) => (url: string, payload: object) => app.inject({ method: 'POST', url, payload, headers: { origin: ORIGIN, 'x-forwarded-for': ip } }), a = from('203.0.113.7'), b = from('2001:db8:1:2::5'), c = from('198.51.100.9')
+  const link = (i: number) => /#\/reset\/([\w-]+)$/m.exec(mail.sent[i].text)![1], forgot = async (email: string, go = b) => { const n = mail.sent.length; assert.deepEqual((await go('/api/password/forgot', { email })).json(), { ok: true }); await until(() => mail.sent.length === n + 1); return link(n) }
+  const login = (email: string, password: string) => app.inject({ method: 'POST', url: '/api/login', payload: { email, password }, headers: { origin: ORIGIN } }), NEW = 'a brand new long password'
+  const unknown = await a('/api/password/forgot', { email: 'nobody@example.com' }); assert.equal(unknown.statusCode, 200); assert.deepEqual(unknown.json(), { ok: true })
+  const known = await a('/api/password/forgot', { email: 'BOB@example.com' }); assert.equal(known.statusCode, 200); assert.deepEqual(known.json(), unknown.json()); await until(() => mail.sent.length === 1); await wait(300)
+  assert.equal(mail.sent.length, 1, 'nothing for an unknown address'); assert.equal(mail.sent[0].to, 'bob@example.com'); assert.ok(mail.sent[0].text.includes(`${ORIGIN}/app.html#/reset/${link(0)}`) && mail.sent[0].subject.includes('Switchyard') && mail.sent[0].text.includes('1 hour'))
+  for (let i = 0; i < 2; i++) assert.deepEqual((await a('/api/password/forgot', { email: 'bob@example.com' })).json(), { ok: true }); await until(() => mail.sent.length === 3)
+  assert.deepEqual((await a('/api/password/forgot', { email: 'bob@example.com' })).json(), { ok: true }); await wait(300); assert.equal(mail.sent.length, 3, 'a fourth request in the hour mails nothing')
+  const sixth = await a('/api/password/forgot', { email: 'nobody@example.com' }); assert.equal(sixth.statusCode, 429, 'the sixth from one address'); assert.equal((await from('2001:db8:1:2::99')('/api/password/forgot', { email: 'x@example.com' })).statusCode, 200, 'another network')
+  const tokens = [0, 1, 2].map(link); assert.equal(new Set(tokens).size, 3); assert.ok(tokens.every(x => x.length >= 43)); const stored = JSON.stringify(await t.admin('select * from password_resets')); assert.ok(tokens.every(x => !stored.includes(x)), 'only the hash is kept')
+  await assert.rejects(t.db.system('select * from password_resets'), 'the service reads it only through the functions')
+  assert.equal((await c('/api/password/reset', { token: tokens[2], password: 'short' })).statusCode, 400); assert.equal((await c('/api/password/reset', { token: 'x'.repeat(43), password: NEW })).json().code, 'expired')
+  assert.equal((await bob.post('/api/phone-login', { tab: randomUUID() })).statusCode, 200); assert.ok(phone(), 'the phone is signed in')
+  const ok = await c('/api/password/reset', { token: tokens[2], password: NEW }); assert.equal(ok.statusCode, 200); assert.deepEqual(ok.json(), { ok: true })
+  for (const x of [tokens[2], tokens[0]]) { const r = await c('/api/password/reset', { token: x, password: NEW + '!' }); assert.equal(r.statusCode, 410); assert.equal(r.json().code, 'expired') }
+  assert.equal((await bob.get('/api/me')).statusCode, 401, 'other sessions are gone'); assert.ok(!phone(), 'the phone is signed out too'); assert.equal((await login('bob@example.com', 'correct horse battery')).statusCode, 401); assert.equal((await login('bob@example.com', NEW)).statusCode, 200)
+  let x = await forgot('ann@example.com'); await t.admin("update password_resets set created_at = created_at - interval '61 minutes'"); assert.equal((await c('/api/password/reset', { token: x, password: NEW })).json().code, 'expired', 'after an hour')
+  x = await forgot('ann@example.com'); await t.admin("update users set active = false where email = 'ann@example.com'"); assert.equal((await c('/api/password/reset', { token: x, password: NEW })).statusCode, 410, 'deactivated'); await t.admin("update users set active = true where email = 'ann@example.com'")
+  assert.equal((await c('/api/password/reset', { token: x, password: NEW })).statusCode, 410, 'a refused link is spent too'); assert.equal((await login('ann@example.com', 'correct horse battery')).statusCode, 200, 'nothing changed')
+  await t.admin('update users set operator = true where email = $1', ['ann@example.com']); await t.admin("insert into user_totp (user_id, secret, confirmed) values ($1,'x',true) on conflict (user_id) do update set confirmed = true", [co.users[0]])
+  x = await forgot('ann@example.com', c); assert.equal((await c('/api/password/reset', { token: x, password: NEW })).statusCode, 200); const op = await login('ann@example.com', NEW); assert.ok(op.json().second, 'the second step still applies'); assert.equal(op.headers['set-cookie'], undefined)
+  await t.admin('update tenants set suspended_at = now() where id = $1', [other.id]); x = await forgot('eve@example.com', c); assert.equal((await c('/api/password/reset', { token: x, password: NEW })).statusCode, 200); assert.equal((await login('eve@example.com', NEW)).json().code, 'paused', 'a paused company stays paused')
+  await t.admin('update tenants set suspended_at = null where id = $1', [other.id]); await t.admin('delete from user_totp'); await t.admin('update users set operator = false'); await t.admin('delete from password_resets')
+  for (const k of kept) await t.admin('update users set password_hash = $2 where email = $1', [k.email, k.password_hash]); await app.close()
+})
+test('mail: missed calls and voicemails reach the people they were for, the switch works, at most 20 an hour', async () => {
+  const [annId, bobId] = co.users, CALLER = '+13055550191', mail = new MemoryMailer(), tos = () => mail.sent.map(m => m.to).sort(), off = (on: boolean, ...ids: string[]) => t.admin('update users set mail_missed = $2 where id = any($1)', [ids, on])
+  calls.on('ended', missedNotices(t.db, mail, ORIGIN)); await t.admin("insert into contacts (tenant_id, name, phone) values ($1,'Pat Lee',$2) on conflict (tenant_id, phone) do update set name = 'Pat Lee'", [co.id, CALLER])
+  const made = async (status: string, who: { direct?: string; dept?: string }) => (await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, status, ended_at, direct_user_id, department_id) values ($1,'in',$2,$3,'bulkvs',$4,now(),$5,$6) returning id", [co.id, CALLER, LINE, status, who.direct ?? null, who.dept ?? null]))[0].id as string
+  const end = async (status: string, who: { direct?: string; dept?: string }, secs = 0) => { const id = await made(status, who); calls.emit('ended', co.id, id, status, secs); return id }
+  const settle = async (n: number) => { await until(() => mail.sent.length >= n); await wait(60); assert.equal(mail.sent.length, n, tos().join()) }
+  // A real department call that nobody takes: the member with the switch off gets nothing. The time is in the company's zone.
+  await t.admin('update users set mail_missed = (id = any($2)) where tenant_id = $1', [co.id, co.users]) // people other tests added to Sales stay quiet
+  await off(false, bobId); await t.admin("update tenants set tz = 'America/Chicago' where id = $1", [co.id])
+  online.clear(); const { uuid, done } = await ring(); await done; esl.drop(uuid); await until(async () => (await lastIn()).ended_at); const r = await lastIn(); assert.equal(r.status, 'missed')
+  await settle(1); assert.deepEqual(tos(), ['ann@example.com']); let m = mail.sent[0]
+  assert.match(m.subject, /Missed call/); assert.ok(m.text.includes(`${ORIGIN}/app.html#/history/${r.id}`) && m.text.includes('(305) 555-0123') && m.text.includes('(954) 555-0140') && m.text.includes('Sales') && /C[SD]T/.test(m.text) && m.text.includes('My settings'), m.text)
+  assert.equal(m.text.match(/https?:\/\//g)?.length, 1, 'one link per mail'); await t.admin("update tenants set tz = 'America/New_York' where id = $1", [co.id])
+  // The person a direct call was for, once, with the contact's name.
+  mail.sent.length = 0; await off(true, bobId); const d = await end('missed', { direct: bobId }); await settle(1); assert.deepEqual(tos(), ['bob@example.com']); assert.ok(mail.sent[0].text.includes('Pat Lee') && mail.sent[0].text.includes(`#/history/${d}`))
+  // A voicemail says how long it is and quotes the start of a finished transcript.
+  mail.sent.length = 0; const said = 'Hi, this is Pat about the quote. ' + 'x'.repeat(400), v = await made('voicemail', { direct: annId })
+  await t.admin("insert into recordings (call_id, tenant_id, kind, path) values ($1,$2,'voicemail','v.wav')", [v, co.id]); await t.admin("update transcripts set status = 'done', body = $2 where call_id = $1", [v, said])
+  calls.emit('ended', co.id, v, 'voicemail', 42); await settle(1); m = mail.sent[0]; assert.equal(m.to, 'ann@example.com'); assert.match(m.subject, /voicemail/i)
+  assert.ok(m.text.includes('42 seconds') && m.text.includes(said.slice(0, 300)) && !m.text.includes(said.slice(0, 301)) && m.text.includes(`#/history/${v}`), m.text)
+  // Answered and outgoing calls, and people who turned it off, get nothing.
+  mail.sent.length = 0; await end('answered', { direct: annId }); await end('answered', { dept: co.dept }); await off(false, annId, bobId); await end('missed', { dept: co.dept }); await end('voicemail', { direct: annId }, 30)
+  const out = (await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, status, ended_at, user_id) values ($1,'out',$2,$3,'bulkvs','no-answer',now(),$4) returning id", [co.id, CALLER, LINE, annId]))[0].id; await off(true, annId, bobId); calls.emit('ended', co.id, out, 'missed', 0)
+  await wait(150); assert.equal(mail.sent.length, 0)
+  // A hang-up within 5 seconds and a hand-over the customer left before it was done get nothing; a longer wait does.
+  const gone = async (secs: number, cause = 'NORMAL_CLEARING') => { const id = (await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, status, started_at, ended_at, hangup_cause, direct_user_id) values ($1,'in',$2,$3,'bulkvs','abandoned',now() - $4 * interval '1 second',now(),$5,$6) returning id", [co.id, CALLER, LINE, secs, cause, annId]))[0].id as string; calls.emit('ended', co.id, id, 'abandoned', 0); return id }
+  await gone(3); await gone(60, 'GONE_BEFORE_HANDOVER'); await wait(150); assert.equal(mail.sent.length, 0); const long = await gone(10); await settle(1); assert.ok(mail.sent[0].text.includes(`#/history/${long}`)); mail.sent.length = 0
+  // The switch in My settings.
+  const app = web(), ann = await client(app, 'ann@example.com'); assert.equal((await ann.get('/api/me/line')).json().mailMissed, true); assert.equal((await ann.patch('/api/me/line', { mailMissed: false })).json().mailMissed, false)
+  assert.deepEqual((await t.admin('select mail_missed from users where id = any($1) order by email', [co.users])).map(x => x.mail_missed), [false, true]); await ann.patch('/api/me/line', { mailMissed: true }); await app.close()
+  // 21 missed calls in an hour: 20 mails and one line in the log.
+  calls.removeAllListeners('ended'); const capped = new MemoryMailer(), logged: string[] = [], warn = console.warn; calls.on('ended', missedNotices(t.db, capped, ORIGIN)); console.warn = (...a: unknown[]) => { logged.push(a.join(' ')) }
+  try { for (let i = 0; i < 21; i++) await end('missed', { direct: annId }); await until(() => capped.sent.length >= 20); await wait(150) } finally { console.warn = warn }
+  assert.equal(capped.sent.length, 20); assert.equal(logged.filter(l => l.includes('notices')).length, 1, logged.join('\n')); await t.admin('update users set mail_missed = true')
 })
 test('admin: removing a person locks them out at once, the last admin stays', async () => {
   const app = web(), ann = await client(app, 'ann@example.com'), cyId = (await t.admin("select id from users where email = 'cy@example.com'"))[0].id, cy = await client(app, 'cy@example.com')
@@ -510,6 +590,9 @@ test('third person: all together, then the colleague keeps the customer', async 
 test('third person: straight hand-over, and nobody stays on the line when the customer or the agent disappears', async () => {
   const [a, b] = co.users; let x = await talking(); await calls.consult(a, x.id, { userId: b }); let leg = await bobLeg(); await until(() => cur()!.third?.state === 'talking'); await calls.consultHandOver(a, x.id); assert.deepEqual(bridges().at(-1), [x.cust, leg]); esl.drop(leg); await until(() => !esl.up.size); await until(() => !calls.busy(b))
   for (const who of ['cust', 'agent'] as const) for (const when of ['ringing', 'talking', 'together']) { x = await talking(); await calls.consult(a, x.id, { userId: b }); if (when !== 'ringing') { leg = await bobLeg(); await until(() => cur()!.third?.state === 'talking'); if (when === 'together') await calls.consultJoin(a, x.id) } esl.drop(x[who]); await until(() => !esl.up.size && !esl.pending.size, `${who} ${when}`); assert.ok(!calls.busy(a) && !calls.busy(b)); await until(async () => (await row(x.id)).ended_at) }
+  // The customer hangs up while the hand-over is under way: the colleague's part is marked, so no missed-call mail goes out.
+  x = await talking(); await calls.consult(a, x.id, { userId: b }); leg = await bobLeg(); await until(() => cur()!.third?.state === 'talking'); const h = calls.consultHandOver(a, x.id); esl.drop(x.cust); await h; await until(() => !esl.up.size && !calls.busy(b))
+  const part = (await t.admin('select status, hangup_cause from calls where transferred_from = $1', [x.id]))[0]; assert.deepEqual([part.status, part.hangup_cause], ['abandoned', 'GONE_BEFORE_HANDOVER'])
 })
 test('third person from outside: hears the recording notice first, costs are counted, limits apply, cannot be given the customer', async () => {
   const a = co.users[0], x = await talking(), no = (phone: string, code: string) => assert.rejects(calls.consult(a, x.id, { phone }), refused(code)); await no('911', 'emergency'); await no('12', 'number'); await no('+14165550123', 'destination'); await no(CUSTOMER, 'target'); await t.admin('insert into dnc_entries (tenant_id, phone, reason) values ($1,$2,$3)', [co.id, '+13055550161', 'x']); await no('3055550161', 'dnc'); await t.admin('update tenants set max_spend_per_day = 0'); await no('3055550162', 'spend'); await t.admin('update tenants set max_spend_per_day = 10'); assert.equal(cur()!.third, undefined)
@@ -669,9 +752,11 @@ test('billable minutes: the rule of the usage screen, unanswered calls are free,
   await t.admin('update tenants set period_start = null, period_end = null'); await t.admin('delete from recordings where call_id = $1', [a]); await t.admin('delete from calls where started_at < \'2025-04-01\''); await role('ann', 'agent'); await app.close()
 })
 test('people from a list: good lines get a link each, bad ones a reason', async () => {
-  const app = web(); await role('ann', 'admin'); const ann = await client(app, 'ann@example.com'), p = (name: string, email: string, r = '', department = '') => ({ name, email, role: r, department })
+  const sent: string[] = []; let busy = 0, most = 0; const mail = { async send(to: string) { most = Math.max(most, ++busy); await wait(20); busy--; sent.push(to) } }
+  const app = build(t.db, calls, new SipLogins('phone.test'), { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k'), mail }); await role('ann', 'admin'); const ann = await client(app, 'ann@example.com'), p = (name: string, email: string, r = '', department = '') => ({ name, email, role: r, department })
   const out = (await ann.post('/api/admin/people/import', { people: [p('Dana', 'dana@list.test', 'Supervisor', 'sales'), p('Evan', 'evan@list.test'), p('Again', 'DANA@list.test'), p('Eve', 'eve@example.com'), p('X', 'nope'), p('Y', 'y@list.test', 'boss'), p('Z', 'z@list.test', '', 'Moon'), p('', 'q@list.test')] })).json().people
   assert.deepEqual(out.map((x: any) => !!x.invite), [true, true, false, false, false, false, false, false]); assert.match(out[3].error, /already in use/); assert.match(out[6].error, /Moon/); const d = (await t.admin("select u.role, count(m.*)::int n from users u left join department_members m on m.user_id = u.id where u.email = 'dana@list.test' group by 1"))[0]; assert.deepEqual([d.role, d.n], ['supervisor', 1])
+  await until(() => sent.length === 2); assert.deepEqual([sent, most], [['dana@list.test', 'evan@list.test'], 1], 'one mail after another')
   assert.equal((await app.inject({ method: 'POST', url: '/api/invite/accept', headers: { origin: ORIGIN }, payload: { token: out[1].invite, password: 'a long enough password' } })).statusCode, 200); await t.admin("delete from users where email like '%@list.test'"); await role('ann', 'agent'); await app.close()
 })
 test('service operator: only with the second step, sees figures of all companies, sets ceilings, pauses without losing callers', async () => {
@@ -1321,4 +1406,39 @@ test('fake Stripe of the stand: the real adapter makes a plan, a sign-up pays on
     await t.admin('delete from signups'); await t.admin('update tenants set plan_id = null, pending_plan_id = null'); await t.admin('delete from plans'); await t.admin('delete from user_totp'); await t.admin('update users set operator = false')
     await app.close(); fake.closeAllConnections(); fake.close()
   }
+})
+test('mail reports: due at the local hour (winter and summer), once, weekly on its weekday, active recipients of the company only, admins only', async () => {
+  const mail = new MemoryMailer(), app = build(t.db, calls, new SipLogins('phone.test'), { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k'), mail })
+  await role('ann', 'admin'); await role('bob', 'agent'); await role('eve', 'admin'); const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com')
+  const at = (s: string) => new Date(s), run = (s: string) => sendReports(t.db, mail, ORIGIN, at(s)), clean = () => t.admin('delete from report_schedules')
+  const mine: string[] = [], call = async (user: string, started: string, secs: number, cost: number) => mine.push((await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, status, user_id, started_at, answered_at, ended_at, cost_estimate) values ($1,'out',$2,$3,'bulkvs','answered',$4,$5::timestamptz,$5::timestamptz,$5::timestamptz + make_interval(secs => $6),$7) returning id", [co.id, CUSTOMER, LINE, user, started, secs, cost]))[0].id)
+  await clean()
+  try {
+    assert.equal((await bob.post('/api/admin/report-schedules', { kind: 'team', every: 'day', hour: 8, recipients: [co.users[0]] })).statusCode, 403); assert.equal((await bob.get('/api/admin/report-schedules')).statusCode, 403); assert.equal((await bob.del('/api/admin/report-schedules/' + randomUUID())).statusCode, 403)
+    const bad = (b: object) => ann.post('/api/admin/report-schedules', b).then(r => r.statusCode), ok = { kind: 'team', every: 'day', hour: 8, recipients: [co.users[0], co.users[1]] }
+    assert.equal(await bad({ ...ok, recipients: [other.users[0]] }), 400, 'a person of another company'); assert.equal(await bad({ ...ok, recipients: [randomUUID()] }), 400); assert.equal(await bad({ ...ok, every: 'week' }), 400, 'weekly needs a weekday'); assert.equal(await bad({ ...ok, weekday: 2 }), 400, 'daily has none')
+    for (const x of [{ hour: 24 }, { kind: 'x' }, { recipients: [] }, { weekday: 8, every: 'week' }]) assert.equal(await bad({ ...ok, ...x }), 400, JSON.stringify(x))
+    assert.equal(await bad(ok), 400, 'an agent cannot get the team report'); await t.admin("update users set role = 'supervisor', team_only = true where id = $1", [co.users[1]]); assert.equal(await bad(ok), 400, 'a supervisor of their own departments only')
+    await t.admin('update users set team_only = false where id = $1', [co.users[1]]); assert.equal(await bad({ ...ok, kind: 'usage' }), 400, 'usage is for admins only')
+    const daily = (await ann.post('/api/admin/report-schedules', ok)).json(), weekly = (await ann.post('/api/admin/report-schedules', { kind: 'usage', every: 'week', weekday: 3, hour: 8, recipients: [co.users[0]] })).json()
+    assert.deepEqual((await ann.get('/api/admin/report-schedules')).json().schedules.map((s: any) => s.id), [daily.id, weekly.id])
+    // Monday 11 January 2027 in New York: 5 minutes by Ann at $0.12; Tuesday 5 January: 3 minutes by Ann at $0.50 for the weekly usage.
+    await call(co.users[0], '2027-01-11T15:00:00Z', 300, 0.12); await call(co.users[0], '2027-01-05T15:00:00Z', 180, 0.5)
+    assert.equal(await run('2027-01-12T12:00:00Z'), 0, '7 AM in New York'); assert.equal(mail.sent.length, 0)
+    assert.equal(await run('2027-01-12T13:00:00Z'), 2, '8 AM in winter is 13:00 UTC'); const first = mail.sent.slice(); assert.deepEqual(first.map(m => m.to).sort(), ['ann@example.com', 'bob@example.com']); first.sort((a, b) => a.to < b.to ? -1 : 1)
+    assert.ok(first[0].text.includes(`${ORIGIN}/app.html#/report`) && first[0].text.includes('Mon, Jan 11, 2027') && first[0].subject.includes('Switchyard') && first[0].text.includes('under Admin, then Reports by mail'), first[0].text)
+    assert.match(first[0].text, /ann\s+0\s+1\s+1\s+5\s+0\s+0/, 'the row of the person'); assert.equal(first[0].text.split(ORIGIN).length, 2, 'one link')
+    assert.equal(await run('2027-01-12T13:30:00Z'), 0, 'the same hour again'); assert.equal((await Promise.all([run('2027-01-13T13:00:00Z'), run('2027-01-13T13:05:00Z')])).reduce((a, b) => a + b, 0), 3, 'two runs at once: the daily mail twice and the weekly once')
+    const usage = mail.sent.find(m => m.subject.includes('weekly usage report'))!; assert.equal(mail.sent.length, 5); assert.deepEqual([usage.to, mail.sent.filter(m => m.subject.includes('weekly')).length], ['ann@example.com', 1])
+    assert.ok(usage.text.includes('Mon, Jan 4, 2027 to Sun, Jan 10, 2027') && usage.text.includes(`${ORIGIN}/app.html#/admin/usage`) && usage.text.includes('Estimated cost: $0.50') && /Outgoing\s+1\s+3/.test(usage.text), usage.text)
+    assert.equal(await run('2027-01-14T13:00:00Z'), 2, 'Thursday: only the daily report'); assert.equal(await run('2027-01-20T13:00:00Z'), 3, 'next Wednesday: both'); assert.equal(await run('2027-01-20T14:00:00Z'), 0)
+    assert.equal(await run('2027-07-13T11:00:00Z'), 0, '7 AM in summer'); mail.sent.length = 0
+    assert.equal(await run('2027-07-13T13:00:00Z'), 2, 'the 8 AM run was missed: sent at 9 AM'); assert.equal(await run('2027-07-13T12:00:00Z'), 0, 'and not again'); assert.equal(await run('2027-07-13T20:00:00Z'), 0)
+    await t.admin('update users set active = false where id = $1', [co.users[1]]); mail.sent.length = 0
+    assert.equal(await run('2027-07-14T11:59:00Z'), 0, '7:59 AM'); assert.equal(await run('2027-07-14T12:00:00Z'), 2, 'Wednesday: the daily and the weekly mail, both to Ann'); assert.deepEqual(mail.sent.map(m => m.to), ['ann@example.com', 'ann@example.com'], 'the deactivated person is skipped'); mail.sent.length = 0
+    assert.equal((await ann.post('/api/admin/report-schedules', { ...ok, recipients: [co.users[1]] })).statusCode, 400, 'a deactivated person cannot be chosen'); await t.admin('update users set active = true where id = $1', [co.users[1]])
+    await t.admin("update users set role = 'agent' where id = $1", [co.users[1]]); assert.equal(await run('2027-07-15T12:00:00Z'), 1, 'demoted since: skipped'); assert.deepEqual(mail.sent.map(m => m.to), ['ann@example.com']); await role('bob', 'supervisor'); mail.send = async () => { throw new Error('smtp down') }; assert.equal(await run('2027-07-16T12:00:00Z'), 0, 'a failing mail is logged and changes nothing else'); mail.send = MemoryMailer.prototype.send
+    assert.equal((await ann.del('/api/admin/report-schedules/' + daily.id)).statusCode, 200); assert.equal((await ann.del('/api/admin/report-schedules/' + daily.id)).statusCode, 404); assert.equal((await t.admin("select count(*)::int n from audit_log where action in ('report_added','report_deleted')"))[0].n, 3)
+    await clean(); for (let i = 0; i < 10; i++) assert.equal(await bad({ ...ok, hour: i }), 200); assert.equal(await bad({ ...ok, hour: 11 }), 409, 'at most ten')
+  } finally { await clean(); await t.admin('delete from calls where id = any($1)', [mine]); await t.admin("delete from audit_log where action in ('report_added','report_deleted')"); await t.admin('update users set active = true'); await app.close() }
 })
