@@ -219,8 +219,8 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   const drop = (id: string) => { streams.get(id)?.forEach(r => r.raw.end()) }
   const mail = cfg.mail ?? mailer('log', '')
   const kick = (id: string) => { logins.revoke(sipUser(id)); drop(id) }
-  /** A paused or closed company: everyone's phone and screens go. */
-  const stopCompany = (t: string) => { for (const [id, u] of who) if (u.tenantId === t) kick(id) }
+  /** A paused or closed company: everyone's phone and screens go, and so does live text on its calls. */
+  const stopCompany = (t: string) => { for (const [id, u] of who) if (u.tenantId === t) kick(id); void calls.stopLiveText(t).catch(e => console.error('live text:', e.message)) }
   adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick }, mail, cfg.origin); resetRoutes(app, db, mail, cfg.origin, kick)
   usageRoutes(app, db); reportRoutes(app, db); qualityRoutes(app, db, (t, id) => calls.resend(t, id)); reportScheduleRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, mail, cfg.origin, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: stopCompany, carrier: cfg.carrier ?? null })
   e911Routes(app, db, reload, cfg.carrier ?? null); termsRoutes(app, db, reload); publicDocumentRoutes(app, db)

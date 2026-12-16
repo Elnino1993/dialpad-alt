@@ -2583,6 +2583,20 @@ test('live text: a recording pause while the stream is still starting holds: not
   await calls.pauseRecording(co.users[0], x.id, false); assert.equal(esl.streams.get(x.cust)!.paused, false); ws.send(speech); await until(() => got.length === 1)
   await calls.hangup(co.users[0], x.id); await closeAll(); await live.close()
 })
+test('live text: a recording pause while the company switch is still being read starts the stream paused, and it resumes with the recording; without the module the call goes on', async () => {
+  const { live, got } = await liveOn(); let open!: () => void; const gate = new Promise<void>(r => { open = r }); live.liveFor = async id => { await gate; return id === co.id }
+  const x = await talking(), speech = stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(0)).subarray(44); await calls.pauseRecording(co.users[0], x.id, true); open()
+  await until(() => esl.streams.get(x.cust)?.paused, 'started, then paused'); assert.equal(live.count(), 1)
+  const ws = (await fakeAudioSender(esl.streams.get(x.cust)!.url))!; ws.send(speech); await wait(100); assert.equal(got.length, 0, 'nothing heard while paused')
+  await calls.pauseRecording(co.users[0], x.id, false); assert.equal(esl.streams.get(x.cust)!.paused, false); ws.send(speech); await until(() => got.length === 1)
+  await calls.hangup(co.users[0], x.id); await closeAll()
+  // FreeSWITCH without mod_audio_stream: the start is refused, the slot is freed, and the call is not touched.
+  esl.noStream = true; try {
+    const y = await talking(); await until(() => esl.sent.some(c => c.startsWith(`uuid_audio_stream ${y.cust} start `))); await wait(30)
+    assert.equal(live.count(), 0); assert.equal(calls.current(co.users[0])?.state, 'active'); await calls.pauseRecording(co.users[0], y.id, true); await calls.pauseRecording(co.users[0], y.id, false); await calls.hangup(co.users[0], y.id); await closeAll()
+  } finally { esl.noStream = false }
+  await live.close()
+})
 test('live text: after a transfer the new part streams again with a new address, and the old one is refused', async () => {
   const { live, got } = await liveOn(), x = await talking(); await until(() => esl.streams.has(x.cust)); const first = esl.streams.get(x.cust)!.url
   await calls.transfer(co.users[0], x.id, { userId: co.users[1] }); assert.ok(esl.sent.includes(`uuid_audio_stream ${x.cust} stop`)); assert.equal(live.count(), 0)
@@ -2599,9 +2613,9 @@ const said = () => stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(
 /** The speech engine, the queue and the audio server wired to the calls, closed after the test even when it fails. */
 const liveText = async (ctx: { after: (fn: () => unknown) => void }, o: Partial<{ workers: number; maxWaitMs: number }> = {}, answer?: (a: { fields: Record<string, string> }) => string) => {
   const e = await fakeEngine(answer), h = new Hearing(whisperServer(e.url), { workers: 2, ...o, up: () => engineUp(e.url) }), live = new LiveAudio({ on: true, port: 0, max: 8 })
-  wireLive(t.db, calls, live, h); await live.listen(); calls.setLiveAudio(live)
+  const { hints } = wireLive(t.db, calls, live, h); await live.listen(); calls.setLiveAudio(live)
   ctx.after(async () => { h.close(); await live.close(); await e.close() })
-  return { e, h, live }
+  return { e, h, live, hints }
 }
 /** People who are on the screens of the app, each reading their own event stream. */
 const watchers = async (ctx: { after: (fn: () => unknown) => void }, names: string[], h: Hearing) => {
@@ -2646,6 +2660,13 @@ test('live text: when the speech engine is down the call shows "paused", and liv
   e.down = false; e.slow = 1000; h.add(id, phrase()); await wait(600); assert.equal(out.length, 1, 'a hanging engine without a health check counts as down, but it was already paused'); e.slow = 0
   h.add(id, phrase()); await until(() => out.length === 3); assert.deepEqual(out.slice(1).map(x => x.kind), ['resumed', 'line']); assert.equal(await engineUp(e.url), true)
   e.slow = 200; h.add(id, phrase()); await until(() => e.asked.length === 3); h.forget(id); await wait(300); assert.equal(out.length, 3, 'the call ended meanwhile')
+})
+test('live text: an engine failure or timeout for a call that ended meanwhile pauses nothing and counts nothing as dropped', async ctx => {
+  for (const name of ['TimeoutError', 'Error']) {
+    let fail: ((e: Error) => void) | undefined; const h = new Hearing(() => new Promise<string>((_, no) => { fail = no }), { workers: 1, up: async () => true }), out = events(h), id = randomUUID(); ctx.after(() => h.close())
+    h.add(id, phrase()); await until(() => !!fail); h.forget(id); const e = new Error('no answer'); e.name = name; fail!(e); await wait(30)
+    assert.deepEqual(out, [], name); assert.equal(h.status().dropped, 0, name); assert.equal(h.pausedOf(id), null, name)
+  }
 })
 test('live text: the company switch is off by default, only admins change it; off means no stream, and switching off ends running streams at once', async ctx => {
   const { live } = await liveText(ctx), app = web(); ctx.after(async () => { await role('ann', 'agent'); await t.admin('update tenants set live_text = false'); await app.close() })
@@ -2699,6 +2720,31 @@ test('live text: after a transfer the new agent gets the lines and the old one n
   const asked = e.asked.length + 1; e.slow = 400; ws.send(said()); ws.send(said()); await until(() => h.status().queue === 1 && e.asked.length === asked, 'one phrase with the engine, one waiting')
   await calls.hangup(co.users[1], part); await closeAll(); assert.equal(h.status().queue, 0, 'dropped when the call ended'); await wait(500)
   assert.equal(e.asked.length, asked, 'never sent to the engine'); assert.equal(s.bob.of('live').length, 1, 'and the answer still on its way is not shown'); assert.equal(h.status().dropped, 0, 'not counted as the server falling behind')
+})
+test('live text: closing the company, parking, handing over and leaving a voicemail each free the stream, the recent lines and the hint state', async ctx => {
+  const { h, live, hints } = await liveText(ctx, {}, () => 'Hello there.'); ctx.after(() => t.admin('update tenants set live_text = false')); await t.admin('update tenants set live_text = true where id = $1', [co.id])
+  const [a, b] = co.users, shown = (id: string) => (hints as unknown as { shown: Map<string, unknown> }).shown.has(id)
+  const ways: [string, (id: string) => Promise<unknown>, number][] = [
+    ['company closed', () => calls.endCompany(co.id), 0],
+    ['parked', id => calls.parkCall(a, id), 0],
+    ['handed over', async id => { await calls.consult(a, id, { userId: b }); await bobLeg(); await until(() => cur()?.third?.state === 'talking'); await calls.consultHandOver(a, id) }, 1], // the colleague's part is a new call with its own stream
+    ['voicemail drop', id => calls.dropVoicemail(a, id), 0],
+  ]
+  for (const [how, act, after] of ways) {
+    const x = await talking(); await until(() => esl.streams.has(x.cust), how)
+    const ws = (await fakeAudioSender(esl.streams.get(x.cust)!.url, stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(0))))!
+    await until(() => h.recent(x.id).length === 1 && shown(x.id), how + ': a line heard')
+    await act(x.id); await until(() => live.count() === after && !h.recent(x.id).length && !shown(x.id), how + ': freed')
+    ws.terminate(); await closeAll()
+  }
+})
+test('live text: pausing a company stops its live text at once, and its calls go on', async ctx => {
+  const live = new LiveAudio({ on: true, port: 0, max: 8 }); live.liveFor = async () => true; await live.listen(); calls.setLiveAudio(live)
+  const app = web(); ctx.after(async () => { await t.admin('delete from user_totp'); await t.admin('update users set operator_role = null'); await role('ann', 'agent'); await app.close(); await live.close() })
+  await role('ann', 'admin'); await t.admin("update users set operator_role = 'owner' where id = $1", [co.users[0]]); const ann = await client(app, 'ann@example.com'); await t.admin("insert into user_totp (user_id, secret, confirmed) values ($1,'x',true)", [co.users[0]]) // as if the second step was taken at sign-in
+  const eve = { id: other.users[0], tenantId: other.id }, d = await calls.dial(eve, CUSTOMER, why); await esl.answer('browser/' + sipUser(eve.id)); const cust = await esl.answer('gateway'); await until(() => esl.streams.has(cust), 'streams')
+  assert.equal((await ann.post(`/api/owner/companies/${other.id}/pause`, { paused: true })).statusCode, 200); await until(() => !esl.streams.has(cust), 'stopped'); assert.equal(live.count(), 0); assert.equal(calls.current(eve.id)?.state, 'active', 'the call goes on')
+  assert.equal((await ann.post(`/api/owner/companies/${other.id}/pause`, { paused: false })).statusCode, 200); await calls.hangup(eve.id, d.id); await closeAll()
 })
 test('live text: the watcher reports a speech engine that is down or behind, and calls refused for lack of room', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'sy-w-')), env = { statusUrl: 'x', dataDir: dir, backupFile: path.join(dir, 'b.json'), stateFile: '', host: 'h' }, ask = async (s: object) => (await checks(env, (async () => new Response(JSON.stringify(s))) as typeof fetch)).find(c => c.name === 'Live text')

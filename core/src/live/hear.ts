@@ -98,6 +98,7 @@ export class Hearing extends EventEmitter {
     try { raw = await this.engine(wav16(j.p.pcm), j.vocabulary, AbortSignal.timeout(this.timeout)) } catch (e) {
       // A timeout from an engine that still answers its health check means it is behind, not down.
       const slow = (e as Error).name === 'TimeoutError' && await this.up().catch(() => false)
+      if (!this.known.has(j.callId)) return // the call ended meanwhile: nothing to pause, and nothing dropped
       return slow ? this.drop(j.callId) : this.pause(j.callId, 'engine')
     }
     if (!this.known.has(j.callId)) return
@@ -121,4 +122,5 @@ export function wireLive(db: Db, calls: Calls, live: Pick<LiveAudio, 'liveFor' |
   hearing.on('line', (l: LiveLine) => { calls.emit('live', l.callId, 'live', l); void hints.heard(l).catch(e => console.error('hints:', e.message)) })
   hearing.on('paused', (s: { callId: string; reason: PauseReason }) => calls.emit('live', s.callId, 'live-paused', s))
   hearing.on('resumed', (s: { callId: string }) => calls.emit('live', s.callId, 'live-resumed', s))
+  return { hints }
 }
