@@ -114,6 +114,8 @@ chmod a+r /opt/switchyard/sounds/*.wav
 
 TEXT=switchyard-transcribe
 if [ "${WHISPER_MODEL:-small}" = none ]; then TEXT=; else say "Speech to text, a few minutes the first time"; bash "$REPO/deploy/whisper.sh" "${WHISPER_MODEL:-small}"; fi
+# Live text uses the same model through whisper-server, only where the server allows it.
+LIVE=; if [ "${LIVE_TEXT:-}" = 1 ]; then [ -n "$TEXT" ] || die "LIVE_TEXT=1 needs speech to text: set WHISPER_MODEL to small or turbo."; LIVE=switchyard-whisper; fi
 
 say "Database"
 systemctl enable --now postgresql
@@ -195,8 +197,9 @@ systemctl enable nftables; nft -f /etc/nftables.conf
 say "Starting"
 systemctl daemon-reload
 [ -n "$TEXT" ] || systemctl disable --now switchyard-transcribe 2>/dev/null || true
-systemctl enable freeswitch switchyard $TEXT switchyard-insight switchyard-outbox coturn caddy
-systemctl restart freeswitch; sleep 4; systemctl restart switchyard $TEXT switchyard-insight switchyard-outbox coturn caddy; sleep 3
+[ -n "$LIVE" ] || systemctl disable --now switchyard-whisper 2>/dev/null || true
+systemctl enable freeswitch switchyard $TEXT $LIVE switchyard-insight switchyard-outbox coturn caddy
+systemctl restart freeswitch; sleep 4; systemctl restart $LIVE switchyard $TEXT switchyard-insight switchyard-outbox coturn caddy; sleep 3
 /opt/switchyard/bin/backup.sh run; [ ! -f /var/lib/switchyard/backup.json ] || /opt/switchyard/bin/backup.sh verify
 systemctl enable --now switchyard-phone-cert.timer switchyard-ban.path
 systemctl enable --now switchyard-watch.timer switchyard-backup.timer switchyard-verify.timer

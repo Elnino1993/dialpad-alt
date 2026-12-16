@@ -105,6 +105,8 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   // Whoever parks a call is not finished with a customer, so there is nothing to write down yet.
   calls.on('call', (id: string, c: CallView) => { if (c.state === 'ended' && c.mine && c.status !== 'parked' && streams.get(id)?.size) { const ms = pause.get(who.get(id)?.tenantId ?? '') ?? 180_000; wrap.set(id, Date.now() + ms); setTimeout(() => showPresence(who.get(id)), ms + 50).unref() } write(id, 'call', c); showPresence(who.get(id)) })
   calls.on('monitor', (id: string, m: MonitorView | null) => { write(id, 'monitor', m); showPresence(who.get(id)) })
+  // Live text: only the agent of the call and the supervisors listening to it, never the whole company.
+  calls.on('live', (callId: string, event: string, data: unknown) => { for (const id of calls.audience(callId)) write(id, event, data) })
   calls.on('saved', (tenantId: string, callId: string) => void db.tenant(tenantId, q => callPatch(q, callId)).then(p => send(tenantId, p)).catch(e => console.error('call update:', e.message)))
   app.register(cookie)
   app.setErrorHandler((e: Error & { statusCode?: number; validation?: unknown }, _req, reply) => {

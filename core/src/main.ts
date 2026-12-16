@@ -19,6 +19,7 @@ import { purgeClosed } from './leaving.ts'
 import { Vault } from './totp.ts'
 import { DEFAULT_TEXT, speaker } from './voice.ts'
 import { LiveAudio, liveConfig } from './live/audio.ts'
+import { engineUp, Hearing, whisperServer, wireLive } from './live/hear.ts'
 
 const env = (k: string): string => { const v = process.env[k]; if (!v) { console.error(`Missing ${k} in the environment`); process.exit(1) } return v }
 const domain = env('DOMAIN'), recordingsDir = env('RECORDINGS_DIR')
@@ -26,8 +27,10 @@ const db = connect(env('DATABASE_URL')), esl = new EslClient('127.0.0.1', 8021, 
 const speak = withSounds(db, env('VOICES_DIR'), speaker(env('VOICES_DIR')))
 for (const text of Object.values(DEFAULT_TEXT)) await speak(text) // ready before the first call, and proof that speech works
 const calls = new Calls(db, esl, { sipDomain: domain, soundsDir: env('SOUNDS_DIR'), recordingsDir, maxCallSeconds: 7200, speak })
-// Live text: the audio comes in here. Nothing is streamed until the company switch and the speech engine are wired to it.
-const live = new LiveAudio((() => { try { return liveConfig() } catch (e) { console.error((e as Error).message); process.exit(1) } })()); if (live.enabled) await live.listen(); calls.setLiveAudio(live)
+// Live text: the audio comes in here, phrases go to whisper-server on this machine, lines to the agent and listening supervisors.
+const liveCfg = (() => { try { return liveConfig() } catch (e) { console.error((e as Error).message); process.exit(1) } })(), engine = `http://127.0.0.1:${liveCfg.enginePort}`
+const live = new LiveAudio(liveCfg), hearing = new Hearing(whisperServer(engine), { workers: liveCfg.workers }); wireLive(db, calls, live, hearing); if (live.enabled) await live.listen(); calls.setLiveAudio(live)
+const status = async () => { const s = await calls.status(); return live.enabled ? { ...s, live: { streams: live.count(), ...hearing.status(), engine: await engineUp(engine) } } : s }
 const stale = (await db.system('select close_stale_calls() n'))[0].n
 if (stale) console.log(`${stale} unfinished calls closed after a restart`)
 const vault = new Vault(env('APP_SECRET'))
@@ -41,7 +44,7 @@ const capture = new Capture(db, esl, { log: process.env.FS_LOG || undefined })
 calls.on('leg closed', (leg, e) => void capture.closed(leg, e))
 const web = build(db, calls, logins, { capture, origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, carrier: carrierFromEnv(), mail, operatorMail: process.env.OPERATOR_MAIL || undefined })
 calls.on('ended', missedNotices(db, mail, 'https://' + domain))
-const dir = buildDirectory(logins, env('DIRECTORY_SECRET'), () => calls.status(), (tenantId, callId) => calls.emit('saved', tenantId, callId), (tenantId, contactId) => calls.emit('contact', tenantId, contactId), (user, asked) => deskDirectory(db, vault, domain, user, asked))
+const dir = buildDirectory(logins, env('DIRECTORY_SECRET'), status, (tenantId, callId) => calls.emit('saved', tenantId, callId), (tenantId, contactId) => calls.emit('contact', tenantId, contactId), (user, asked) => deskDirectory(db, vault, domain, user, asked))
 const inbound = inboundServer(c => void calls.incoming(c).catch(e => console.error('incoming call:', e.message)))
 await dir.listen({ host: '127.0.0.1', port: 8081 })
 await web.listen({ host: '127.0.0.1', port: 8080 })
@@ -66,7 +69,7 @@ setInterval(late, 60_000).unref()
 const stop = () => {
   inbound.close(); esl.stop()
   setTimeout(() => process.exit(0), 4000).unref()
-  void Promise.allSettled([web.close(), dir.close(), live.close(), db.close()]).then(() => process.exit(0))
+  hearing.close(); void Promise.allSettled([web.close(), dir.close(), live.close(), db.close()]).then(() => process.exit(0))
 }
 process.on('SIGTERM', stop)
 process.on('SIGINT', stop)

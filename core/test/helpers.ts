@@ -1,4 +1,6 @@
 import { EventEmitter } from 'node:events'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { WebSocket } from 'ws'
 import { readdir, readFile } from 'node:fs/promises'
 import { PGlite } from '@electric-sql/pglite'
@@ -164,3 +166,33 @@ export async function fakeAudioSender(url: string, file?: Buffer, frame = 1280) 
   return ws
 }
 export const closed = (ws: WebSocket) => ws.readyState === WebSocket.CLOSED ? Promise.resolve() : new Promise<void>(r => ws.once('close', () => r()))
+
+export interface EngineAsk { wav: Buffer; fields: Record<string, string> }
+/**
+ * Stands in for whisper.cpp's whisper-server: answers POST /inference (multipart, field "file") with {"text": ...} and GET /health.
+ * answer() decides the text; down: the connection is cut, as when the program is not running; slow: each answer waits this long.
+ */
+export async function fakeEngine(answer: (a: EngineAsk) => string = () => 'Hello there.') {
+  const e = { url: '', asked: [] as EngineAsk[], down: false, slow: 0, answer, close: () => new Promise<void>(r => { srv.close(() => r()); srv.closeAllConnections() }) }
+  const srv = createServer(async (req, res) => {
+    if (e.down) return void req.socket.destroy()
+    if (req.method === 'GET' && req.url === '/health') return void res.writeHead(200, { 'content-type': 'application/json' }).end('{"status":"ok"}')
+    if (req.method !== 'POST' || req.url !== '/inference') return void res.writeHead(404).end()
+    const chunks: Buffer[] = []; for await (const c of req) chunks.push(c as Buffer)
+    const form = await new Request('http://engine/inference', { method: 'POST', headers: { 'content-type': req.headers['content-type'] ?? '' }, body: Buffer.concat(chunks) }).formData()
+    const file = form.get('file'); if (!(file instanceof Blob)) return void res.writeHead(400).end('{"error":"no \'file\' field in the request"}')
+    const a: EngineAsk = { wav: Buffer.from(await file.arrayBuffer()), fields: Object.fromEntries([...form.entries()].filter(([k]) => k !== 'file').map(([k, v]) => [k, String(v)])) }; e.asked.push(a)
+    if (e.slow) await wait(e.slow)
+    if (e.down) return void req.socket.destroy()
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ text: e.answer(a) }))
+  })
+  await new Promise<void>(r => srv.listen(0, '127.0.0.1', r)); e.url = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`
+  return e
+}
+/** Reads the app's event stream (/api/events) as a signed-in person: every event with its data. */
+export async function eventStream(base: string, cookie: string) {
+  const got: { event: string; data: any }[] = [], ac = new AbortController()
+  const r = await fetch(base + '/api/events', { headers: { cookie }, signal: ac.signal }); if (!r.ok) throw new Error('events: ' + r.status)
+  void (async () => { let buf = ''; try { for await (const c of r.body!) { buf += Buffer.from(c).toString(); let i; while ((i = buf.indexOf('\n\n')) >= 0) { const m = buf.slice(0, i); buf = buf.slice(i + 2); const ev = /^event: (.+)$/m.exec(m)?.[1], data = /^data: (.*)$/m.exec(m)?.[1]; if (ev) got.push({ event: ev, data: data ? JSON.parse(data) : null }) } } } catch {} })()
+  return { got, of: (event: string) => got.filter(x => x.event === event).map(x => x.data), close: () => ac.abort() }
+}

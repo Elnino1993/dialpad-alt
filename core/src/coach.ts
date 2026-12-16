@@ -48,13 +48,13 @@ export function coachRoutes(app: FastifyInstance, db: Db, hooks: { reload(tenant
   app.post<{ Params: { id: string } }>('/api/calls/:id/review/seen', { schema: { params: idParams } }, async req => { const u = me(req); await db.tenant(u.tenantId, q => q('update reviews r set seen_at = now() from calls c where c.id = r.call_id and r.call_id = $1 and c.user_id = $2 and r.seen_at is null', [req.params.id, u.id])); return { ok: true } })
 
   const admins = 'Only admins can change company settings.'
-  app.get('/api/admin/ai', async (req, reply) => me(req).role !== 'admin' ? no(reply, admins) : db.tenant(me(req).tenantId, async q => ({ ...(await q(`select ai_enabled enabled, ai_max_per_day::float "maxPerDay", ai_ceiling::float ceiling, (select coalesce(sum(cost), 0)::float from insights where claimed_at > now() - interval '24 hours') "spentToday", (select coalesce(sum(cost), 0)::float from insights where claimed_at > now() - interval '30 days') "spentMonth",
-    (select count(*)::int from insights where status = 'done' and claimed_at > now() - interval '30 days') "doneMonth", (select count(*)::int from insights where status in ('waiting','running')) waiting, (select count(*)::int from insights where status = 'failed') failed from tenants`))[0], connected: !!process.env.ANTHROPIC_API_KEY })))
-  app.patch<{ Body: { enabled?: boolean; maxPerDay?: number } }>('/api/admin/ai', { schema: { body: body([], { enabled: bool, maxPerDay: { type: 'number', minimum: 0, maximum: 10000 } }, 1) } }, async (req, reply) => {
+  app.get('/api/admin/ai', async (req, reply) => me(req).role !== 'admin' ? no(reply, admins) : db.tenant(me(req).tenantId, async q => ({ ...(await q(`select ai_enabled enabled, ai_max_per_day::float "maxPerDay", live_text live, ai_ceiling::float ceiling, (select coalesce(sum(cost), 0)::float from insights where claimed_at > now() - interval '24 hours') "spentToday", (select coalesce(sum(cost), 0)::float from insights where claimed_at > now() - interval '30 days') "spentMonth",
+    (select count(*)::int from insights where status = 'done' and claimed_at > now() - interval '30 days') "doneMonth", (select count(*)::int from insights where status in ('waiting','running')) waiting, (select count(*)::int from insights where status = 'failed') failed from tenants`))[0], connected: !!process.env.ANTHROPIC_API_KEY, liveServer: process.env.LIVE_TEXT === '1' })))
+  app.patch<{ Body: { enabled?: boolean; maxPerDay?: number; live?: boolean } }>('/api/admin/ai', { schema: { body: body([], { enabled: bool, maxPerDay: { type: 'number', minimum: 0, maximum: 10000 }, live: bool }, 1) } }, async (req, reply) => {
     const u = me(req), b = req.body; if (u.role !== 'admin') return no(reply, admins)
     await db.tenant(u.tenantId, async q => {
       const c = (await q('select ai_ceiling::float c from tenants'))[0].c; if ((b.maxPerDay ?? 0) > c) throw Object.assign(new Error(`The highest allowed value is $${c} per day.`), { statusCode: 409 })
-      await q('update tenants set ai_enabled = coalesce($1, ai_enabled), ai_max_per_day = coalesce($2, ai_max_per_day)', [b.enabled ?? null, b.maxPerDay ?? null]); await audit(q, u, 'ai_changed', b)
+      await q('update tenants set ai_enabled = coalesce($1, ai_enabled), ai_max_per_day = coalesce($2, ai_max_per_day), live_text = coalesce($3, live_text)', [b.enabled ?? null, b.maxPerDay ?? null, b.live ?? null]); await audit(q, u, 'ai_changed', b)
     }); hooks.reload(u.tenantId); return { ok: true }
   })
 }

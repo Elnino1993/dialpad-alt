@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Builds whisper.cpp and downloads its models into /opt/whisper. Safe to run again. Used by install.sh and the test stand.
+# Builds whisper.cpp (whisper-cli for transcripts, whisper-server for live text) and downloads its models into /opt/whisper. Safe to run again. Used by install.sh and the test stand.
 #   sudo bash whisper.sh [small|turbo]
 set -euo pipefail
 MODEL=${1:-small}; OUT=/opt/whisper; SRC=/usr/local/src/switchyard/whisper
 REV=${WHISPER_REV:-v1.9.6}; COMMIT=96ec4d9823e9d0211944172da35f9f29134af990
 install -d "$OUT" /usr/local/src/switchyard
-if [ "$(cat "$OUT/.built" 2>/dev/null)" != "$COMMIT" ]; then
+if [ "$(cat "$OUT/.built" 2>/dev/null)" != "$COMMIT" ] || [ ! -x "$OUT/whisper-server" ]; then
   [ -d "$SRC/.git" ] || git init -q "$SRC"
   git -C "$SRC" fetch -q --depth 1 https://github.com/ggml-org/whisper.cpp.git "refs/tags/$REV"; git -C "$SRC" checkout -q -f FETCH_HEAD
   [ "$(git -C "$SRC" rev-parse HEAD)" = "$COMMIT" ] || { echo "Unexpected source: $(git -C "$SRC" rev-parse HEAD)" >&2; exit 1; }
-  cmake -S "$SRC" -B "$SRC/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF >/dev/null
-  cmake --build "$SRC/build" -j"$(nproc)" --target whisper-cli >/dev/null
-  install -m 0755 "$SRC/build/bin/whisper-cli" "$OUT/whisper-cli"; echo "$COMMIT" > "$OUT/.built"
+  cmake -S "$SRC" -B "$SRC/build" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=ON >/dev/null
+  cmake --build "$SRC/build" -j"$(nproc)" --target whisper-cli whisper-server >/dev/null
+  install -m 0755 "$SRC/build/bin/whisper-cli" "$SRC/build/bin/whisper-server" "$OUT/"; echo "$COMMIT" > "$OUT/.built"
 fi
 get() { # file, address, checksum
   [ -f "$OUT/$1" ] && echo "$3  $OUT/$1" | sha256sum -c --status && return

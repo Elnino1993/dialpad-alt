@@ -907,6 +907,8 @@ export class Calls extends EventEmitter {
       m.ready = true; this.emit('monitor', user.id, this.monitorOf(user.id))
     }).catch(() => this.endMonitor(m))
   }
+  /** Who may see what is said on a call as it happens: its agent and the supervisors listening to it. Nobody once it has ended. */
+  audience(callId: string): string[] { const c = this.live.get(callId); if (!c?.userId || c.over) return []; return [c.userId, ...[...this.monitors.values()].filter(m => m.callId === callId && m.tenantId === c.tenantId).map(m => m.userId)] }
   stopMonitor(userId: string) { const m = this.monitors.get(userId); if (m) this.endMonitor(m) }
   private auditMonitor(u: { id: string; tenantId: string }, m: Monitor) { return this.db.tenant(u.tenantId, q => q("insert into audit_log (tenant_id, user_id, action, detail) values ($1,$2,'call_monitored',$3)", [u.tenantId, u.id, JSON.stringify({ id: m.agentId, mode: m.mode, call: m.callId })])) }
 

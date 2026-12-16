@@ -1,0 +1,26 @@
+[Unit]
+Description=Switchyard live text speech engine (whisper.cpp server)
+After=network.target
+[Service]
+User=switchyard_app
+Group=switchyard
+EnvironmentFile=/etc/switchyard/env
+WorkingDirectory=/opt/whisper
+# Only this machine can reach it. The model is loaded once and kept in memory. Empty settings mean the defaults.
+ExecStart=/bin/sh -c 'exec /opt/whisper/whisper-server --host 127.0.0.1 --port "$${WHISPER_PORT:-8092}" -t "$${LIVE_THREADS:-2}" -m /opt/whisper/model.bin'
+Restart=always
+RestartSec=5
+# Calls always come first.
+Nice=19
+CPUWeight=5
+IOSchedulingClass=idle
+MemoryMax=3G
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# Audio never leaves this server.
+IPAddressDeny=any
+IPAddressAllow=localhost
+[Install]
+WantedBy=multi-user.target

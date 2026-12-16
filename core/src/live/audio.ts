@@ -67,11 +67,11 @@ export function split(buf: Buffer) {
   return { left, right }
 }
 
-export interface LiveConfig { /** LIVE_TEXT=1: this server may run live text at all. */ on: boolean; port: number; /** Calls with live text at the same time. */ max: number }
+export interface LiveConfig { /** LIVE_TEXT=1: this server may run live text at all. */ on: boolean; port: number; /** Calls with live text at the same time. */ max: number; /** Phrases sent to the speech engine at the same time. */ workers: number; /** Where whisper-server listens, on 127.0.0.1. */ enginePort: number }
 /** Throws on a value that is not a whole number in range, so the service does not start with a setting it would misread. */
 export function liveConfig(env: Record<string, string | undefined> = process.env): LiveConfig {
   const num = (k: string, dflt: number, min: number, max: number) => { const v = env[k]?.trim(); if (!v) return dflt; if (!/^\d+$/.test(v) || +v < min || +v > max) throw new Error(`${k} must be a whole number from ${min} to ${max}, not "${v}"`); return +v }
-  return { on: env.LIVE_TEXT === '1', port: num('LIVE_PORT', 8091, 1, 65535), max: num('LIVE_MAX', 8, 0, 1000) }
+  return { on: env.LIVE_TEXT === '1', port: num('LIVE_PORT', 8091, 1, 65535), max: num('LIVE_MAX', 8, 0, 1000), workers: num('LIVE_WORKERS', 2, 1, 64), enginePort: num('WHISPER_PORT', 8092, 1, 65535) }
 }
 
 interface Stream { tenantId: string; callId: string; secret: Buffer; ws?: WebSocket; paused: boolean; pausedAt: number; cut: Phrases; carry: Buffer }
@@ -85,13 +85,13 @@ export class LiveAudio extends EventEmitter {
   /** The company switch. Off until it is set. */
   liveFor: (tenantId: string) => Promise<boolean> = async () => false
   /** Where phrases go, for the speech engine. */
-  onPhrase: (callId: string, p: Phrase) => void = () => {}
+  onPhrase: (callId: string, p: Phrase, tenantId: string) => void = () => {}
   port = 0
-  private cfg: LiveConfig
+  private cfg: Pick<LiveConfig, 'on' | 'port' | 'max'>
   private streams = new Map<string, Stream>()
   private http = createServer((_, res) => { res.writeHead(404).end() })
   private wss = new WebSocketServer({ noServer: true, maxPayload: 1 << 20, perMessageDeflate: false })
-  constructor(cfg: LiveConfig) {
+  constructor(cfg: Pick<LiveConfig, 'on' | 'port' | 'max'>) {
     super(); this.cfg = cfg
     this.http.on('upgrade', (req, sock, head) => {
       const m = /^\/live\/([0-9a-f-]{36})\/([0-9a-f]{48})$/.exec(req.url ?? ''), s = m ? this.streams.get(m[1]) : undefined
@@ -112,7 +112,7 @@ export class LiveAudio extends EventEmitter {
     try { if (!await this.liveFor(tenantId).catch(() => false) || !this.port) return null } finally { this.opening.delete(callId) }
     if (this.streams.size >= this.cfg.max) { this.emit('busy', tenantId, callId); return null }
     const secret = randomBytes(24)
-    this.streams.set(callId, { tenantId, callId, secret, paused: false, pausedAt: 0, cut: new Phrases(p => this.onPhrase(callId, p)), carry: Buffer.alloc(0) })
+    this.streams.set(callId, { tenantId, callId, secret, paused: false, pausedAt: 0, cut: new Phrases(p => this.onPhrase(callId, p, tenantId)), carry: Buffer.alloc(0) })
     return `ws://127.0.0.1:${this.port}/live/${callId}/${secret.toString('hex')}`
   }
   /** While paused nothing that arrives is used, even if FreeSWITCH is late to stop sending. */
@@ -121,8 +121,8 @@ export class LiveAudio extends EventEmitter {
     s.paused = paused; s.carry = Buffer.alloc(0)
     if (paused) { s.pausedAt = Date.now(); s.cut.flush() } else s.cut.skip((Date.now() - s.pausedAt) / 1000)
   }
-  /** The call ended or stopped being recorded: forget it, without finishing a phrase. */
-  end(callId: string) { const s = this.streams.get(callId); if (!s) return; this.streams.delete(callId); s.ws?.terminate() }
+  /** The call ended or stopped being recorded: forget it, without finishing a phrase. Emits 'ended' even for a call that got no stream. */
+  end(callId: string) { this.emit('ended', callId); const s = this.streams.get(callId); if (!s) return; this.streams.delete(callId); s.ws?.terminate() }
   private attach(s: Stream, ws: WebSocket) {
     if (this.streams.get(s.callId) !== s) return void ws.terminate()
     // A new connection for the same call (the module connected again) takes over; the old one is closed.
