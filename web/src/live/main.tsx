@@ -24,8 +24,8 @@ async function billingOnly() {
 onBillingHold.fn = () => { if (!held) void billingOnly() }
 
 async function start() {
-  const token = /^#\/invite\/([\w-]{20,100})$/.exec(location.hash)?.[1]
-  if (token) return root.render(<AcceptInvite token={token} onDone={() => { history.replaceState(null, '', location.pathname); void start() }} />)
+  const link = /^#\/(invite|reset)\/([\w-]{20,100})$/.exec(location.hash)
+  if (link) return root.render(<AcceptInvite token={link[2]} reset={link[1] === 'reset'} onDone={() => { history.replaceState(null, '', location.pathname); void start() }} />)
   const [{ default: App }, store, { ApiPhone }, { usePhoneClient }] = await Promise.all([import('../App'), import('../store'), import('../stand/ApiPhone'), import('../phone/PhoneClient')])
   try { await store.loadLive() } catch (e) { if (e instanceof ApiError && e.code === 'billing') return billingOnly(); if (e instanceof ApiError && e.code === 'enroll') return root.render(<Enroll onDone={() => void start()} onSignOut={() => void api('/logout', {}).catch(() => {}).finally(() => location.reload())} />); return e instanceof ApiError && e.code === 'signin' ? login() : trouble((e as Error).message) }
   const phone = new ApiPhone(store.toast, { onPatch: p => store.applyPatch(p as Parameters<typeof store.applyPatch>[0]), onMonitor: monitor => store.set({ monitor }), onReconnect: () => void store.loadLive().catch(() => {}), microphone: () => (store.get().settings['me.mic'] as string) ?? '', ringVolume: () => ({ off: 0, quiet: .04, loud: .3 })[store.get().settings['me.bell'] as string] ?? .12,
@@ -42,4 +42,4 @@ async function start() {
 }
 void start()
 // A link opened in a tab where the app is already running changes only the part after "#".
-addEventListener('hashchange', () => { if (location.hash.startsWith('#/invite/')) location.reload() })
+addEventListener('hashchange', () => { if (/^#\/(invite|reset)\//.test(location.hash)) location.reload() })

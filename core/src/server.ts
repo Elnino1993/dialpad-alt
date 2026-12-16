@@ -29,6 +29,7 @@ import { ownerRoutes } from './owner.ts'
 import { mailer, type Mailer } from './mail.ts'
 import { usageRoutes } from './usage.ts'
 import { reportRoutes } from './report.ts'
+import { resetRoutes } from './reset.ts'
 import { isOpen, type Hours } from './rules.ts'
 
 export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** Null when Stripe is not set up. */ pay?: Payments | null; mail?: Mailer; /** Where disputes are reported. */ operatorMail?: string; /** For tests. */ get?: typeof fetch }
@@ -44,7 +45,7 @@ const BILLING = new Set(['/api/me', '/api/logout', '/api/totp/begin', '/api/totp
 /** Stripe signs its events instead of sending a session or our origin. */
 const STRIPE = '/stripe/webhook'
 /** The only addresses that work without signing in. */
-const OPEN = new Set(['/api/login', '/api/login/code', '/api/health', '/api/invite/check', '/api/invite/accept', '/api/crm/zoho/callback', '/api/board', '/prov/:key/:file', '/api/plans', '/api/signup/start', '/api/signup/confirm', '/api/signup/checkout', STRIPE])
+const OPEN = new Set(['/api/login', '/api/login/code', '/api/health', '/api/invite/check', '/api/invite/accept', '/api/password/forgot', '/api/password/reset', '/api/crm/zoho/callback', '/api/board', '/prov/:key/:file', '/api/plans', '/api/signup/start', '/api/signup/confirm', '/api/signup/checkout', STRIPE])
 /** Other programs. They bring a key instead of a session and have no web page of ours as their origin. */
 const isV1 = (url?: string) => !!url?.startsWith('/api/v1/')
 const str = (maxLength: number) => ({ type: 'string', maxLength })
@@ -188,7 +189,8 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   soundRoutes(app, db); textRoutes(app, db, t => send(t, { reload: true })); lineRoutes(app, db, cfg.speak, (u, ringOn) => void (ringOn ? calls.setRingOn(u.id, ringOn) : Promise.resolve()).then(() => refresh(u.tenantId)).then(() => showPresence(who.get(u.id))).catch(e => console.error('settings:', e.message))); inviteRoutes(app, db); totpRoutes(app, db, cfg.vault, 'Switchyard')
   const drop = (id: string) => { streams.get(id)?.forEach(r => r.raw.end()) }
   const mail = cfg.mail ?? mailer('log', '')
-  adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick: id => { logins.revoke(sipUser(id)); drop(id) } }, mail, cfg.origin)
+  const kick = (id: string) => { logins.revoke(sipUser(id)); drop(id) }
+  adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick }, mail, cfg.origin); resetRoutes(app, db, mail, cfg.origin, kick)
   usageRoutes(app, db); reportRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, mail, cfg.origin, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: t => { for (const [id, u] of who) if (u.tenantId === t) { logins.revoke(sipUser(id)); drop(id) } } })
   planRoutes(app, db, cfg.pay ?? null, mail); billingRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail, reload }); signupRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail })
   // Its own scope: the signature is checked over the exact bytes Stripe sent, so JSON stays unparsed here.
