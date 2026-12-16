@@ -2242,3 +2242,11 @@ test('recording choice: a call-back offer and a parked call keep the decision ma
   await setDept('record = true'); online.add(b); const q = await ring('+13055550155'); await until(() => esl.pending.size === 2); await esl.answer(sipUser(a1)); await q.done; const before = recs(q.uuid).length; assert.equal(before, 1)
   await calls.parkCall(a1, calls.current(a1)!.id); online.delete(b); await calls.pickUp(bob(), calls.parkedOf(co.id)[0].id); await bobLeg(); await until(() => cur(b)?.state === 'active'); assert.equal(recs(q.uuid).length, before + 1, 'recorded again'); assert.equal(cur(b)?.unrecorded, undefined); await closeAll(); online.add(b)
 })
+test('recording choice: the department’s stored recording and greeting are read under a row lock inside the saving transaction', async () => {
+  // PGlite has one connection, so two real concurrent saves cannot be staged here; this proves the check reads inside the transaction, with the lock, and before the update.
+  const app = web(), db = t.db as any, real = db.tenant.bind(db), seen: string[] = []; await role('ann', 'admin'); const ann = await client(app, 'ann@example.com')
+  db.tenant = (id: string, fn: (q: any) => Promise<unknown>) => real(id, (q: any) => fn((sql: string, p?: unknown[]) => { seen.push(sql); return q(sql, p) }))
+  try { assert.equal((await ann.patch('/api/admin/departments/' + co.dept, { record: true, greeting: 'Hello. This call may be recorded.' })).statusCode, 200) } finally { db.tenant = real }
+  const lock = seen.findIndex(s => /from departments where id = \$1 for update/.test(s)), update = seen.findIndex(s => /^update departments/.test(s)); assert.ok(lock >= 0 && update > lock, 'locked before the first update'); assert.equal(seen.filter(s => /select record, greeting from departments/.test(s)).length, 1)
+  await t.admin("update departments set greeting = ''"); await app.close()
+})
