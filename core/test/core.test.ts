@@ -2250,3 +2250,76 @@ test('recording choice: the department’s stored recording and greeting are rea
   const lock = seen.findIndex(s => /from departments where id = \$1 for update/.test(s)), update = seen.findIndex(s => /^update departments/.test(s)); assert.ok(lock >= 0 && update > lock, 'locked before the first update'); assert.equal(seen.filter(s => /select record, greeting from departments/.test(s)).length, 1)
   await t.admin("update departments set greeting = ''"); await app.close()
 })
+const tendlcDone = async (app: ReturnType<typeof build>, dir: string) => {
+  await t.admin('delete from tendlc_events'); await t.admin('delete from tendlc_campaigns'); await t.admin('delete from tendlc_brands'); await t.admin("delete from audit_log where action like 'tendlc%'")
+  await t.admin('delete from user_totp'); await t.admin("delete from users where email in ('own@example.com','bil@example.com')"); await t.admin('update users set operator_role = null'); await t.admin('update users set owner = false')
+  for (const w of ['ann', 'bob', 'eve']) await role(w, 'agent'); await app.close(); await rm(dir, { recursive: true })
+}
+const BRAND = { legalName: 'Harbor Plumbing LLC', ein: '12-3456789', entityType: 'private', vertical: 'Construction', website: 'https://harbor.example.com', address: { street: '1 Harbor Way', unit: '', city: 'Miami', state: 'FL', zip: '33101' }, contactName: 'Ann Example', contactEmail: 'ann@harbor.example.com', contactPhone: '(305) 555-0188' }
+const CAMPAIGN = { useCase: 'customer_care', description: 'Appointment reminders and answers to customer questions.', sampleMessages: ['Hi, this is Harbor Plumbing. Your visit is tomorrow at 10am. Reply STOP to opt out.', 'Your technician is on the way. Reply STOP to opt out.'], optIn: 'Customers tick a box on our booking form that says they agree to get texts.', helpMessage: 'Harbor Plumbing: call 305-555-0188 for help. Reply STOP to opt out.', numbers: [LINE] }
+test('10DLC: admins fill the brand and a campaign with checks, nothing changes after sending, only the company’s own numbers count, agents and other companies see nothing', async () => {
+  const { dir, app } = await portApp(); await role('ann', 'admin'); await role('bob', 'admin'); await role('eve', 'admin')
+  const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com'), eve = await client(app, 'eve@example.com'), url = '/api/admin/tendlc'
+  assert.deepEqual((await ann.get(url)).json().brand.status, 'draft'); assert.equal((await ann.get(url)).json().brand.ein, '')
+  for (const bad of ['12345', '12-345678', 'ab-1234567', '123-456789']) assert.equal((await ann.put(url + '/brand', { ein: bad })).statusCode, 400, bad)
+  assert.equal((await ann.put(url + '/brand', { website: 'harbor.example.com' })).statusCode, 400); assert.equal((await ann.put(url + '/brand', { contactEmail: 'nope' })).statusCode, 400); assert.equal((await ann.put(url + '/brand', { contactPhone: '123' })).statusCode, 400)
+  assert.equal((await ann.put(url + '/brand', { entityType: 'club' })).statusCode, 400); assert.equal((await ann.put(url + '/brand', { address: { ...BRAND.address, state: 'Florida' } })).statusCode, 400)
+  assert.equal((await ann.put(url + '/brand', { ...BRAND, ein: '123456789' })).statusCode, 200); let b = (await ann.get(url)).json().brand; assert.equal(b.ein, '12-3456789', 'stored with the dash'); assert.equal(b.contactPhone, '+13055550188'); assert.equal(b.status, 'draft')
+  assert.equal((await ann.post(url + '/brand/submit')).statusCode, 200, 'all fields are there')
+  await t.admin("update tendlc_brands set status = 'draft', ein = '' where tenant_id = $1", [co.id]); const lack = await ann.post(url + '/brand/submit'); assert.equal(lack.statusCode, 400); assert.match(lack.json().message, /the EIN/)
+  await t.admin("update tendlc_brands set ein = '12-3456789' where tenant_id = $1", [co.id])
+  // Campaigns.
+  const c = (b: object) => ann.post(url + '/campaigns', { ...CAMPAIGN, ...b })
+  assert.equal((await c({ sampleMessages: Array(6).fill('x') })).statusCode, 400, 'at most 5'); assert.equal((await c({ sampleMessages: ['x'.repeat(321)] })).statusCode, 400, 'at most 320 characters'); assert.equal((await c({ sampleMessages: [' '] })).statusCode, 400)
+  assert.equal((await c({ useCase: 'spam' })).statusCode, 400); assert.equal((await c({ numbers: ['+12125550140'] })).statusCode, 400, 'the other company’s number'); assert.equal((await c({ numbers: ['+19545550199'] })).statusCode, 400, 'nobody’s number'); assert.equal((await c({ numbers: ['12'] })).statusCode, 400)
+  assert.equal((await c({ optOutKeywords: ['quit'] })).statusCode, 400, 'STOP must stay'); assert.equal((await c({ optOutKeywords: ['stop', 'Cancel', 'STOP'] })).statusCode, 200)
+  assert.equal((await t.admin('select count(*)::int n from tendlc_campaigns where tenant_id = $1', [co.id]))[0].n, 1)
+  const id = (await t.admin('select id from tendlc_campaigns where tenant_id = $1', [co.id]))[0].id as string, one = `${url}/campaigns/${id}`
+  assert.deepEqual((await ann.get(url)).json().campaigns[0].optOutKeywords, ['STOP', 'CANCEL'])
+  assert.equal((await ann.patch(one, { numbers: [LINE, '+12125550140'] })).statusCode, 400); assert.equal((await ann.patch(one, { numbers: ['(954) 555-0140'], optOutKeywords: ['STOP'] })).statusCode, 200); assert.deepEqual((await ann.get(url)).json().campaigns[0].numbers, [LINE])
+  await t.admin("update tendlc_campaigns set sample_messages = '{one}' where id = $1", [id]); const few = await ann.post(one + '/submit'); assert.equal(few.statusCode, 400); assert.match(few.json().message, /two sample messages/)
+  assert.equal((await ann.patch(one, { sampleMessages: CAMPAIGN.sampleMessages })).statusCode, 200)
+  await t.admin("update tendlc_brands set status = 'draft' where tenant_id = $1", [co.id]); const early = await ann.post(one + '/submit'); assert.equal(early.statusCode, 409); assert.match(early.json().message, /brand first/)
+  await t.admin("update tendlc_brands set status = 'submitted' where tenant_id = $1", [co.id]); assert.equal((await ann.post(one + '/submit')).statusCode, 200); assert.equal((await ann.get(url)).json().campaigns[0].status, 'submitted')
+  // After sending nothing changes; the database says so too.
+  assert.equal((await ann.patch(one, { description: 'New' })).statusCode, 409); assert.equal((await ann.del(one)).statusCode, 409); assert.equal((await ann.post(one + '/submit')).statusCode, 409); assert.equal((await ann.put(url + '/brand', { legalName: 'Other' })).statusCode, 409); assert.equal((await ann.post(url + '/brand/submit')).statusCode, 409)
+  await assert.rejects(t.db.tenant(co.id, q => q('update tendlc_campaigns set description = $2 where id = $1', [id, 'x'])), /only a draft/); await assert.rejects(t.db.tenant(co.id, q => q("update tendlc_campaigns set status = 'approved' where id = $1", [id])), /not for the company/)
+  await assert.rejects(t.db.tenant(co.id, q => q('delete from tendlc_campaigns where id = $1', [id])), /only a draft/); await assert.rejects(t.db.tenant(co.id, q => q("update tendlc_brands set status = 'approved'")), /not for the company/)
+  // A rejected form can be changed again and sent again.
+  await t.admin("update tendlc_campaigns set status = 'rejected', reason = 'Sample messages need the company name.' where id = $1", [id]); const rej = (await ann.get(url)).json().campaigns[0]; assert.equal(rej.status, 'rejected'); assert.equal(rej.reason, 'Sample messages need the company name.')
+  assert.equal((await ann.patch(one, { description: 'Appointment reminders.' })).statusCode, 200); assert.equal((await ann.post(one + '/submit')).statusCode, 200)
+  await t.admin("update tendlc_campaigns set status = 'draft' where id = $1", [id]); assert.equal((await ann.del(one)).statusCode, 200); assert.equal((await t.admin('select count(*)::int n from tendlc_campaigns'))[0].n, 0)
+  // Who sees it.
+  await role('bob', 'agent'); for (const r of [await bob.get(url), await bob.put(url + '/brand', { legalName: 'x' }), await bob.post(url + '/brand/submit'), await bob.post(url + '/campaigns', CAMPAIGN), await bob.del(one)]) assert.equal(r.statusCode, 403)
+  const theirs = (await eve.get(url)).json(); assert.equal(theirs.brand.legalName, ''); assert.deepEqual(theirs.campaigns, []); assert.deepEqual(theirs.numbers, ['+12125550140']); assert.equal((await eve.patch(one, { description: 'x' })).statusCode, 404)
+  assert.equal((await eve.post(`${url}/campaigns/${id}/submit`)).statusCode, 404); assert.equal(JSON.stringify(await t.admin("select detail from audit_log where action like 'tendlc%'")).includes('12-3456789'), false, 'the EIN stays out of the audit log')
+  await tendlcDone(app, dir)
+})
+test('10DLC queue: owner and support answer, billing and company admins are refused; every answer writes the history and both journals and mails the owner and the sender; a campaign waits for its brand', async () => {
+  const { dir, mail, app } = await portApp(); await role('ann', 'admin'); await role('bob', 'admin'); await t.admin('update users set owner = (id = $1) where tenant_id = $2', [co.users[0], co.id])
+  for (const [e, r] of [['own@example.com', 'owner'], ['bil@example.com', 'billing']]) await t.admin("insert into users (tenant_id, email, name, role, password_hash, operator_role) select tenant_id, $1, $1, 'agent', password_hash, $2 from users where email = 'eve@example.com'", [e, r])
+  await t.admin("update users set operator_role = 'support' where email = 'eve@example.com'")
+  const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com'), own = await client(app, 'own@example.com'), sup = await client(app, 'eve@example.com'), bil = await client(app, 'bil@example.com')
+  await t.admin("insert into user_totp (user_id, secret, confirmed) select id, 'x', true from users where operator_role is not null on conflict (user_id) do update set confirmed = true")
+  const url = '/api/admin/tendlc', q = `/api/owner/tendlc/${co.id}`; await ann.put(url + '/brand', BRAND); const cid = (await ann.post(url + '/campaigns', CAMPAIGN)).json().id as string
+  assert.deepEqual((await sup.get('/api/owner/tendlc')).json(), [], 'drafts are the company’s own'); assert.equal((await sup.get(q)).json().brand, null)
+  assert.equal((await ann.post(`${url}/campaigns/${cid}/submit`)).statusCode, 409, 'brand first'); mail.sent.length = 0; assert.equal((await bob.post(url + '/brand/submit')).statusCode, 200); await until(() => mail.sent.length === 2); assert.deepEqual(mail.sent.map(m => m.to).sort(), ['ann@example.com', 'bob@example.com'], 'the owner and the sender')
+  assert.equal((await ann.post(`${url}/campaigns/${cid}/submit`)).statusCode, 200); await until(() => mail.sent.length === 3); assert.match(mail.sent[0].text, /We received your brand/)
+  for (const r of [await bil.get('/api/owner/tendlc'), await bil.get(q), await bil.post(`${q}/status`, { kind: 'brand', status: 'approved' }), await ann.get('/api/owner/tendlc'), await ann.get(q), await ann.post(`${q}/status`, { kind: 'brand', status: 'approved' })]) assert.equal(r.statusCode, 403, 'billing and company admins never')
+  await assert.rejects(t.db.system('select * from desk_tendlc($1, null)', [(await t.admin("select id from users where email = 'bil@example.com'"))[0].id]), /./); await assert.rejects(t.db.tenant(co.id, q2 => q2('select * from desk_tendlc($1, null)', [co.users[0]])), /./)
+  const list = (await sup.get('/api/owner/tendlc')).json(); assert.deepEqual(list.map((r: any) => [r.kind, r.company, r.status]).sort(), [['brand', 'A', 'submitted'], ['campaign', 'A', 'submitted']]); assert.equal(list.find((r: any) => r.kind === 'campaign').label, 'Customer care'); assert.ok(list[0].submittedAt)
+  assert.equal((await sup.get('/api/owner/tendlc?status=nope')).statusCode, 400); assert.deepEqual((await own.get('/api/owner/tendlc?status=approved')).json(), [])
+  const detail = (await sup.get(q)).json(); assert.equal(detail.brand.ein, '12-3456789', 'staff see the EIN'); assert.equal(detail.campaigns[0].numbers[0], LINE); assert.deepEqual(detail.brand.events.map((e: any) => e.status), ['submitted']); assert.equal((await sup.get(`/api/owner/tendlc/${randomUUID()}`)).statusCode, 404)
+  const st = (s: object) => sup.post(`${q}/status`, s); mail.sent.length = 0
+  assert.equal((await st({ kind: 'campaign', campaignId: cid, status: 'approved' })).statusCode, 409, 'the brand is not approved yet'); assert.equal((await st({ kind: 'brand', status: 'rejected' })).statusCode, 400, 'a reason to reject'); assert.equal((await st({ kind: 'campaign', status: 'approved' })).statusCode, 400)
+  assert.equal((await st({ kind: 'brand', status: 'submitted' })).statusCode, 400); assert.equal((await st({ kind: 'campaign', campaignId: randomUUID(), status: 'approved' })).statusCode, 404); assert.equal(mail.sent.length, 0)
+  assert.equal((await st({ kind: 'brand', status: 'rejected', reason: 'The EIN does not match the legal name.', note: 'Check the IRS letter.' })).statusCode, 200); await until(() => mail.sent.length === 2); assert.match(mail.sent[0].text, /The EIN does not match the legal name\./); assert.match(mail.sent[0].text, /Check the IRS letter\./); assert.match(mail.sent[0].subject, /rejected/)
+  assert.equal((await st({ kind: 'brand', status: 'approved' })).statusCode, 409, 'it is not waiting for an answer'); let mine = (await ann.get(url)).json().brand; assert.equal(mine.status, 'rejected'); assert.equal(mine.reason, 'The EIN does not match the legal name.'); const bobName = (await t.admin("select name from users where email = 'bob@example.com'"))[0].name; assert.deepEqual(mine.events.map((e: any) => [e.status, e.who]), [['submitted', bobName], ['rejected', 'Switchyard']])
+  assert.equal(JSON.stringify(mine.events).includes('eve@example.com'), false, 'staff stay unnamed to the company'); assert.equal((await ann.put(url + '/brand', { ein: '98-7654321' })).statusCode, 200); assert.equal((await ann.post(url + '/brand/submit')).statusCode, 200); await until(() => mail.sent.length === 3)
+  mail.sent.length = 0; assert.equal((await st({ kind: 'brand', status: 'approved' })).statusCode, 200); await until(() => mail.sent.length === 1); assert.match(mail.sent[0].text, /is approved/); assert.equal((await ann.get(url)).json().brand.reason, null)
+  assert.equal((await st({ kind: 'campaign', campaignId: cid, status: 'approved' })).statusCode, 200); assert.equal((await ann.get(url)).json().campaigns[0].status, 'approved'); assert.deepEqual((await ann.get(url)).json().campaigns[0].events.map((e: any) => e.status), ['draft', 'submitted', 'approved'])
+  assert.equal((await ann.patch(`${url}/campaigns/${cid}`, { description: 'x' })).statusCode, 409, 'approved cannot change')
+  const j = (await own.get('/api/owner/journal')).json().filter((x: any) => x.action === 'tendlc_status_changed'); assert.equal(j.length, 3); assert.ok(j.every((x: any) => x.company === 'A' && x.operator === 'eve@example.com'))
+  assert.deepEqual((await t.admin("select detail->>'status' s from audit_log where tenant_id = $1 and action = 'tendlc_status_changed' order by id", [co.id])).map(a => a.s), ['rejected', 'approved', 'approved'], 'the company journal too')
+  await tendlcDone(app, dir)
+})

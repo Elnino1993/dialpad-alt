@@ -19,6 +19,7 @@ import { BillingPage } from './Billing'
 import { E911Page } from './E911'
 import { TermsPage } from './Terms'
 import { LeavingPage, PortingPage } from './Porting'
+import { TextRegistrationPage } from './TextRegistration'
 import { ExportPage } from './Export'
 import { DeptEditor, emptyDept, hoursText, type Dept } from './DeptEditor'
 
@@ -32,7 +33,7 @@ interface Data {
 interface Props { d: Data; run: (work: () => Promise<unknown>, done?: string) => Promise<boolean> }
 const navGroups: [string, [string, string][]][] = [
   ['Company', [['people', 'People and roles'], ['company', 'Company'], ['offices', 'Offices'], ['security', 'Security and storage'], ['terms', 'Terms'], ['audit', 'Audit log'], ['export', 'Download your data']]],
-  ['Incoming calls', [['departments', 'Departments'], ['holidays', 'Holidays and time zone'], ['numbers', 'Phone numbers'], ['porting', 'Move numbers to us'], ['leaving', 'Leaving with your numbers'], ['phones', 'Desk phones'], ['e911', '911 addresses'], ['sounds', 'Recordings for callers'], ['rating', 'Rating after a call'], ['blocked', 'Blocked callers']]],
+  ['Incoming calls', [['departments', 'Departments'], ['holidays', 'Holidays and time zone'], ['numbers', 'Phone numbers'], ['porting', 'Move numbers to us'], ['leaving', 'Leaving with your numbers'], ['phones', 'Desk phones'], ['e911', '911 addresses'], ['tendlc', 'Text messaging registration'], ['sounds', 'Recordings for callers'], ['rating', 'Rating after a call'], ['blocked', 'Blocked callers']]],
   ['Outgoing calls', [['calling', 'Calling rules'], ['limits', 'Calling limits'], ['dnc', 'Do not call'], ['message', 'Voicemail message']]],
   ['After the call', [['transcription', 'Transcription'], ['summaries', 'Call summaries'], ['rules', 'Automatic tasks']]],
   ['Costs and screens', [['usage', 'Usage and costs'], ['reports', 'Reports by mail'], ['billing', 'Billing'], ['screens', 'Wall screens']]],
@@ -164,7 +165,7 @@ function Audit({ d }: Props) {
   const rows = d.audit.filter(x => !q || [x.who, ACTION[x.action] ?? x.action, about(x)].some(s => String(s).toLowerCase().includes(q.toLowerCase())))
   return <Page title="Audit log" intro="Who changed settings, opened recordings or called outside hours. The last 500 entries. Nobody can edit it here."><div><SearchBox placeholder="Person or action" value={q} onChange={setQ} /></div><Table rows={rows} cols={[{ key: 'at', label: 'When', sort: x => x.at, render: x => dayTime(Date.parse(x.at)) }, { key: 'who', label: 'Person', sort: x => x.who, render: x => x.detail.by === 'service operator' ? 'Service operator' : x.who }, { key: 'a', label: 'Action', render: x => ACTION[x.action] ?? x.action }, { key: 'd', label: 'Details', render: about }]} /></Page>
 }
-const PAGES: Record<string, (p: Props) => ReactNode> = { people: People, company: CompanyPage, offices: OfficesPage, rules: AutomationsPage, departments: Departments, holidays: Holidays, sounds: SoundsPage, message: Message, rating: RatingPage, screens: ScreensPage, numbers: Numbers, limits: Limits, calling: CallRules, phones: DeskPhonesPage, e911: E911Page, terms: TermsPage, usage: UsagePage, reports: ReportsPage, billing: BillingPage, dnc: Dnc, blocked: BlockedPage, transcription: Transcription, summaries: Summaries, crm: CrmPage, api: ApiPage, security: Security, audit: Audit, porting: PortingPage, leaving: LeavingPage, export: ExportPage }
+const PAGES: Record<string, (p: Props) => ReactNode> = { people: People, company: CompanyPage, offices: OfficesPage, rules: AutomationsPage, departments: Departments, holidays: Holidays, sounds: SoundsPage, message: Message, rating: RatingPage, screens: ScreensPage, numbers: Numbers, limits: Limits, calling: CallRules, phones: DeskPhonesPage, e911: E911Page, tendlc: TextRegistrationPage, terms: TermsPage, usage: UsagePage, reports: ReportsPage, billing: BillingPage, dnc: Dnc, blocked: BlockedPage, transcription: Transcription, summaries: Summaries, crm: CrmPage, api: ApiPage, security: Security, audit: Audit, porting: PortingPage, leaving: LeavingPage, export: ExportPage }
 
 export default function LiveAdmin() {
   const { section = 'people' } = useParams(), [d, setD] = useState<Data>(), [err, setErr] = useState(''), changed = useStore(s => s.reloads), P = PAGES[section]

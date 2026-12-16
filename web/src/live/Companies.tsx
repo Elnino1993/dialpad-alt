@@ -9,6 +9,7 @@ import { api } from './api'
 import { SupportView } from './SupportView'
 import { CompanyBilling, PlansPage } from './Plans'
 import { PortingQueue } from './Porting'
+import { TextRegistrationQueue } from './TextRegistration'
 import { Documents, TermsStatus, type TermsRow } from './Terms'
 
 interface E911 { acceptedAt: string | null; missing: number }
@@ -19,14 +20,14 @@ const usd = (n: number) => '$' + n.toFixed(2), clean = (s: string) => s.replace(
 const ErrorText = ({ children }: { children: string }) => children ? <p role="alert" style={{ color: 'var(--bad)' }}>{children}</p> : null
 
 /** For whoever runs this service. Figures and settings of all companies, never their customers or calls, except the SIP messages of calls on a number the operator captures. */
-type Tab = 'companies' | 'money' | 'plans' | 'porting' | 'documents' | 'server' | 'sip' | 'journal' | 'staff'
+type Tab = 'companies' | 'money' | 'plans' | 'porting' | 'tendlc' | 'documents' | 'server' | 'sip' | 'journal' | 'staff'
 /** The tabs each staff role sees. The server refuses the rest anyway. */
-const TABS: [Tab, string, string][] = [['companies', 'Companies', 'owner support billing'], ['money', 'Money', 'owner billing'], ['plans', 'Plans', 'owner billing'], ['porting', 'Porting', 'owner support'], ['documents', 'Documents', 'owner support'], ['server', 'Server', 'owner support'], ['sip', 'SIP capture', 'owner support'], ['journal', 'Your steps', 'owner support billing'], ['staff', 'Staff', 'owner']]
+const TABS: [Tab, string, string][] = [['companies', 'Companies', 'owner support billing'], ['money', 'Money', 'owner billing'], ['plans', 'Plans', 'owner billing'], ['porting', 'Porting', 'owner support'], ['tendlc', '10DLC', 'owner support'], ['documents', 'Documents', 'owner support'], ['server', 'Server', 'owner support'], ['sip', 'SIP capture', 'owner support'], ['journal', 'Your steps', 'owner support billing'], ['staff', 'Staff', 'owner']]
 /** What the role of the person signed in lets them do here. */
 const useRole = () => { const r = useStore(s => s.rights.operatorRole) ?? ''; return { role: r, owner: r === 'owner', companies: r === 'owner' || r === 'support', money: r === 'owner' || r === 'billing' } }
 export function CompaniesPage() {
   const { role } = useRole(), tabs = TABS.filter(t => t[2].split(' ').includes(role)).map(([v, l]) => [v, l] as const), [tab, setTab] = useState<Tab>('companies'), seg = <Seg label="Show" value={tab} onChange={setTab} options={tabs} />
-  return tab === 'money' ? <Money seg={seg} /> : tab === 'plans' ? <PlansPage seg={seg} /> : tab === 'porting' ? <PortingQueue seg={seg} /> : tab === 'documents' ? <Documents seg={seg} /> : tab === 'server' ? <Server seg={seg} /> : tab === 'sip' ? <SipCapture seg={seg} /> : tab === 'journal' ? <Journal seg={seg} /> : tab === 'staff' ? <Staff seg={seg} /> : <Companies seg={seg} />
+  return tab === 'money' ? <Money seg={seg} /> : tab === 'plans' ? <PlansPage seg={seg} /> : tab === 'porting' ? <PortingQueue seg={seg} /> : tab === 'tendlc' ? <TextRegistrationQueue seg={seg} /> : tab === 'documents' ? <Documents seg={seg} /> : tab === 'server' ? <Server seg={seg} /> : tab === 'sip' ? <SipCapture seg={seg} /> : tab === 'journal' ? <Journal seg={seg} /> : tab === 'staff' ? <Staff seg={seg} /> : <Companies seg={seg} />
 }
 interface Member { id: string; name: string; email: string; company: string; role: string; secondStep: boolean; me: boolean }
 const ROLE: Record<string, string> = { owner: 'Owner', support: 'Support', billing: 'Billing' }

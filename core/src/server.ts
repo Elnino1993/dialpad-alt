@@ -29,6 +29,7 @@ import { ownerRoutes } from './owner.ts'
 import { e911Routes } from './e911.ts'
 import { publicDocumentRoutes, termsRoutes } from './terms.ts'
 import { portingRoutes } from './porting.ts'
+import { tendlcRoutes } from './tendlc.ts'
 import { leavingRoutes } from './leaving.ts'
 import { captureRoutes, type Capture } from './capture.ts'
 import { mailer, type Mailer } from './mail.ts'
@@ -204,6 +205,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   usageRoutes(app, db); reportRoutes(app, db); qualityRoutes(app, db, (t, id) => calls.resend(t, id)); reportScheduleRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, mail, cfg.origin, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: stopCompany })
   e911Routes(app, db, reload); termsRoutes(app, db, reload); publicDocumentRoutes(app, db)
   portingRoutes(app, db, { vault: cfg.vault, mail, origin: cfg.origin, recordingsDir: cfg.recordingsDir, reload })
+  tendlcRoutes(app, db, { mail, origin: cfg.origin })
   if (cfg.capture) captureRoutes(app, db, cfg.capture)
   leavingRoutes(app, db, { origin: cfg.origin, recordingsDir: cfg.recordingsDir, pay: cfg.pay ?? null, mail, reload, paused: stopCompany, hangUp: t => calls.endCompany(t) })
   planRoutes(app, db, cfg.pay ?? null, mail); billingRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail, reload }); signupRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail })
