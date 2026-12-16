@@ -4,14 +4,17 @@ import { hashPassword, sha256, token } from './auth.ts'
 import { requireCapacity } from './billing/caps.ts'
 import type { Person } from './crm.ts'
 import { readAdmin } from './admin.ts'
-import type { Db } from './db.ts'
+import type { Db, Row } from './db.ts'
 import type { Mailer } from './mail.ts'
 import { inviteMail, sendLater } from './notices.ts'
+import { E911_NOTICE } from './e911.ts'
 import { destination, normalize } from './rules.ts'
 
 const uuid = { type: 'string', format: 'uuid' }, idParams = { type: 'object', properties: { id: uuid } }, bool = { type: 'boolean' }, HOURS = 72
 const str = (maxLength: number) => ({ type: 'string', minLength: 1, maxLength, pattern: '\\S' }), body = (properties: object) => ({ type: 'object', additionalProperties: false, required: Object.keys(properties), properties })
 const VERSION = (JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { version: string }).version
+/** Where a company stands on 911: the notice accepted (null when not, or an older text) and people with no address. */
+const e911Of = (r?: Row) => ({ acceptedAt: r?.ack_at && r.ack_version === E911_NOTICE.version ? r.ack_at : null, version: r?.ack_version ?? null, missing: r?.missing ?? 0 })
 const no = (message: string, statusCode = 409) => Object.assign(new Error(message), { statusCode })
 
 /** For every /api/owner/* route. The database checks the right once more. */
@@ -34,11 +37,11 @@ export function ownerRoutes(root: FastifyInstance, db: Db, mail: Mailer, origin:
     /** The database refuses a lower role acting against staff of the service. */
     const reach = (e: { code?: string }): never => { if (e.code === '42501') throw no('Only an owner of this service can do this to a company or person on its staff.', 403); throw e }
     const taken = (e: { code?: string; constraint?: string }): never => { if (e.code === '23505') throw no(e.constraint === 'numbers_pkey' ? 'This number already belongs to a company.' : 'This email is already in use.'); if (e.code === '23503') throw no('Company not found.', 404); throw e }
-    app.get('/api/owner/companies', async req => (await db.system('select * from desk_companies($1)', [me(req)])).map(c => ({ id: c.id, name: c.name, since: c.created_at, pausedAt: c.suspended_at, people: c.people, numbers: c.numbers, maxCalls: c.calls_ceiling, maxSpend: c.spend_ceiling, maxAi: c.ai_ceiling, ownNumbers: c.can_add_numbers, live: c.live, calls: c.calls, minutes: c.minutes, spent: c.spent, spentToday: c.spent_today, ai: c.ai, lastCall: c.last_call, mine: c.id === req.user!.tenantId, planId: c.plan_id, plan: c.plan, billingState: c.billing_state, failedAt: c.failed_at, newUntil: c.new_until })))
+    app.get('/api/owner/companies', async req => { const see = req.user!.operatorRole !== 'billing', e = new Map(see ? (await db.system('select * from desk_e911($1)', [me(req)])).map(r => [r.tenant_id, r]) : []); return (await db.system('select * from desk_companies($1)', [me(req)])).map(c => ({ e911: see ? e911Of(e.get(c.id)) : null, id: c.id, name: c.name, since: c.created_at, pausedAt: c.suspended_at, people: c.people, numbers: c.numbers, maxCalls: c.calls_ceiling, maxSpend: c.spend_ceiling, maxAi: c.ai_ceiling, ownNumbers: c.can_add_numbers, live: c.live, calls: c.calls, minutes: c.minutes, spent: c.spent, spentToday: c.spent_today, ai: c.ai, lastCall: c.last_call, mine: c.id === req.user!.tenantId, planId: c.plan_id, plan: c.plan, billingState: c.billing_state, failedAt: c.failed_at, newUntil: c.new_until })) })
     // The health of the whole server, for whoever looks after it.
     app.get('/api/owner/system', companies, async () => ({ checks: await hooks.system(), server: { version: VERSION, node: process.version, startedAt: new Date(Date.now() - process.uptime() * 1000).toISOString(), liveCalls: hooks.live(), memoryMb: Math.round(process.memoryUsage().rss / 1048576) } }))
     app.get('/api/owner/journal', async req => db.system('select * from desk_journal($1)', [me(req)]))
-    app.get<{ Params: { id: string } }>('/api/owner/companies/:id', { schema: { params: idParams } }, async req => (await db.system('select * from desk_company($1,$2)', [me(req), req.params.id]))[0])
+    app.get<{ Params: { id: string } }>('/api/owner/companies/:id', { schema: { params: idParams } }, async req => { const c = (await db.system('select * from desk_company($1,$2)', [me(req), req.params.id]))[0]; return c && { ...c, e911: req.user!.operatorRole === 'billing' ? null : e911Of((await db.system('select * from desk_e911($1,$2)', [me(req), req.params.id]))[0]) } })
     // What the company's admin screens show, read-only, only while its owner has allowed support in. The database checks the role and the window, and writes the view to both journals.
     app.get<{ Params: { id: string } }>('/api/owner/companies/:id/support', { ...companies, schema: { params: idParams } }, async req => ({ until: (await db.system('select desk_support_until($1,$2) u', [me(req), req.params.id]))[0].u }))
     app.get<{ Params: { id: string } }>('/api/owner/companies/:id/settings', { ...companies, schema: { params: idParams } }, async req => {
