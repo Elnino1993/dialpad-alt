@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useParams } from 'react-router-dom'
 import { Download, Ear, MessageCircle, Phone, Plus, Users } from 'lucide-react'
 import { Avatar, Btn, Dialog, Empty, Field, IconBtn, Page, PRESENCE, SearchBox, Seg, Table, Tag, useTick, type Tone } from '../components/ui'
 import type { Activity, User } from '../data/types'
@@ -46,6 +46,9 @@ export function HistoryPage() {
   const acts = useStore(s => s.activities), users = useStore(s => s.users), depts = useStore(s => s.depts), go = useNavigate()
   const [q, setQ] = useState(''), [dir, setDir] = useState('all'), [st, setSt] = useState(''), [who, setWho] = useState(''), [dp, setDp] = useState(''), [days, setDays] = useState('7'), [open, setOpen] = useState<Activity>()
   const k = q.toLowerCase(), [said, setSaid] = useState<Record<string, string>>({})
+  // A link from a mail: #/history/<call id> opens that call. A call this person may not see is simply not in their list, so they get the list.
+  const { id } = useParams()
+  useEffect(() => { if (!id) return; const a = acts.find(x => x.id === id && x.kind === 'call'); if (a) setOpen(a); go('/history', { replace: true }) }, [id]) // eslint-disable-line react-hooks/exhaustive-deps -- only when the address changes
   // Words spoken on calls are searched on the server, up to a year back.
   useEffect(() => {
     if (!mode.live || q.trim().length < 3) return setSaid({})
