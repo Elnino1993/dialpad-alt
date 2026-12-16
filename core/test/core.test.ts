@@ -1014,6 +1014,9 @@ test('where calls ring: each person chooses the app, the desk phone, both at onc
   // Both at once, the desk phone answers: the call goes on with the phone's leg, and the app stops ringing.
   await calls.setRingOn(a, 'both'); const x = await ring(); await until(() => esl.leg(desk) && esl.leg(app)); const appLeg = esl.leg(app)!, deskLeg = await esl.answer(desk); await x.done; await until(() => cur()?.state === 'active'); assert.ok(esl.sent.includes(`uuid_bridge ${x.uuid} ${deskLeg}`)); assert.ok(!esl.pending.has(appLeg), 'the app stopped ringing'); assert.equal(cur()!.onDesk, true)
   esl.drop(deskLeg); await until(async () => (await lastIn()).ended_at); assert.equal((await lastIn()).status, 'answered', 'hanging up on the desk phone ends the call')
+  // The app declines first and its leg closes; the desk phone answers later and still belongs to the call.
+  const y = await ring(); await until(() => esl.leg(desk) && esl.leg(app)); esl.fire('CHANNEL_HANGUP_COMPLETE', esl.leg(app)!, { 'Hangup-Cause': 'USER_BUSY' }); const deskLeg2 = await esl.answer(desk); await y.done; await until(() => cur()?.state === 'active')
+  esl.drop(deskLeg2); await until(async () => (await lastIn()).ended_at, 'the desk hangup ends the call'); assert.equal((await lastIn()).status, 'answered')
   await calls.setRingOn(a, 'auto'); esl.fire('CUSTOM', '', { 'Event-Subclass': 'sofia::unregister', 'profile-name': 'phones', 'from-user': login }); await until(() => !calls.hasDesk(a)); await t.admin('delete from devices'); online = new Set(co.users); calls.setOnline(u => online.has(u)); await closeAll()
 })
 

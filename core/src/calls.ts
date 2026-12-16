@@ -549,8 +549,8 @@ export class Calls extends EventEmitter {
     clearTimeout(this.gone.get(uuid)?.timer)
     const g = { ref, timer: setTimeout(() => { if (this.gone.get(uuid) === g) this.gone.delete(uuid) }, 4 * 3600_000).unref() }; this.gone.set(uuid, g)
   }
-  /** The leg has closed and its sound is saved: nothing needs to find it any more, also when the call lets go of it later. */
-  private closedLeg(uuid: string) { this.byLeg.delete(uuid); clearTimeout(this.gone.get(uuid)?.timer); this.gone.delete(uuid) }
+  /** The leg has closed and its sound is saved. Its call id stays: with the app and the desk phone ringing together, the answer moves it to the other leg. */
+  private closedLeg(uuid: string) { clearTimeout(this.gone.get(uuid)?.timer); this.gone.delete(uuid) }
   /** Runs before the call reacts to the hangup and forgets the leg. */
   private measure(e: Headers) {
     try {
