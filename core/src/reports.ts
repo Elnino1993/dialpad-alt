@@ -15,6 +15,8 @@ export const periodOf = (every: string, today: string): [string, string] => {
 const label = (d: string) => new Date(d + 'T12:00Z').toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', timeZone: 'UTC' })
 const when = ([from, to]: [string, string]) => from === to ? label(from) : `${label(from)} to ${label(to)}`
 const table = (head: string[], rows: string[][]) => { const w = head.map((h, i) => Math.max(h.length, ...rows.map(r => r[i].length))); return [head, ...rows].map(r => r.map((c, i) => i ? c.padStart(w[i]) : c.padEnd(w[i])).join('  ')).join('\n') }
+/** Who may receive a report: those who may see it on screen. */
+const MAY: Record<string, string> = { team: "(role = 'admin' or (role = 'supervisor' and not team_only))", usage: "role = 'admin'" }
 const mins = (secs: number) => Math.round(secs / 60).toLocaleString('en-US')
 
 /** The figures as a plain-text table. Cost is our estimate from minutes; the carrier's invoice is what counts. */
@@ -40,8 +42,8 @@ export async function sendReports(db: Db, mail: Mailer, origin: string, now = ne
   let sent = 0
   for (const s of await db.system('select * from report_schedules_claim($1)', [now])) {
     try {
-      const today = typeof s.local_date === 'string' ? s.local_date : new Date(s.local_date).toISOString().slice(0, 10), period = periodOf(s.every, today)
-      const { text, to } = await db.tenant(s.tenant_id, async q => ({ text: await figures(q, s.kind, s.tz, period), to: await q('select email, name from users where active and id = any($1) order by name', [s.recipients]) }))
+      const period = periodOf(s.every, s.local_date as string)
+      const { text, to } = await db.tenant(s.tenant_id, async q => ({ text: await figures(q, s.kind, s.tz, period), to: await q(`select email, name from users where active and id = any($1) and ${MAY[s.kind]} order by name`, [s.recipients]) }))
       for (const u of to) await reportMail(mail, origin, u as { email: string; name: string }, { kind: s.kind, every: s.every, company: s.company }, period, text).then(() => { sent++ }, e => console.error('report mail:', e.message))
     } catch (e) { console.error('report:', (e as Error).message) }
   }
@@ -64,6 +66,7 @@ export function reportScheduleRoutes(app: FastifyInstance, db: Db) {
       await q('select pg_advisory_xact_lock(hashtext($1))', ['reports:' + u.tenantId])
       if ((await q('select count(*)::int n from report_schedules'))[0].n >= MAX) return reply.code(409).send({ code: 'limit', message: `You can have up to ${MAX} reports.` })
       if ((await q('select count(*)::int n from users where active and id = any($1)', [b.recipients]))[0].n !== b.recipients.length) return reply.code(400).send({ code: 'request', message: 'Choose people who work here.' })
+      if ((await q(`select count(*)::int n from users where active and id = any($1) and ${MAY[b.kind]}`, [b.recipients]))[0].n !== b.recipients.length) return reply.code(400).send({ code: 'request', message: b.kind === 'usage' ? 'Only admins can get the usage report.' : 'Only admins and supervisors of the whole team can get the team report.' })
       const r = (await q('insert into report_schedules (tenant_id, kind, every, weekday, hour, recipients, created_by) values ($1,$2,$3,$4,$5,$6,$7) returning id, kind, every, weekday, hour, recipients', [u.tenantId, b.kind, b.every, b.weekday ?? null, b.hour, b.recipients, u.id]))[0]
       await q("insert into audit_log (tenant_id, user_id, action, detail) values ($1,$2,'report_added',$3)", [u.tenantId, u.id, JSON.stringify(b)]); return r
     })

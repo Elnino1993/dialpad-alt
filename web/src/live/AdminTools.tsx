@@ -58,13 +58,15 @@ export function ImportPeople({ departments, onClose }: { departments: string[]; 
 
 interface Schedule { id: string; kind: 'team' | 'usage'; every: 'day' | 'week'; weekday: number | null; hour: number; recipients: string[] }
 const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
-export function ReportsPage({ d, run }: { d: { people: { id: string; name: string; active: boolean }[]; company: { tz: string } }; run: Run }) {
-  const [list, setList] = useState<{ schedules: Schedule[]; limit: number }>(), [err, setErr] = useState(''), people = d.people.filter(p => p.active)
-  const [kind, setKind] = useState<'team' | 'usage'>('team'), [every, setEvery] = useState<'day' | 'week'>('day'), [weekday, setWeekday] = useState(1), [hour, setHour] = useState(8), [to, setTo] = useState<string[]>([])
+export function ReportsPage({ d, run }: { d: { people: { id: string; name: string; active: boolean; role: string; teamOnly: boolean }[]; company: { tz: string } }; run: Run }) {
+  const [list, setList] = useState<{ schedules: Schedule[]; limit: number }>(), [err, setErr] = useState(''), [kind, setKind] = useState<'team' | 'usage'>('team')
+  const people = d.people.filter(p => p.active && (p.role === 'admin' || (kind === 'team' && p.role === 'supervisor' && !p.teamOnly)))
+  const [every, setEvery] = useState<'day' | 'week'>('day'), [weekday, setWeekday] = useState(1), [hour, setHour] = useState(8), [to, setTo] = useState<string[]>([])
   const load = () => api<{ schedules: Schedule[]; limit: number }>('/admin/report-schedules').then(x => { setList(x); setErr('') }).catch(e => setErr((e as Error).message))
   useEffect(() => { void load() }, [])
+  const shown = to.filter(id => people.some(p => p.id === id))
   const names = (s: Schedule) => s.recipients.map(id => d.people.find(p => p.id === id)?.name ?? 'Someone who left').join(', ')
-  const add = async () => { if (await run(() => api('/admin/report-schedules', { kind, every, ...(every === 'week' && { weekday }), hour, recipients: to }), 'The report is set up.')) { setTo([]); await load() } }
+  const add = async () => { if (await run(() => api('/admin/report-schedules', { kind, every, ...(every === 'week' && { weekday }), hour, recipients: shown }), 'The report is set up.')) { setTo([]); await load() } }
   const del = async (s: Schedule) => { if (await run(() => api('/admin/report-schedules/' + s.id, undefined, 'DELETE'), 'The report is stopped.')) await load() }
   return <Page title="Reports by mail" intro={`The team report or the usage figures, mailed on their own to the people you choose. The hour is on your company’s clock (${d.company.tz.replaceAll('_', ' ')}). A daily report covers the day before; a weekly one covers the week before, Monday to Sunday.`}>
     {err && <p role="alert" style={{ color: 'var(--bad)' }}>{err}</p>}
@@ -78,6 +80,6 @@ export function ReportsPage({ d, run }: { d: { people: { id: string; name: strin
       <div className="row">{every === 'week' && <Field label="On"><select value={weekday} onChange={e => setWeekday(+e.target.value)}>{DAYS.map((n, i) => <option key={n} value={i + 1}>{n}</option>)}</select></Field>}
         <Field label="At"><select value={hour} onChange={e => setHour(+e.target.value)}>{Array.from({ length: 24 }, (_, h) => <option key={h} value={h}>{HOUR(h)}</option>)}</select></Field></div>
       <fieldset style={{ border: 0, padding: 0, margin: 0, display: 'grid', gap: 8 }}><legend style={{ fontWeight: 600, paddingBottom: 6 }}>Send to</legend>{people.map(p => <label className="row nowrap" key={p.id}><input type="checkbox" checked={to.includes(p.id)} onChange={e => setTo(e.target.checked ? [...to, p.id] : to.filter(x => x !== p.id))} />{p.name}</label>)}</fieldset>
-      <div><Btn kind="primary" disabled={!to.length} onClick={() => void add()}>Add report</Btn></div></section>}
+      <div><Btn kind="primary" disabled={!shown.length} onClick={() => void add()}>Add report</Btn></div></section>}
   </Page>
 }
