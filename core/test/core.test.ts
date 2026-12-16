@@ -27,6 +27,7 @@ import Stripe from 'stripe'
 import { claude, grade, insightNext, question, Unavailable, Unusable, type Answer, type Job } from '../src/insight.ts'
 import { dialogue, hideNumbers, transcribeNext, type Hear } from '../src/transcribe.ts'
 import { mailer, MemoryMailer } from '../src/mail.ts'
+import { missedNotices } from '../src/notices.ts'
 import { billableMinutes } from '../src/billing/minutes.ts'
 import { FakeEsl, FakePayments, fakeSpeak, testDb, until, wait } from './helpers.ts'
 import { refusedByStripe, stripePayments } from '../src/billing/payments.ts'
@@ -255,6 +256,38 @@ test('password reset: the same answer for any address, capped, a link works once
   await t.admin('update tenants set suspended_at = now() where id = $1', [other.id]); x = await forgot('eve@example.com', c); assert.equal((await c('/api/password/reset', { token: x, password: NEW })).statusCode, 200); assert.equal((await login('eve@example.com', NEW)).json().code, 'paused', 'a paused company stays paused')
   await t.admin('update tenants set suspended_at = null where id = $1', [other.id]); await t.admin('delete from user_totp'); await t.admin('update users set operator = false'); await t.admin('delete from password_resets')
   for (const k of kept) await t.admin('update users set password_hash = $2 where email = $1', [k.email, k.password_hash]); await app.close()
+})
+test('mail: missed calls and voicemails reach the people they were for, the switch works, at most 20 an hour', async () => {
+  const [annId, bobId] = co.users, CALLER = '+13055550191', mail = new MemoryMailer(), tos = () => mail.sent.map(m => m.to).sort(), off = (on: boolean, ...ids: string[]) => t.admin('update users set mail_missed = $2 where id = any($1)', [ids, on])
+  calls.on('ended', missedNotices(t.db, mail, ORIGIN)); await t.admin("insert into contacts (tenant_id, name, phone) values ($1,'Pat Lee',$2) on conflict (tenant_id, phone) do update set name = 'Pat Lee'", [co.id, CALLER])
+  const made = async (status: string, who: { direct?: string; dept?: string }) => (await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, status, ended_at, direct_user_id, department_id) values ($1,'in',$2,$3,'bulkvs',$4,now(),$5,$6) returning id", [co.id, CALLER, LINE, status, who.direct ?? null, who.dept ?? null]))[0].id as string
+  const end = async (status: string, who: { direct?: string; dept?: string }, secs = 0) => { const id = await made(status, who); calls.emit('ended', co.id, id, status, secs); return id }
+  const settle = async (n: number) => { await until(() => mail.sent.length >= n); await wait(60); assert.equal(mail.sent.length, n, tos().join()) }
+  // A real department call that nobody takes: the member with the switch off gets nothing. The time is in the company's zone.
+  await t.admin('update users set mail_missed = (id = any($2)) where tenant_id = $1', [co.id, co.users]) // people other tests added to Sales stay quiet
+  await off(false, bobId); await t.admin("update tenants set tz = 'America/Chicago' where id = $1", [co.id])
+  online.clear(); const { uuid, done } = await ring(); await done; esl.drop(uuid); await until(async () => (await lastIn()).ended_at); const r = await lastIn(); assert.equal(r.status, 'missed')
+  await settle(1); assert.deepEqual(tos(), ['ann@example.com']); let m = mail.sent[0]
+  assert.match(m.subject, /Missed call/); assert.ok(m.text.includes(`${ORIGIN}/app.html#/history/${r.id}`) && m.text.includes('(305) 555-0123') && m.text.includes('(954) 555-0140') && m.text.includes('Sales') && /C[SD]T/.test(m.text) && m.text.includes('My settings'), m.text)
+  assert.equal(m.text.match(/https?:\/\//g)?.length, 1, 'one link per mail'); await t.admin("update tenants set tz = 'America/New_York' where id = $1", [co.id])
+  // The person a direct call was for, once, with the contact's name.
+  mail.sent.length = 0; await off(true, bobId); const d = await end('missed', { direct: bobId }); await settle(1); assert.deepEqual(tos(), ['bob@example.com']); assert.ok(mail.sent[0].text.includes('Pat Lee') && mail.sent[0].text.includes(`#/history/${d}`))
+  // A voicemail says how long it is and quotes the start of a finished transcript.
+  mail.sent.length = 0; const said = 'Hi, this is Pat about the quote. ' + 'x'.repeat(400), v = await made('voicemail', { direct: annId })
+  await t.admin("insert into recordings (call_id, tenant_id, kind, path) values ($1,$2,'voicemail','v.wav')", [v, co.id]); await t.admin("update transcripts set status = 'done', body = $2 where call_id = $1", [v, said])
+  calls.emit('ended', co.id, v, 'voicemail', 42); await settle(1); m = mail.sent[0]; assert.equal(m.to, 'ann@example.com'); assert.match(m.subject, /voicemail/i)
+  assert.ok(m.text.includes('42 seconds') && m.text.includes(said.slice(0, 300)) && !m.text.includes(said.slice(0, 301)) && m.text.includes(`#/history/${v}`), m.text)
+  // Answered and outgoing calls, and people who turned it off, get nothing.
+  mail.sent.length = 0; await end('answered', { direct: annId }); await end('answered', { dept: co.dept }); await off(false, annId, bobId); await end('missed', { dept: co.dept }); await end('voicemail', { direct: annId }, 30)
+  const out = (await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, status, ended_at, user_id) values ($1,'out',$2,$3,'bulkvs','no-answer',now(),$4) returning id", [co.id, CALLER, LINE, annId]))[0].id; await off(true, annId, bobId); calls.emit('ended', co.id, out, 'missed', 0)
+  await wait(150); assert.equal(mail.sent.length, 0)
+  // The switch in My settings.
+  const app = web(), ann = await client(app, 'ann@example.com'); assert.equal((await ann.get('/api/me/line')).json().mailMissed, true); assert.equal((await ann.patch('/api/me/line', { mailMissed: false })).json().mailMissed, false)
+  assert.deepEqual((await t.admin('select mail_missed from users where id = any($1) order by email', [co.users])).map(x => x.mail_missed), [false, true]); await ann.patch('/api/me/line', { mailMissed: true }); await app.close()
+  // 21 missed calls in an hour: 20 mails and one line in the log.
+  calls.removeAllListeners('ended'); const capped = new MemoryMailer(), logged: string[] = [], warn = console.warn; calls.on('ended', missedNotices(t.db, capped, ORIGIN)); console.warn = (...a: unknown[]) => { logged.push(a.join(' ')) }
+  try { for (let i = 0; i < 21; i++) await end('missed', { direct: annId }); await until(() => capped.sent.length >= 20); await wait(150) } finally { console.warn = warn }
+  assert.equal(capped.sent.length, 20); assert.equal(logged.filter(l => l.includes('notices')).length, 1, logged.join('\n')); await t.admin('update users set mail_missed = true')
 })
 test('admin: removing a person locks them out at once, the last admin stays', async () => {
   const app = web(), ann = await client(app, 'ann@example.com'), cyId = (await t.admin("select id from users where email = 'cy@example.com'"))[0].id, cy = await client(app, 'cy@example.com')

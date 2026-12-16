@@ -874,6 +874,7 @@ export class Calls extends EventEmitter {
     } catch (e) { console.error('saving call:', (e as Error).message) }
     this.tell(c, people, shown)
     this.emit('saved', c.tenantId, c.id, c.userId)
+    this.emit('ended', c.tenantId, c.id, status, c.voicemailAt ? Math.round((Date.now() - c.voicemailAt) / 1000) : 0)
   }
   liveCount() { return this.live.size + this.intercoms.size }
   /** For the watcher. Never throws: a broken database is part of the answer. */

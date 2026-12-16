@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react'
-import { Btn, Empty, Field } from '../components/ui'
+import { Btn, Empty, Field, Toggle } from '../components/ui'
 import { fmtPhone } from '../lib'
 import { toast, useStore } from '../store'
 import { api } from './api'
 import { WeekHours, WORKWEEK, type Week } from './DeptEditor'
 import { VoiceText } from './Sounds'
 
-interface Line { ringOn: 'auto' | 'app' | 'desk' | 'both'; hasDesk: boolean; shift: Week | null; ringSecs: number; hours: Week | null; greeting: string; missedTo: string | null; mobile: string; mobileMode: 'off' | 'missed' | 'both'; numbers: string[]; tz: string; defaultGreeting: string }
+interface Line { ringOn: 'auto' | 'app' | 'desk' | 'both'; hasDesk: boolean; shift: Week | null; ringSecs: number; hours: Week | null; greeting: string; missedTo: string | null; mobile: string; mobileMode: 'off' | 'missed' | 'both'; mailMissed: boolean; numbers: string[]; tz: string; defaultGreeting: string }
 /** When this person works. Outside these hours department calls skip them, the same as "Off shift". */
 export function MyShift() {
   const [d, setD] = useState<Line>(), [w, setW] = useState<Week | null>(null), [err, setErr] = useState(''), [busy, setBusy] = useState(false)
@@ -29,6 +29,8 @@ export function MyLine() {
     try { take(await api<Line>('/me/line', { ringSecs: d.ringSecs, hours: d.hours, greeting: d.greeting, missedTo: d.missedTo, mobile: d.mobile, mobileMode: d.mobileMode }, 'PATCH')); setDirty(false); toast('Saved.') } catch (e) { setErr((e as Error).message) } finally { setBusy(false) }
   }
   const ring = async (ringOn: Line['ringOn']) => { setErr(''); try { take(await api<Line>('/me/line', { ringOn }, 'PATCH')); toast('Saved.') } catch (e) { setErr((e as Error).message) } }
+  // Saved at once and kept apart from the form, so it never sends unsaved line settings along.
+  const mailMe = async (mailMissed: boolean) => { setErr(''); try { const x = await api<Line>('/me/line', { mailMissed }, 'PATCH'); setD({ ...d, mailMissed: x.mailMissed }); toast(mailMissed ? 'Saved. We mail you about missed calls and voicemails.' : 'Saved. No more mail about missed calls.') } catch (e) { setErr((e as Error).message) } }
   return <>{d.hasDesk && <section className="panel pad stack"><h2>Where my calls ring</h2><div className="seg" role="group" aria-label="Where my calls ring">{([['auto', 'Desk phone while it is on'], ['desk', 'Only the desk phone'], ['app', 'Only the app'], ['both', 'Both at once']] as const).map(([k, l]) => <button type="button" key={k} aria-pressed={d.ringOn === k} onClick={() => void ring(k)}>{l}</button>)}</div><small>{{ auto: 'When your desk phone is off, calls ring in the app.', desk: 'The app never rings. When the desk phone is off, you get no department calls.', app: 'The desk phone stays quiet, but you can still dial out on it.', both: 'Whichever you answer first takes the call. The other stops ringing.' }[d.ringOn]}</small></section>}<p>{d.numbers.length ? <>Customers reach you directly at <b>{d.numbers.map(fmtPhone).join(', ')}</b>.</> : 'You have no number of your own yet. An admin can give you one. These settings already apply when a colleague transfers a call to you.'}</p>
     <section className="panel pad stack"><h2>When it rings</h2><div className="seg" role="group" aria-label="Hours"><button type="button" aria-pressed={!d.hours} onClick={() => set({ hours: null })}>Always</button><button type="button" aria-pressed={!!d.hours} onClick={() => set({ hours: WORKWEEK })}>On a schedule</button></div>{d.hours && <WeekHours value={d.hours} tz={d.tz} onChange={hours => set({ hours })} />}
       <Field label={`Ring me for ${d.ringSecs} seconds`}><input type="range" min={10} max={45} step={5} value={d.ringSecs} onChange={e => set({ ringSecs: +e.target.value })} /></Field></section>
@@ -36,5 +38,6 @@ export function MyLine() {
       {d.mobileMode !== 'off' && <><Field label="Mobile number" hint="You will hear a short message. Press 1 to take the call."><input inputMode="tel" autoComplete="tel" value={d.mobile} onChange={e => set({ mobile: e.target.value })} /></Field><small>Your mobile shows the company number, not the customer’s. These calls are recorded too and count toward the company’s daily limit.</small></>}</section>
     <section className="panel pad stack"><h2>When I do not answer</h2><Field label="Send the customer to"><select value={d.missedTo ?? ''} onChange={e => set({ missedTo: e.target.value || null })}><option value="">My voicemail</option>{depts.map(x => <option key={x.id} value={x.id}>{x.name}</option>)}</select></Field>
       {!d.missedTo && <><VoiceText label="Voicemail greeting" placeholder={d.defaultGreeting} value={d.greeting} onChange={greeting => set({ greeting })} onError={setErr} /></>}</section>
+    <section className="panel"><Toggle label="Mail me about missed calls and voicemails" hint="Calls to your number and to your departments. At most 20 mails an hour." value={d.mailMissed} onChange={v => void mailMe(v)} /></section>
     {err && <p role="alert" style={{ color: 'var(--bad)' }}>{err}</p>}<div><Btn kind="primary" disabled={busy || !dirty} onClick={() => void save()}>Save</Btn></div></>
 }

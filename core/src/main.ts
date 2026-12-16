@@ -7,6 +7,7 @@ import { build, buildDirectory } from './server.ts'
 import { deskDirectory, watchPhoneLogins } from './devices.ts'
 import { housekeeping } from './housekeeping.ts'
 import { mailer } from './mail.ts'
+import { missedNotices } from './notices.ts'
 import { paymentsFromEnv } from './billing/payments.ts'
 import { billingClock } from './billing/clock.ts'
 import { withSounds } from './sounds.ts'
@@ -30,6 +31,7 @@ if (!process.env.MAIL_URL && pay) { console.error('Missing MAIL_URL in the envir
 if (!process.env.MAIL_URL) console.warn('MAIL_URL is empty: mail is only written to the log')
 const mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${domain}>`)
 const web = build(db, calls, logins, { origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, mail, operatorMail: process.env.OPERATOR_MAIL || undefined })
+calls.on('ended', missedNotices(db, mail, 'https://' + domain))
 const dir = buildDirectory(logins, env('DIRECTORY_SECRET'), () => calls.status(), (tenantId, callId) => calls.emit('saved', tenantId, callId), (tenantId, contactId) => calls.emit('contact', tenantId, contactId), (user, asked) => deskDirectory(db, vault, domain, user, asked))
 const inbound = inboundServer(c => void calls.incoming(c).catch(e => console.error('incoming call:', e.message)))
 await dir.listen({ host: '127.0.0.1', port: 8081 })
