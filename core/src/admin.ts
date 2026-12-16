@@ -42,6 +42,20 @@ export function inviteRoutes(app: FastifyInstance, db: Db) {
   })
 }
 
+/** Everything the admin screens show, for the company the query runs under. Reads only, and nothing secret: no keys, tokens or passwords. Support sees the same while the company allows it. */
+export const readAdmin = async (q: Query) => { const holidays = await q("select id, name, to_char(date, 'YYYY-MM-DD') date, yearly, office_id \"officeId\" from holidays order by date"), tz = (await q('select tz from tenants'))[0].tz, offices = await q('select id, name, tz from offices order by name'); return { offices,
+      holidays, texts: DEFAULT_TEXT,
+      company: (await q(`select name, max_calls "maxCalls", max_calls_per_minute "perMinute", max_spend_per_day::float "maxSpend", calling_enabled "callingEnabled", calls_ceiling "callsCeiling", spend_ceiling::float "spendCeiling", can_add_numbers "canAddNumbers", hidden_callers "hiddenCallers", tz, drop_text "dropText", survey_enabled "surveyOn", survey_text "surveyText", require_totp "requireTotp", keep_recordings_days "keepDays", call_from "callFrom", call_to "callTo", max_attempts "maxAttempts", wrap_seconds "wrapSecs",
+        (select coalesce(sum(cost_estimate), 0)::float from calls where started_at > now() - interval '24 hours') "spentToday" from tenants`))[0],
+      owner: (await q('select id, name from users where owner'))[0] ?? null,
+      people: await q(`select u.id, u.name, u.email, u.role, u.owner, u.team_only "teamOnly", u.active, u.office_id "officeId", coalesce(u.extension, '') extension, u.skills, coalesce((select confirmed from totp_get(u.id)), false) totp, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u order by u.active desc, u.name`),
+      departments: (await q(`select d.id, d.name, d.ring_seconds "ringSecs", d.hours, d.closed_department_id "closedTo", d.greeting, d.closed_text "closedText", d.menu_text "menuText", d.menu, d.ring_mode "ringMode", d.wait_seconds "waitSecs", d.wait_text "waitText", d.offer_callback "callBack", d.areas, d.office_id "officeId", coalesce(d.extension, '') extension, d.skill_wait "skillWait", coalesce((select json_agg(m.user_id order by m.position, m.user_id) from department_members m where m.department_id = d.id), '[]') "memberIds" from departments d order by d.name`)).map(d => ({ ...d, open: isOpen(d.hours, (holidays as (Holiday & { officeId: string | null })[]).filter(h => !h.officeId || h.officeId === d.officeId), offices.find(o => o.id === d.officeId)?.tz ?? tz) })),
+      numbers: await q(`select e164 id, e164, carrier, department_id "deptId", user_id "userId", local_pool "pool", active, skill from numbers order by active desc, local_pool, e164`),
+      dnc: await q(`select d.phone id, d.phone, d.reason, d.created_at at, u.name "by" from dnc_entries d left join users u on u.id = d.created_by order by d.created_at desc limit 2000`),
+      blocked: await q(`select b.phone id, b.phone, b.hits, b.last_at "lastAt", b.created_at at, u.name "by" from blocked_callers b left join users u on u.id = b.created_by order by b.created_at desc limit 2000`),
+      audit: await q(`select a.id::text, a.at, a.action, a.detail, coalesce(u.name, 'System') who from audit_log a left join users u on u.id = a.user_id order by a.id desc limit 500`),
+} }
+
 export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks, mail: Mailer, origin: string) {
   root.register(async app => {
     app.addHook('preHandler', async (req, reply: FastifyReply) => { if (req.user?.role !== 'admin') return reply.code(403).send({ code: 'role', message: 'Only admins can change company settings.' }) })
@@ -76,18 +90,16 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks, ma
     }
     const invite = async (q: Query, userId: string) => { const t = token(); if (!(await q('select invite_create($1,$2,$3) ok', [sha256(t), userId, new Date(Date.now() + INVITE_HOURS * 3600_000)]))[0].ok) throw new Refused('Person not found.', 404); return { invite: t, hours: INVITE_HOURS } }
 
-    app.get('/api/admin', async req => db.tenant(me(req).tenantId, async q => { const holidays = await q("select id, name, to_char(date, 'YYYY-MM-DD') date, yearly, office_id \"officeId\" from holidays order by date"), tz = (await q('select tz from tenants'))[0].tz, offices = await q('select id, name, tz from offices order by name'); return { offices,
-      holidays, texts: DEFAULT_TEXT,
-      company: (await q(`select name, max_calls "maxCalls", max_calls_per_minute "perMinute", max_spend_per_day::float "maxSpend", calling_enabled "callingEnabled", calls_ceiling "callsCeiling", spend_ceiling::float "spendCeiling", can_add_numbers "canAddNumbers", hidden_callers "hiddenCallers", tz, drop_text "dropText", survey_enabled "surveyOn", survey_text "surveyText", require_totp "requireTotp", keep_recordings_days "keepDays", call_from "callFrom", call_to "callTo", max_attempts "maxAttempts", wrap_seconds "wrapSecs",
-        (select coalesce(sum(cost_estimate), 0)::float from calls where started_at > now() - interval '24 hours') "spentToday" from tenants`))[0],
-      owner: (await q('select id, name from users where owner'))[0] ?? null,
-      people: await q(`select u.id, u.name, u.email, u.role, u.owner, u.team_only "teamOnly", u.active, u.office_id "officeId", coalesce(u.extension, '') extension, u.skills, coalesce((select confirmed from totp_get(u.id)), false) totp, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u order by u.active desc, u.name`),
-      departments: (await q(`select d.id, d.name, d.ring_seconds "ringSecs", d.hours, d.closed_department_id "closedTo", d.greeting, d.closed_text "closedText", d.menu_text "menuText", d.menu, d.ring_mode "ringMode", d.wait_seconds "waitSecs", d.wait_text "waitText", d.offer_callback "callBack", d.areas, d.office_id "officeId", coalesce(d.extension, '') extension, d.skill_wait "skillWait", coalesce((select json_agg(m.user_id order by m.position, m.user_id) from department_members m where m.department_id = d.id), '[]') "memberIds" from departments d order by d.name`)).map(d => ({ ...d, open: isOpen(d.hours, (holidays as (Holiday & { officeId: string | null })[]).filter(h => !h.officeId || h.officeId === d.officeId), offices.find(o => o.id === d.officeId)?.tz ?? tz) })),
-      numbers: await q(`select e164 id, e164, carrier, department_id "deptId", user_id "userId", local_pool "pool", active, skill from numbers order by active desc, local_pool, e164`),
-      dnc: await q(`select d.phone id, d.phone, d.reason, d.created_at at, u.name "by" from dnc_entries d left join users u on u.id = d.created_by order by d.created_at desc limit 2000`),
-      blocked: await q(`select b.phone id, b.phone, b.hits, b.last_at "lastAt", b.created_at at, u.name "by" from blocked_callers b left join users u on u.id = b.created_by order by b.created_at desc limit 2000`),
-      audit: await q(`select a.id::text, a.at, a.action, a.detail, coalesce(u.name, 'System') who from audit_log a left join users u on u.id = a.user_id order by a.id desc limit 500`),
-    } }))
+    app.get('/api/admin', async req => db.tenant(me(req).tenantId, readAdmin))
+
+    // Support may read these settings, read-only, while the owner's window is open. Every view lands in this company's audit log.
+    const onlyOwner = async (q: Query, u: Person) => { if (!(await q('select 1 from users where id = $1 and owner and active', [u.id])).length) throw new Refused('Only the owner of the company can open or close support access.', 403) }
+    app.get('/api/admin/support-access', async req => db.tenant(me(req).tenantId, async q => ({ until: (await q('select until from support_grants where revoked_at is null and until > now() order by until desc limit 1'))[0]?.until ?? null, mayChange: !!(await q('select 1 from users where id = $1 and owner', [me(req).id])).length })))
+    app.post<{ Body: { hours: number } }>('/api/admin/support-access', { schema: { body: body(['hours'], { hours: { enum: [1, 24, 72] } }) } }, async req => {
+      const u = me(req), hours = req.body.hours
+      return change(u, 'support_access_granted', { hours }, async q => { await onlyOwner(q, u); await q('update support_grants set revoked_at = now() where revoked_at is null and until > now()'); return (await q("insert into support_grants (tenant_id, granted_by, until) values ($1,$2, now() + $3 * interval '1 hour') returning until", [u.tenantId, u.id, hours]))[0] })
+    })
+    app.delete('/api/admin/support-access', async req => { const u = me(req); return change(u, 'support_access_revoked', {}, async q => { await onlyOwner(q, u); if (!(await q('update support_grants set revoked_at = now() where revoked_at is null and until > now() returning id')).length) throw new Refused('Support access is not open.'); return { ok: true } }) })
 
     app.post<{ Body: { name: string; email: string; role: string; deptIds: string[]; officeId?: string | null; extension?: string; skills?: string[]; teamOnly?: boolean } }>('/api/admin/people', { schema: { body: body(['name', 'email', 'role', 'deptIds'], { name: str(120, 1), email, role, deptIds: ids, officeId: dept, extension: ext, skills, teamOnly: { type: 'boolean' } }) } }, async req => {
       const u = me(req), b = req.body, unusable = await hashPassword(token())
