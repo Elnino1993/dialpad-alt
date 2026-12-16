@@ -16,7 +16,7 @@ import type { Status } from './watch.ts'
 import type { LiveAudio } from './live/audio.ts'
 import { checkPin } from './rooms.ts'
 
-export interface Config { sipDomain: string; soundsDir: string; recordingsDir: string; maxCallSeconds: number; speak: Speak; menuWait?: number; digitWait?: number; queueTick?: number; /** When a parked customer rings back. */ parkBack?: number; /** Shorter calls are not rated. */ surveyAfter?: number; /** How long a caller on the rooms line may take for a room code or a PIN. */ roomWait?: number }
+export interface Config { sipDomain: string; soundsDir: string; recordingsDir: string; maxCallSeconds: number; speak: Speak; menuWait?: number; digitWait?: number; queueTick?: number; /** When a parked customer rings back. */ parkBack?: number; /** Shorter calls are not rated. */ surveyAfter?: number; /** How long a caller on the rooms line may take for a room code or a PIN. */ roomWait?: number; /** The most people in one room (ROOMS_MAX_MEMBERS). */ roomMax?: number }
 export type LiveState = 'connecting' | 'queued' | 'ringing' | 'notice' | 'active' | 'voicemail' | 'parked'
 interface Live {
   id: string; tenantId: string; dir: 'in' | 'out'; customer: string; line: string; carrier: string; state: LiveState; startedAt: number; answeredAt?: number
@@ -35,9 +35,13 @@ interface Live {
   roomCall?: boolean; roomId?: string
 }
 /** A conference room in use: everyone let in, also those still hearing the notice or waiting for the host. */
-interface RoomRun { id: string; tenantId: string; name: string; record: boolean; waitForHost: boolean; members: Map<string, { c: Live; host: boolean; inside: boolean }>; hostSeen: boolean; locked: boolean; recording?: { rel: string; at: number } }
-/** At most this many rooms of one company are in use at once, and this many people are in one room. */
-const ROOMS_AT_ONCE = 3, ROOM_SIZE_MAX = 25
+interface RoomRun { id: string; tenantId: string; name: string; record: boolean; waitForHost: boolean; members: Map<string, { c: Live; host: boolean; inside: boolean }>; hostSeen: boolean; locked: boolean; recording?: RoomRecording; /** Ends the meeting at its time limit. */ timer?: NodeJS.Timeout }
+/** ready: whether FreeSWITCH took the record command; the file is kept only then. */
+interface RoomRecording { rel: string; at: number; ready: Promise<boolean> }
+/** What a caller on the rooms line has typed and not used yet. */
+interface Pad { buf: string; last: number; gone: boolean; speaking: boolean; wake(): void; close(): void }
+/** Rooms of one company in use at once; failed tries of one calling number within an hour; wrong PINs for one room within an hour before it is locked. */
+const ROOMS_AT_ONCE = 3, CALLER_TRIES = 6, ROOM_TRIES = 10
 /** Someone added to a group call. key is what screens use to point at them. */
 interface Member { key: string; uuid: string; userId?: string; phone?: string; name: string; state: 'ringing' | 'in'; muted: boolean; answeredAt?: number }
 export interface MemberView { key: string; userId?: string; phone?: string; name: string; state: Member['state']; muted: boolean }
@@ -468,77 +472,89 @@ export class Calls extends EventEmitter {
   }
 
   // ---------- conference rooms: callers on the rooms line type the room code and the PIN
-  /** Three tries in all. Nothing tells the caller whether the room code or the PIN was wrong, or that the room is locked. */
+  /** Three tries in all. Nothing tells the caller whether the room code or the PIN was wrong, that the room is locked, or that this number has tried too often. */
   private async room(c: Live): Promise<void> {
     c.record = false // this leg is never recorded on its own; a room that records does it for the whole meeting
+    await this.quiet(`sched_hangup +${this.cfg.maxCallSeconds} ${c.customerUuid} ALLOTTED_TIMEOUT`) // from the answer: nobody waits for a host, or anything else, for ever
     for (let i = 0; i < 3; i++) {
       if (i) { await this.say(c, DEFAULT_TEXT.roomWrong); if (c.over) return }
-      const code = await this.typed(c, DEFAULT_TEXT.roomCode); if (c.over) return
-      const pin = await this.typed(c, DEFAULT_TEXT.roomPin); if (c.over) return
+      // One listener for the whole try, so a caller who types the code, pound, the PIN and pound at once is understood.
+      const pad = this.keypad(c.customerUuid); let code: string, pin: string
+      try { code = await this.typed(c, pad, DEFAULT_TEXT.roomCode); if (c.over) return; pin = await this.typed(c, pad, DEFAULT_TEXT.roomPin); if (c.over) return } finally { pad.close() }
       const r = await this.roomPin(c, code, pin); if (c.over) return
       if (r) return this.enterRoom(c, r.room, r.host)
     }
     void this.log(c, 'room_refused', { why: 'tries' })
     await this.say(c, DEFAULT_TEXT.roomBye); await this.end(c, 'failed', 'ROOM_REFUSED')
   }
-  /** Plays a question and collects digits until pound, or until the caller has pressed nothing for a while. A key during the question cuts it short. */
-  private async typed(c: Live, text: string): Promise<string> {
-    const leg = c.customerUuid, file = await this.cfg.speak(text); let got = '', done = false, speaking = true, last = 0, wake = () => {}
+  /** The keys of one leg in the order they came, so nothing typed ahead is lost. A key while a question plays cuts the question short. */
+  private keypad(leg: string): Pad {
+    const pad: Pad = { buf: '', last: 0, gone: false, speaking: false, wake: () => {}, close: () => {} }
     const on = (e: Headers) => {
-      if (e['Unique-ID'] !== leg || done) return
-      if (e['Event-Name'] === 'CHANNEL_HANGUP_COMPLETE') done = true
+      if (e['Unique-ID'] !== leg) return
+      if (e['Event-Name'] === 'CHANNEL_HANGUP_COMPLETE') pad.gone = true
       else if (e['Event-Name'] === 'DTMF') {
-        const d = e['DTMF-Digit'] ?? ''; if (d === '#') done = true; else if (/^[0-9]$/.test(d) && got.length < 16) got += d
-        last = Date.now(); if (speaking) { speaking = false; void this.quiet(`uuid_break ${leg} all`) }
+        const d = e['DTMF-Digit'] ?? ''; if (/^[0-9#]$/.test(d) && pad.buf.length < 40) pad.buf += d
+        pad.last = Date.now(); if (pad.speaking) { pad.speaking = false; void this.quiet(`uuid_break ${leg} all`) }
       } else return
-      wake()
+      pad.wake()
     }
-    this.esl.on('event', on)
-    try {
-      if (!c.over) await this.play(leg, file); speaking = false
-      const from = Date.now(), wait = this.cfg.roomWait ?? 10_000
-      while (!done && !c.over) { const left = Math.max(last, from) + wait - Date.now(); if (left <= 0) break; await new Promise<void>(r => { const t = setTimeout(r, left); wake = () => { clearTimeout(t); r() } }) }
-      return got
-    } finally { this.esl.off('event', on) }
+    this.esl.on('event', on); pad.close = () => this.esl.off('event', on); return pad
   }
-  /** The room for a code and a PIN, and whether it is the host's PIN. Both PINs are always checked, so the time taken tells neither a wrong room code from a wrong PIN nor whether the room has a host PIN. */
+  /** One entry, ended by pound or by a while without keys. The question is skipped when the caller is already typing. */
+  private async typed(c: Live, pad: Pad, text: string): Promise<string> {
+    if (!pad.buf) { const file = await this.cfg.speak(text); pad.speaking = !pad.buf; if (pad.speaking && !c.over) await this.play(c.customerUuid, file); pad.speaking = false }
+    const from = Date.now(), wait = this.cfg.roomWait ?? 10_000
+    while (!pad.buf.includes('#') && !pad.gone && !c.over) { const left = Math.max(pad.last, from) + wait - Date.now(); if (left <= 0) break; await new Promise<void>(r => { const t = setTimeout(r, left); pad.wake = () => { clearTimeout(t); r() } }) }
+    const i = pad.buf.indexOf('#'), entry = i < 0 ? pad.buf : pad.buf.slice(0, i); pad.buf = i < 0 ? '' : pad.buf.slice(i + 1)
+    return entry.slice(0, 16)
+  }
+  /** The room for a code and a PIN, and whether it is the host's PIN. Both PINs are always checked, so the time taken tells neither a wrong room code from a wrong PIN nor whether the room has a host PIN.
+   * A number that failed too often in the last hour gets nowhere, whatever it types. */
   private async roomPin(c: Live, code: string, pin: string): Promise<{ room: Row; host: boolean } | null> {
-    const r = /^[0-9]{6}$/.test(code) ? (await this.db.tenant(c.tenantId, q => q('select id, name, owner_id, guest_pin_hash, host_pin_hash, wait_for_host, record, size, coalesce(locked_until > now(), false) locked from conference_rooms where code = $1', [code])))[0] : undefined
+    const { r, blocked } = await this.db.tenant(c.tenantId, async q => ({
+      r: /^[0-9]{6}$/.test(code) ? (await q('select id, name, owner_id, guest_pin_hash, host_pin_hash, wait_for_host, record, size, coalesce(locked_until > now(), false) locked from conference_rooms where code = $1', [code]))[0] : undefined,
+      blocked: (await q("select count(*)::int n from room_caller_failures where caller = $1 and at > now() - interval '1 hour'", [c.customer]))[0].n >= CALLER_TRIES,
+    }))
     const guest = await checkPin(r?.guest_pin_hash, pin), host = await checkPin(r?.host_pin_hash, pin)
-    if (!r || r.locked) return null // a room locked after too many wrong PINs sounds like one more wrong PIN
-    if (/^[0-9]{4,8}$/.test(pin) && (guest || host)) return { room: r, host }
-    await this.wrongPin(c, r); return null
+    if (!blocked && r && !r.locked && /^[0-9]{4,8}$/.test(pin) && (guest || host)) return { room: r, host }
+    // Counted after the answer, so a wrong PIN for a real room takes no longer than a wrong room code. A locked room sounds like one more wrong PIN.
+    if (!blocked) void this.failed(c, r && !r.locked ? r : undefined).catch(e => console.error('room PIN:', e.message))
+    return null
   }
-  /** Ten wrong PINs for one room within an hour lock dial-in to it for an hour. Its owner and the admins are told; the audit log keeps it. */
-  private async wrongPin(c: Live, r: Row) {
+  /** A failed try counts against the calling number, and a wrong PIN also against its room: ten within an hour lock dial-in to the room for an hour. Its owner and the admins are told; the audit log keeps it. */
+  private async failed(c: Live, r?: Row) {
     const told = await this.db.tenant(c.tenantId, async q => {
+      await q("delete from room_caller_failures where caller = $1 and at < now() - interval '1 hour'", [c.customer]); await q('insert into room_caller_failures (tenant_id, caller) values ($1,$2)', [c.tenantId, c.customer])
+      // The room's row is locked first, so wrong PINs at the same moment are counted one after the other and only one of them locks the room.
+      if (!r || !(await q('select 1 from conference_rooms where id = $1 and (locked_until is null or locked_until <= now()) for update', [r.id])).length) return null
       await q("delete from room_pin_failures where room_id = $1 and at < now() - interval '1 hour'", [r.id]); await q('insert into room_pin_failures (tenant_id, room_id) values ($1,$2)', [c.tenantId, r.id])
-      const hit = await q(`update conference_rooms set locked_until = now() + interval '1 hour' where id = $1 and (locked_until is null or locked_until <= now())
-        and (select count(*) from room_pin_failures where room_id = $1 and at > now() - interval '1 hour') >= 10 returning id`, [r.id]); if (!hit.length) return null
-      await q('delete from room_pin_failures where room_id = $1', [r.id])
+      if ((await q('select count(*)::int n from room_pin_failures where room_id = $1', [r.id]))[0].n < ROOM_TRIES) return null
+      await q("update conference_rooms set locked_until = now() + interval '1 hour' where id = $1", [r.id]); await q('delete from room_pin_failures where room_id = $1', [r.id])
       await q("insert into audit_log (tenant_id, action, detail) values ($1,'room_locked',$2)", [c.tenantId, JSON.stringify({ id: r.id, name: r.name })])
       return (await q("select id from users where active and (role = 'admin' or id = $1)", [r.owner_id])).map(u => u.id as string)
     })
-    if (told) { void this.log(c, 'room_locked', { room: r.id }); this.emit('live-to', c.tenantId, told, 'room-locked', { roomId: r.id, name: r.name }) }
+    if (told) { void this.log(c, 'room_locked', { room: r!.id }); this.emit('live-to', c.tenantId, told, 'room-locked', { roomId: r!.id, name: r!.name }) }
   }
   /** A room that is closed by its host, full, or one more than the company may use at once refuses the caller. Otherwise: the recording notice, the wait for the host, the room. */
   private async enterRoom(c: Live, r: Row, host: boolean) {
     const run: RoomRun = this.rooms.get(r.id) ?? { id: r.id, tenantId: c.tenantId, name: 'rm' + r.id.replace(/-/g, ''), record: r.record, waitForHost: r.wait_for_host, members: new Map(), hostSeen: false, locked: false }
     const inUse = [...this.rooms.values()].filter(x => x.tenantId === c.tenantId).length
-    const no = run.locked ? ['roomClosed', 'ROOM_CLOSED'] as const : run.members.size >= Math.min(r.size, ROOM_SIZE_MAX) ? ['roomFull', 'ROOM_FULL'] as const : !this.rooms.has(r.id) && inUse >= ROOMS_AT_ONCE ? ['roomsBusy', 'ROOMS_BUSY'] as const : null
+    const no = run.locked ? ['roomClosed', 'ROOM_CLOSED'] as const : run.members.size >= Math.min(r.size, this.cfg.roomMax ?? 25) ? ['roomFull', 'ROOM_FULL'] as const : !this.rooms.has(r.id) && inUse >= ROOMS_AT_ONCE ? ['roomsBusy', 'ROOMS_BUSY'] as const : null
     if (c.over) return
     if (no) { void this.log(c, 'room_refused', { room: r.id, why: no[1] }); await this.say(c, DEFAULT_TEXT[no[0]]); return this.end(c, 'failed', no[1]) }
     // Taken without a pause after the checks above, so two callers cannot both take the last seat or the last room.
-    const m = { c, host, inside: false }; run.members.set(c.id, m); this.rooms.set(r.id, run); c.roomId = r.id; c.record = run.record
+    const m = { c, host, inside: false }; run.members.set(c.id, m); c.roomId = r.id; c.record = run.record
+    if (!this.rooms.has(r.id)) { this.rooms.set(r.id, run); run.timer = setTimeout(() => void this.timeUp(run).catch(e => console.error('room time limit:', e.message)), this.cfg.maxCallSeconds * 1000); run.timer.unref() } // a meeting is as long as any call may be
     await this.db.tenant(c.tenantId, q => q('update calls set room_id = $2 where id = $1', [c.id, r.id])); void this.log(c, 'room', { room: r.id, host })
     if (run.record) { await this.say(c, DEFAULT_TEXT.notice); if (c.over) return } // everyone in a recorded room has to know, also who comes late
     if (run.waitForHost && !host && !run.hostSeen) {
-      // Only until the first host comes: when the host leaves later, the meeting goes on.
+      // Only until the first host comes: when the host leaves later, the meeting goes on. The music is ours, outside the room, so it is never in the recording.
       c.state = 'queued'; await this.say(c, DEFAULT_TEXT.roomWait); const stop = this.music(c)
       while (!c.over && !run.hostSeen) await new Promise(ok => setTimeout(ok, this.cfg.queueTick ?? 500))
       await stop(); if (c.over) return
     }
-    await this.quiet(`uuid_setvar ${c.customerUuid} socket_resume false`); await this.quiet(`sched_hangup +${this.cfg.maxCallSeconds} ${c.customerUuid} ALLOTTED_TIMEOUT`)
+    await this.quiet(`uuid_setvar ${c.customerUuid} socket_resume false`)
     if (!(await this.quiet(`uuid_transfer ${c.customerUuid} conference:${run.name}@rooms${host ? '+flags{moderator}' : ''} inline`)).startsWith('+OK')) return this.end(c, 'failed', 'ROOM')
     if (c.over) return
     m.inside = true; if (host) run.hostSeen = true
@@ -547,22 +563,34 @@ export class Calls extends EventEmitter {
     if (run.record && !run.recording) await this.recordRoom(run)
   }
   /** One file for the meeting, started once the room exists, that is, once its first member is in. Only a clear -ERR counts as failed: the answer's wording differs between versions. */
-  private async recordRoom(run: RoomRun) {
-    const rec = run.recording = { rel: `${run.tenantId}/room-${randomUUID()}.wav`, at: Date.now() } // claimed first, so two people coming in together start one recording
-    for (let i = 0; i < 30 && run.recording === rec && !(await this.members(run.name)).length; i++) await new Promise(ok => setTimeout(ok, 100))
-    if (run.recording !== rec) return
-    if ((await this.quiet(`conference ${run.name} record ${this.cfg.recordingsDir}/${rec.rel}`)).startsWith('-ERR') && run.recording === rec) { run.recording = undefined; console.error('room recording did not start:', run.id) }
+  private recordRoom(run: RoomRun) {
+    const rec: RoomRecording = run.recording = { rel: `${run.tenantId}/room-${randomUUID()}.wav`, at: Date.now(), ready: Promise.resolve(false) } // claimed first, so two people coming in together start one recording
+    rec.ready = (async () => {
+      for (let i = 0; i < 30 && run.recording === rec && !(await this.members(run.name)).length; i++) await new Promise(ok => setTimeout(ok, 100))
+      if (run.recording !== rec) return false
+      if (!(await this.quiet(`conference ${run.name} record ${this.cfg.recordingsDir}/${rec.rel}`)).startsWith('-ERR')) return true
+      console.error('room recording did not start:', run.id); if (run.recording === rec) run.recording = undefined; return false
+    })()
+    return rec.ready
   }
   /** A caller left their room. The last one out of the conference closes the meeting's recording; the last one of all ends the room's use. */
   private roomLeft(c: Live) {
     const run = c.roomId ? this.rooms.get(c.roomId) : undefined; if (!run?.members.delete(c.id)) return
-    if (run.recording && ![...run.members.values()].some(m => m.inside)) void this.roomRecorded(run).catch(e => console.error('room recording:', e.message))
-    if (!run.members.size) this.rooms.delete(run.id)
+    if (run.recording && ![...run.members.values()].some(m => m.inside)) { const rec = run.recording; run.recording = undefined; void this.roomRecorded(run, rec).catch(e => console.error('room recording:', e.message)) }
+    if (!run.members.size) { clearTimeout(run.timer); this.rooms.delete(run.id) }
   }
-  private async roomRecorded(run: RoomRun) {
-    const rec = run.recording!; run.recording = undefined
+  /** Kept only when the recording really started. */
+  private async roomRecorded(run: RoomRun, rec: RoomRecording) {
+    if (!await rec.ready) return
     await this.quiet(`conference ${run.name} norecord ${this.cfg.recordingsDir}/${rec.rel}`) // usually the room has closed with its last member, which ends the file anyway
     await this.db.tenant(run.tenantId, q => q('insert into room_recordings (tenant_id, room_id, path, started_at) values ($1,$2,$3,$4)', [run.tenantId, run.id, rec.rel, new Date(rec.at)]))
+  }
+  /** The meeting has lasted as long as any call may: everyone hears why, then the room ends. Nobody new comes in meanwhile. */
+  private async timeUp(run: RoomRun) {
+    if (this.rooms.get(run.id) !== run) return
+    run.locked = true; const file = await this.cfg.speak(DEFAULT_TEXT.roomTimeUp), all = [...run.members.values()].map(m => m.c)
+    await Promise.all(all.map(async c => { if (c.over) return; await this.quiet(`uuid_break ${c.customerUuid} all`); await this.play(c.customerUuid, file) }))
+    for (const c of all) if (!c.over) await this.end(c, c.state === 'active' ? 'answered' : 'failed', 'ROOM_TIME_LIMIT')
   }
   /** Closes a room in use to new people, or opens it again. Only for the room's current meeting. */
   lockRoom(tenantId: string, roomId: string, locked: boolean) { const run = this.rooms.get(roomId); if (!run || run.tenantId !== tenantId) return false; run.locked = locked; return true }

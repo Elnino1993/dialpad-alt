@@ -62,7 +62,7 @@ const BILLING = new Set(['/api/me', '/api/logout', '/api/totp/begin', '/api/totp
 /** Stripe signs its events instead of sending a session or our origin. */
 const STRIPE = '/stripe/webhook'
 /** The only addresses that work without signing in. */
-const OPEN = new Set(['/api/login', '/api/login/code', '/api/health', '/api/invite/check', '/api/invite/accept', '/api/password/forgot', '/api/password/reset', '/api/crm/zoho/callback', '/api/board', '/prov/:key/:file', '/api/plans', '/api/documents', '/api/documents/:kind/:version', '/api/signup/start', '/api/signup/confirm', '/api/signup/checkout', '/api/exports/:token', '/api/exports/:token/recordings/:id', STRIPE])
+const OPEN = new Set(['/api/login', '/api/login/code', '/api/health', '/api/invite/check', '/api/invite/accept', '/api/password/forgot', '/api/password/reset', '/api/crm/zoho/callback', '/api/board', '/prov/:key/:file', '/api/plans', '/api/documents', '/api/documents/:kind/:version', '/api/signup/start', '/api/signup/confirm', '/api/signup/checkout', '/api/exports/:token', '/api/exports/:token/recordings/:id', '/api/exports/:token/room-recordings/:id', STRIPE])
 /** Other programs. They bring a key instead of a session and have no web page of ours as their origin. */
 const isV1 = (url?: string) => !!url?.startsWith('/api/v1/')
 const str = (maxLength: number) => ({ type: 'string', maxLength })

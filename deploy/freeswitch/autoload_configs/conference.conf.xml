@@ -8,12 +8,11 @@
       <!-- No sounds of our own: no "you are alone", no tones on joining. -->
     </profile>
     <!-- Conference rooms: callers dial in with a room code and a PIN, people of the company join from the app. The core decides who may enter,
-         plays the recording notice, keeps guests on hold music until the host is in, and starts the room's recording. -->
+         plays the recording notice, keeps guests on hold music until the host is in, starts the room's recording and ends a meeting at its time limit. -->
     <profile name="rooms">
       <param name="rate" value="16000"/><param name="interval" value="20"/><param name="energy-level" value="0"/>
       <param name="caller-controls" value="none"/><param name="comfort-noise" value="false"/><param name="max-members" value="25"/>
-      <!-- Hold music only for someone alone in the room. Otherwise no sounds of our own: no "you are alone", no tones on joining or leaving. -->
-      <param name="moh-sound" value="$${sounds}/hold.wav"/>
+      <!-- No sounds of our own, and no hold music: it would go into the room's recording. Guests waiting for the host hear music from the core, outside the room. -->
     </profile>
   </profiles>
 </configuration>

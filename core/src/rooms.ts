@@ -8,6 +8,8 @@ import type { Person } from './crm.ts'
 import type { Db, Query, Row } from './db.ts'
 
 export const MAX_ROOMS = 100
+/** ROOMS_MAX_MEMBERS: the most people in one room, 2 to 25, which is what the rooms profile in FreeSWITCH allows. Unset means 25. */
+export function roomMaxOf(v: string | undefined) { if (v === undefined || v.trim() === '') return 25; const n = Number(v); if (!/^\s*\d+\s*$/.test(v) || n < 2 || n > 25) throw new Error('ROOMS_MAX_MEMBERS must be a whole number from 2 to 25.'); return n }
 const derive = (pin: string, salt: Buffer) => new Promise<Buffer>((ok, no) => scrypt(pin, salt, 32, { N: 16384, r: 8, p: 1 }, (e, k) => e ? no(e) : ok(k)))
 export async function hashPin(pin: string) { const s = randomBytes(16); return ['scrypt', s.toString('base64'), (await derive(pin, s)).toString('base64')].join('$') }
 const NO_SALT = randomBytes(16)

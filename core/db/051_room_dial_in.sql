@@ -15,6 +15,13 @@ alter table room_pin_failures enable row level security;
 create policy tenant on room_pin_failures using (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid) with check (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
 grant select, insert, delete on room_pin_failures to switchyard_app;
 
+-- Failed tries per calling number (anonymous callers share one): past six within an hour every try fails without counting against any room.
+create table room_caller_failures (tenant_id uuid not null references tenants, caller text not null, at timestamptz not null default now());
+create index room_caller_failures_caller on room_caller_failures (tenant_id, caller, at);
+alter table room_caller_failures enable row level security;
+create policy tenant on room_caller_failures using (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid) with check (tenant_id = nullif(current_setting('app.tenant_id', true), '')::uuid);
+grant select, insert, delete on room_caller_failures to switchyard_app;
+
 -- One recording per meeting, from the first person in the room to the last. Kept apart from call recordings, so it never shows on a customer's history,
 -- in webhooks or in transcription; removed by the company's retention like call recordings. A deleted room leaves its recordings until then.
 create table room_recordings (id uuid primary key default gen_random_uuid(), tenant_id uuid not null references tenants, room_id uuid, path text not null,

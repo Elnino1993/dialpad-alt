@@ -44,12 +44,13 @@ export function zip(files: { name: string; data: Buffer }[], at = new Date()): B
 }
 
 /** Everything the company wrote down, as CSV files: its customers' data, number moves (without the PIN), 911 addresses and text messaging registration. Times are UTC. Recordings are listed with links that work as long as the archive does. */
-export async function exportFiles(q: Query, recordingLink: (callId: string) => string) {
+export async function exportFiles(q: Query, recordingLink: (callId: string) => string, roomLink: (id: string) => string) {
   const contacts = await q(`select c.name, c.phone, c.email, c.stage, c.source, c.city, c.state, u.name owner, c.notes, c.created_at from contacts c left join users u on u.id = c.owner_id order by c.created_at, c.id`)
   const calls = await q(`select k.started_at, k.direction, k.customer, k.line, u.name person, coalesce(extract(epoch from k.ended_at - k.answered_at)::int, 0) talk, k.status, k.outcome, k.note from calls k left join users u on u.id = k.user_id order by k.started_at, k.id`)
   const tasks = await q(`select t.title, t.due_at, t.done_at, o.name owner, c.name contact, c.phone, t.created_at from tasks t left join users o on o.id = t.owner_id left join contacts c on c.id = t.contact_id order by t.created_at, t.id`)
   const notes = await q(`select n.at, c.name contact, c.phone, u.name author, n.body from contact_notes n join contacts c on c.id = n.contact_id left join users u on u.id = n.user_id order by n.at, n.id`)
   const recordings = await q(`select r.call_id, k.started_at, k.direction, k.customer, u.name person, r.kind from recordings r join calls k on k.id = r.call_id left join users u on u.id = k.user_id order by k.started_at, r.call_id`)
+  const meetings = await q(`select m.id, m.started_at, m.ended_at, r.name room from room_recordings m left join conference_rooms r on r.id = m.room_id order by m.started_at, m.id`)
   const place = (c: string) => `concat_ws(', ', nullif(${c}->>'street', ''), nullif(${c}->>'unit', ''), nullif(${c}->>'city', ''), nullif(trim(concat_ws(' ', ${c}->>'state', ${c}->>'zip')), ''))`
   // Number moves without the PIN or the bill; the 911 addresses; the text messaging registration.
   const ports = await q(`select created_at, status, array_to_string(numbers, ' ') numbers, carrier, account_number, authorized_name, ${place('service_address')} address, loa_name, loa_signed_at, foc_date::text foc, reason, notes from port_requests order by created_at, id`)
@@ -63,6 +64,7 @@ export async function exportFiles(q: Query, recordingLink: (callId: string) => s
     { name: 'tasks.csv', data: csv(['Task', 'Due', 'Done', 'Owner', 'Contact', 'Phone', 'Created'], tasks.map(r => row(r, ['title', 'due_at', 'done_at', 'owner', 'contact', 'phone', 'created_at']))) },
     { name: 'notes.csv', data: csv(['Time', 'Contact', 'Phone', 'Written by', 'Note'], notes.map(r => row(r, ['at', 'contact', 'phone', 'author', 'body']))) },
     { name: 'recordings.csv', data: csv(['Time', 'Direction', 'Customer number', 'Person', 'Kind', 'Link'], recordings.map(r => [...row(r, ['started_at', 'direction', 'customer', 'person', 'kind']), recordingLink(r.call_id)])) },
+    { name: 'room-recordings.csv', data: csv(['Started', 'Ended', 'Room', 'Link'], meetings.map(r => [...row(r, ['started_at', 'ended_at', 'room']), roomLink(r.id)])) },
     { name: 'porting.csv', data: csv(['Created', 'Status', 'Numbers', 'Current carrier', 'Account number', 'Authorised name', 'Service address', 'Signed by', 'Signed', 'Move date', 'Reason', 'Notes'], ports.map(r => row(r, ['created_at', 'status', 'numbers', 'carrier', 'account_number', 'authorized_name', 'address', 'loa_name', 'loa_signed_at', 'foc', 'reason', 'notes']))) },
     { name: 'e911-addresses.csv', data: csv(['Label', 'Address', 'Address line 2', 'City', 'State', 'ZIP', 'Added'], e911.map(r => row(r, ['label', 'line1', 'line2', 'city', 'state', 'zip', 'created_at']))) },
     { name: 'text-brand.csv', data: csv(['Legal name', 'EIN', 'Type', 'Vertical', 'Website', 'Address', 'Contact', 'Contact email', 'Contact phone', 'Status', 'Reason', 'Changed'], brands.map(r => row(r, ['legal_name', 'ein', 'entity_type', 'vertical', 'website', 'address', 'contact_name', 'contact_email', 'contact_phone', 'status', 'reason', 'updated_at']))) },
@@ -81,7 +83,7 @@ export function leavingRoutes(app: FastifyInstance, db: Db, cfg: LeavingConfig) 
   const build = (u: Person, id: string) => sendLater('data export', async () => {
     try {
       const t = token(), link = `${cfg.origin}/api/exports/${t}`, rel = `exports/${u.tenantId}/${id}.zip`, file = path.join(root, rel)
-      const { files, to } = await db.tenant(u.tenantId, async q => ({ files: await exportFiles(q, call => `${link}/recordings/${call}`), to: (await q('select u.email, u.name, (select name from tenants) company from users u where u.id = $1', [u.id]))[0] }))
+      const { files, to } = await db.tenant(u.tenantId, async q => ({ files: await exportFiles(q, call => `${link}/recordings/${call}`, id => `${link}/room-recordings/${id}`), to: (await q('select u.email, u.name, (select name from tenants) company from users u where u.id = $1', [u.id]))[0] }))
       const data = zip(files); await mkdir(path.dirname(file), { recursive: true, mode: 0o700 }); await writeFile(file, data, { flag: 'wx', mode: 0o600 })
       const until = new Date(Date.now() + LINK_DAYS * DAY)
       // The daily job may have marked it failed meanwhile: then it stays so, and the file goes.
@@ -121,6 +123,14 @@ export function leavingRoutes(app: FastifyInstance, db: Db, cfg: LeavingConfig) 
     const r = (await db.tenant(e.tenant_id, async q => { const x = await q('select path from recordings where call_id = $1', [req.params.id]); if (x.length) await audit(q, e.tenant_id, null, 'recording_opened', { call: req.params.id, export: e.id }); return x }))[0]
     const f = r && inside(root, r.path), s = f && await stat(f).catch(() => null); if (!s) return reply.code(404).send({ code: 'recording', message: 'This recording is not available.' })
     return reply.headers({ 'content-type': 'audio/wav', 'content-length': s.size, 'content-disposition': `attachment; filename="${req.params.id}.wav"` }).send(createReadStream(f!))
+  })
+
+  // A room meeting's recording, on the same terms as a call recording.
+  app.get<{ Params: { token: string; id: string } }>('/api/exports/:token/room-recordings/:id', { schema: { params: tokenParams } }, async (req, reply) => {
+    const e = await found(req.params.token); if (!e) return reply.code(404).send(gone)
+    const r = (await db.tenant(e.tenant_id, async q => { const x = await q('select path from room_recordings where id = $1', [req.params.id]); if (x.length) await audit(q, e.tenant_id, null, 'recording_opened', { room: req.params.id, export: e.id }); return x }))[0]
+    const f = r && inside(root, r.path), s = f && await stat(f).catch(() => null); if (!s) return reply.code(404).send({ code: 'recording', message: 'This recording is not available.' })
+    return reply.headers({ 'content-type': 'audio/wav', 'content-length': s.size, 'content-disposition': `attachment; filename="room-${req.params.id}.wav"` }).send(createReadStream(f!))
   })
 
   // Closing and reopening: owners of the service only, with the company's name typed exactly. Both land in the company's audit log and the operator journal.

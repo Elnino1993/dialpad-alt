@@ -29,6 +29,7 @@ export const DEFAULT_TEXT = {
   roomFull: 'This room is full.',
   roomClosed: 'This room is closed.',
   roomsBusy: 'All rooms are busy right now. Please try again later.',
+  roomTimeUp: 'This meeting has reached its time limit. Goodbye.',
 } as const
 export const MAX_TEXT = 600
 
