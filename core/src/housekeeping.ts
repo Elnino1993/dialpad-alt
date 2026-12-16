@@ -20,6 +20,14 @@ export async function housekeeping(db: Db, recordingsDir: string): Promise<{ rem
       if (gone.length) await db.tenant(t, async q => { await q('delete from recordings where call_id = any($1)', [gone]); await q("insert into audit_log (tenant_id, action, detail) values ($1,'recordings_expired',$2)", [t, JSON.stringify({ count: gone.length })]) })
       removed += gone.length; if (gone.length < old.length) break
     }
+    // Room meetings: the same retention, the same order of file first, row after.
+    for (;;) {
+      const old = await db.tenant(t, q => q(`select id, path from room_recordings where created_at < now() - make_interval(days => (select keep_recordings_days from tenants)) order by created_at limit ${BATCH}`)); if (!old.length) break
+      const gone: string[] = []
+      for (const r of old) { const f = inside(recordingsDir, r.path); if (!f) { console.error('room recording outside its folder:', r.id); continue } try { await unlink(f); gone.push(r.id) } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ENOENT') gone.push(r.id); else console.error('room recording not deleted:', r.id, (e as Error).message) } }
+      if (gone.length) await db.tenant(t, async q => { await q('delete from room_recordings where id = any($1)', [gone]); await q("insert into audit_log (tenant_id, action, detail) values ($1,'recordings_expired',$2)", [t, JSON.stringify({ count: gone.length, rooms: true })]) })
+      removed += gone.length; if (gone.length < old.length) break
+    }
     for (const c of await db.tenant(t, q => q("select c.id from calls c left join recordings r on r.call_id = c.id where c.status = 'interrupted' and r.call_id is null and c.started_at > now() - interval '2 days' and c.started_at < now() - interval '3 hours'"))) {
       const rel = `${t}/${c.id}.wav`, f = inside(recordingsDir, rel), s = f && await stat(f).catch(() => null)
       if (s && s.size > 16_000) { await db.tenant(t, q => q("insert into recordings (call_id, tenant_id, kind, path, created_at) select id, tenant_id, 'call', $2, started_at from calls where id = $1 on conflict do nothing", [c.id, rel])); recovered++ }

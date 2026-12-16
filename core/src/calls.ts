@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events'
 import { randomUUID } from 'node:crypto'
-import type { Db, Query } from './db.ts'
+import type { Db, Query, Row } from './db.ts'
 import type { Esl, Headers, InboundCall } from './esl.ts'
 import { contactName, ensureContact, trackCallback } from './crm.ts'
 import { cost, destination, isEmergency, isOpen, normalize, refuse, type Hours, type Refusal } from './rules.ts'
@@ -14,8 +14,9 @@ import { DEFAULT_TEXT, type Speak } from './voice.ts'
 import { parseLeg, saveLeg, type Side } from './quality.ts'
 import type { Status } from './watch.ts'
 import type { LiveAudio } from './live/audio.ts'
+import { checkPin } from './rooms.ts'
 
-export interface Config { sipDomain: string; soundsDir: string; recordingsDir: string; maxCallSeconds: number; speak: Speak; menuWait?: number; digitWait?: number; queueTick?: number; /** When a parked customer rings back. */ parkBack?: number; /** Shorter calls are not rated. */ surveyAfter?: number }
+export interface Config { sipDomain: string; soundsDir: string; recordingsDir: string; maxCallSeconds: number; speak: Speak; menuWait?: number; digitWait?: number; queueTick?: number; /** When a parked customer rings back. */ parkBack?: number; /** Shorter calls are not rated. */ surveyAfter?: number; /** How long a caller on the rooms line may take for a room code or a PIN. */ roomWait?: number }
 export type LiveState = 'connecting' | 'queued' | 'ringing' | 'notice' | 'active' | 'voicemail' | 'parked'
 interface Live {
   id: string; tenantId: string; dir: 'in' | 'out'; customer: string; line: string; carrier: string; state: LiveState; startedAt: number; answeredAt?: number
@@ -30,7 +31,13 @@ interface Live {
   need?: string
   /** A group call: everyone talks in a conference room. The customer and the owner of the call are not in this list. */
   room?: { name: string; members: Member[] }
+  /** A caller on the rooms line: never routed, forwarded or turned into a callback. roomId: the room it was let into. */
+  roomCall?: boolean; roomId?: string
 }
+/** A conference room in use: everyone let in, also those still hearing the notice or waiting for the host. */
+interface RoomRun { id: string; tenantId: string; name: string; record: boolean; waitForHost: boolean; members: Map<string, { c: Live; host: boolean; inside: boolean }>; hostSeen: boolean; locked: boolean; recording?: { rel: string; at: number } }
+/** At most this many rooms of one company are in use at once, and this many people are in one room. */
+const ROOMS_AT_ONCE = 3, ROOM_SIZE_MAX = 25
 /** Someone added to a group call. key is what screens use to point at them. */
 interface Member { key: string; uuid: string; userId?: string; phone?: string; name: string; state: 'ringing' | 'in'; muted: boolean; answeredAt?: number }
 export interface MemberView { key: string; userId?: string; phone?: string; name: string; state: Member['state']; muted: boolean }
@@ -91,6 +98,8 @@ export class Calls extends EventEmitter {
   private app: (userId: string) => boolean = () => true
   /** Who was rung last in departments that ring strictly in turn. */
   private turn = new Map<string, string>()
+  /** Conference rooms in use, by room. */
+  private rooms = new Map<string, RoomRun>()
   private db: Db
   private esl: Esl
   private cfg: Config
@@ -257,14 +266,16 @@ export class Calls extends EventEmitter {
     const line = normalize(i.to), customer = normalize(i.from) ?? 'anonymous'
     const n = line && (await this.db.system('select * from number_lookup($1)', [line]))[0]
     if (!n) return void await this.kill(i.uuid, 'UNALLOCATED_NUMBER')
+    if (n.rooms && n.paused) return void await this.kill(i.uuid, 'CALL_REJECTED') // a paused company's rooms are shut, like its app
     // Before answering: a refused call costs nothing and nobody hears it. It is only counted.
     const gate = await this.db.tenant(n.tenant_id, async q => (await q('update blocked_callers set hits = hits + 1, last_at = now() where phone = $1 returning 1', [customer])).length ? 'refuse' : customer === 'anonymous' ? (await q('select hidden_callers h from tenants'))[0].h as string : 'ring')
     if (gate === 'refuse') return void await this.kill(i.uuid, 'CALL_REJECTED')
     const id = await this.db.tenant(n.tenant_id, async q => { await ensureContact(q, n.tenant_id, customer); return (await q("insert into calls (tenant_id, direction, customer, line, carrier, department_id, direct_user_id) values ($1,'in',$2,$3,$4,$5,$6) returning id", [n.tenant_id, customer, line, n.carrier, n.department_id, n.user_id]))[0].id as string })
-    const c: Live = { id, tenantId: n.tenant_id, dir: 'in', customer, line: line!, carrier: n.carrier, state: 'connecting', startedAt: Date.now(), customerUuid: i.uuid, legs: new Map(), over: false, recording: false, record: true, extraCost: 0, need: n.skill ?? undefined }
+    const c: Live = { id, tenantId: n.tenant_id, dir: 'in', customer, line: line!, carrier: n.carrier, state: 'connecting', startedAt: Date.now(), customerUuid: i.uuid, legs: new Map(), over: false, recording: false, record: true, extraCost: 0, need: n.skill ?? undefined, ...(n.rooms ? { roomCall: true } : {}) }
     this.live.set(c.id, c); this.byLeg.set(i.uuid, c.id)
     try {
       if (!(await this.esl.api(`uuid_answer ${i.uuid}`)).startsWith('+OK')) return await this.end(c, 'abandoned', 'GONE')
+      if (n.rooms) return await this.room(c) // a hidden number may still be a guest with a PIN; there is no voicemail to send it to
       if (gate === 'voicemail') { await this.say(c, DEFAULT_TEXT.greeting); if (!c.over) await this.voicemail(c, DEFAULT_TEXT.voicemail); return }
       await (n.user_id ? this.personal(c, n.user_id) : this.route(c, n.department_id))
     } catch (e) { console.error('incoming call:', (e as Error).message); await this.end(c, 'missed', 'INTERNAL') }
@@ -455,6 +466,106 @@ export class Calls extends EventEmitter {
     for (const [x, leg] of losers) { void this.kill(leg, 'LOSE_RACE'); if (x !== userId) this.tell(c, [x], 'answered-elsewhere') }
     if (mobile && mobile.uuid !== uuid) void this.kill(mobile.uuid, 'LOSE_RACE')
   }
+
+  // ---------- conference rooms: callers on the rooms line type the room code and the PIN
+  /** Three tries in all. Nothing tells the caller whether the room code or the PIN was wrong, or that the room is locked. */
+  private async room(c: Live): Promise<void> {
+    c.record = false // this leg is never recorded on its own; a room that records does it for the whole meeting
+    for (let i = 0; i < 3; i++) {
+      if (i) { await this.say(c, DEFAULT_TEXT.roomWrong); if (c.over) return }
+      const code = await this.typed(c, DEFAULT_TEXT.roomCode); if (c.over) return
+      const pin = await this.typed(c, DEFAULT_TEXT.roomPin); if (c.over) return
+      const r = await this.roomPin(c, code, pin); if (c.over) return
+      if (r) return this.enterRoom(c, r.room, r.host)
+    }
+    void this.log(c, 'room_refused', { why: 'tries' })
+    await this.say(c, DEFAULT_TEXT.roomBye); await this.end(c, 'failed', 'ROOM_REFUSED')
+  }
+  /** Plays a question and collects digits until pound, or until the caller has pressed nothing for a while. A key during the question cuts it short. */
+  private async typed(c: Live, text: string): Promise<string> {
+    const leg = c.customerUuid, file = await this.cfg.speak(text); let got = '', done = false, speaking = true, last = 0, wake = () => {}
+    const on = (e: Headers) => {
+      if (e['Unique-ID'] !== leg || done) return
+      if (e['Event-Name'] === 'CHANNEL_HANGUP_COMPLETE') done = true
+      else if (e['Event-Name'] === 'DTMF') {
+        const d = e['DTMF-Digit'] ?? ''; if (d === '#') done = true; else if (/^[0-9]$/.test(d) && got.length < 16) got += d
+        last = Date.now(); if (speaking) { speaking = false; void this.quiet(`uuid_break ${leg} all`) }
+      } else return
+      wake()
+    }
+    this.esl.on('event', on)
+    try {
+      if (!c.over) await this.play(leg, file); speaking = false
+      const from = Date.now(), wait = this.cfg.roomWait ?? 10_000
+      while (!done && !c.over) { const left = Math.max(last, from) + wait - Date.now(); if (left <= 0) break; await new Promise<void>(r => { const t = setTimeout(r, left); wake = () => { clearTimeout(t); r() } }) }
+      return got
+    } finally { this.esl.off('event', on) }
+  }
+  /** The room for a code and a PIN, and whether it is the host's PIN. Both PINs are always checked, so the time taken tells neither a wrong room code from a wrong PIN nor whether the room has a host PIN. */
+  private async roomPin(c: Live, code: string, pin: string): Promise<{ room: Row; host: boolean } | null> {
+    const r = /^[0-9]{6}$/.test(code) ? (await this.db.tenant(c.tenantId, q => q('select id, name, owner_id, guest_pin_hash, host_pin_hash, wait_for_host, record, size, coalesce(locked_until > now(), false) locked from conference_rooms where code = $1', [code])))[0] : undefined
+    const guest = await checkPin(r?.guest_pin_hash, pin), host = await checkPin(r?.host_pin_hash, pin)
+    if (!r || r.locked) return null // a room locked after too many wrong PINs sounds like one more wrong PIN
+    if (/^[0-9]{4,8}$/.test(pin) && (guest || host)) return { room: r, host }
+    await this.wrongPin(c, r); return null
+  }
+  /** Ten wrong PINs for one room within an hour lock dial-in to it for an hour. Its owner and the admins are told; the audit log keeps it. */
+  private async wrongPin(c: Live, r: Row) {
+    const told = await this.db.tenant(c.tenantId, async q => {
+      await q("delete from room_pin_failures where room_id = $1 and at < now() - interval '1 hour'", [r.id]); await q('insert into room_pin_failures (tenant_id, room_id) values ($1,$2)', [c.tenantId, r.id])
+      const hit = await q(`update conference_rooms set locked_until = now() + interval '1 hour' where id = $1 and (locked_until is null or locked_until <= now())
+        and (select count(*) from room_pin_failures where room_id = $1 and at > now() - interval '1 hour') >= 10 returning id`, [r.id]); if (!hit.length) return null
+      await q('delete from room_pin_failures where room_id = $1', [r.id])
+      await q("insert into audit_log (tenant_id, action, detail) values ($1,'room_locked',$2)", [c.tenantId, JSON.stringify({ id: r.id, name: r.name })])
+      return (await q("select id from users where active and (role = 'admin' or id = $1)", [r.owner_id])).map(u => u.id as string)
+    })
+    if (told) { void this.log(c, 'room_locked', { room: r.id }); this.emit('live-to', c.tenantId, told, 'room-locked', { roomId: r.id, name: r.name }) }
+  }
+  /** A room that is closed by its host, full, or one more than the company may use at once refuses the caller. Otherwise: the recording notice, the wait for the host, the room. */
+  private async enterRoom(c: Live, r: Row, host: boolean) {
+    const run: RoomRun = this.rooms.get(r.id) ?? { id: r.id, tenantId: c.tenantId, name: 'rm' + r.id.replace(/-/g, ''), record: r.record, waitForHost: r.wait_for_host, members: new Map(), hostSeen: false, locked: false }
+    const inUse = [...this.rooms.values()].filter(x => x.tenantId === c.tenantId).length
+    const no = run.locked ? ['roomClosed', 'ROOM_CLOSED'] as const : run.members.size >= Math.min(r.size, ROOM_SIZE_MAX) ? ['roomFull', 'ROOM_FULL'] as const : !this.rooms.has(r.id) && inUse >= ROOMS_AT_ONCE ? ['roomsBusy', 'ROOMS_BUSY'] as const : null
+    if (c.over) return
+    if (no) { void this.log(c, 'room_refused', { room: r.id, why: no[1] }); await this.say(c, DEFAULT_TEXT[no[0]]); return this.end(c, 'failed', no[1]) }
+    // Taken without a pause after the checks above, so two callers cannot both take the last seat or the last room.
+    const m = { c, host, inside: false }; run.members.set(c.id, m); this.rooms.set(r.id, run); c.roomId = r.id; c.record = run.record
+    await this.db.tenant(c.tenantId, q => q('update calls set room_id = $2 where id = $1', [c.id, r.id])); void this.log(c, 'room', { room: r.id, host })
+    if (run.record) { await this.say(c, DEFAULT_TEXT.notice); if (c.over) return } // everyone in a recorded room has to know, also who comes late
+    if (run.waitForHost && !host && !run.hostSeen) {
+      // Only until the first host comes: when the host leaves later, the meeting goes on.
+      c.state = 'queued'; await this.say(c, DEFAULT_TEXT.roomWait); const stop = this.music(c)
+      while (!c.over && !run.hostSeen) await new Promise(ok => setTimeout(ok, this.cfg.queueTick ?? 500))
+      await stop(); if (c.over) return
+    }
+    await this.quiet(`uuid_setvar ${c.customerUuid} socket_resume false`); await this.quiet(`sched_hangup +${this.cfg.maxCallSeconds} ${c.customerUuid} ALLOTTED_TIMEOUT`)
+    if (!(await this.quiet(`uuid_transfer ${c.customerUuid} conference:${run.name}@rooms${host ? '+flags{moderator}' : ''} inline`)).startsWith('+OK')) return this.end(c, 'failed', 'ROOM')
+    if (c.over) return
+    m.inside = true; if (host) run.hostSeen = true
+    c.answeredAt = Date.now(); c.state = 'active'
+    await this.db.tenant(c.tenantId, q => q('update calls set answered_at = $2 where id = $1', [c.id, new Date(c.answeredAt!)]))
+    if (run.record && !run.recording) await this.recordRoom(run)
+  }
+  /** One file for the meeting, started once the room exists, that is, once its first member is in. Only a clear -ERR counts as failed: the answer's wording differs between versions. */
+  private async recordRoom(run: RoomRun) {
+    const rec = run.recording = { rel: `${run.tenantId}/room-${randomUUID()}.wav`, at: Date.now() } // claimed first, so two people coming in together start one recording
+    for (let i = 0; i < 30 && run.recording === rec && !(await this.members(run.name)).length; i++) await new Promise(ok => setTimeout(ok, 100))
+    if (run.recording !== rec) return
+    if ((await this.quiet(`conference ${run.name} record ${this.cfg.recordingsDir}/${rec.rel}`)).startsWith('-ERR') && run.recording === rec) { run.recording = undefined; console.error('room recording did not start:', run.id) }
+  }
+  /** A caller left their room. The last one out of the conference closes the meeting's recording; the last one of all ends the room's use. */
+  private roomLeft(c: Live) {
+    const run = c.roomId ? this.rooms.get(c.roomId) : undefined; if (!run?.members.delete(c.id)) return
+    if (run.recording && ![...run.members.values()].some(m => m.inside)) void this.roomRecorded(run).catch(e => console.error('room recording:', e.message))
+    if (!run.members.size) this.rooms.delete(run.id)
+  }
+  private async roomRecorded(run: RoomRun) {
+    const rec = run.recording!; run.recording = undefined
+    await this.quiet(`conference ${run.name} norecord ${this.cfg.recordingsDir}/${rec.rel}`) // usually the room has closed with its last member, which ends the file anyway
+    await this.db.tenant(run.tenantId, q => q('insert into room_recordings (tenant_id, room_id, path, started_at) values ($1,$2,$3,$4)', [run.tenantId, run.id, rec.rel, new Date(rec.at)]))
+  }
+  /** Closes a room in use to new people, or opens it again. Only for the room's current meeting. */
+  lockRoom(tenantId: string, roomId: string, locked: boolean) { const run = this.rooms.get(roomId); if (!run || run.tenantId !== tenantId) return false; run.locked = locked; return true }
 
   /** Someone dialled on a desk phone: a colleague's extension or a customer. The same rules apply as in the app; what is refused is said aloud. */
   private async fromDesk(i: InboundCall) {
@@ -934,7 +1045,7 @@ export class Calls extends EventEmitter {
     c.over = true; void this.streamStop(c)
     const people = this.people(c), legs = [...c.legs.values(), ...(c.room?.members.map(m => m.uuid) ?? [])]; for (const m of c.room?.members ?? []) if (m.phone && m.answeredAt) c.extraCost += cost((Date.now() - m.answeredAt) / 1000, 'out'); if (c.third) { void c.third.stopMusic(); this.bill(c, c.third); legs.push(c.third.uuid) }
     for (const leg of [c.agentUuid, c.mobile?.uuid, keepCustomer ? undefined : c.customerUuid, ...legs]) if (leg) { this.unleg(leg); void this.kill(leg) }
-    this.live.delete(c.id); if (c.userId) this.lastCall.set(c.userId, Date.now()); const p = this.parked.find(x => x.c === c); if (p) { this.unpark(p); void p.stop() }
+    this.live.delete(c.id); this.roomLeft(c); if (c.userId) this.lastCall.set(c.userId, Date.now()); const p = this.parked.find(x => x.c === c); if (p) { this.unpark(p); void p.stop() }
     const from = c.dir === 'in' ? c.startedAt : c.answeredAt, secs = from ? (Date.now() - from) / 1000 : 0
     const keep = c.recordFile && (status === 'voicemail' || status === 'answered')
     let saved = false
@@ -942,7 +1053,7 @@ export class Calls extends EventEmitter {
       await this.db.tenant(c.tenantId, async q => {
         await q('update calls set ended_at = now(), status = $2, hangup_cause = $3, answered_at = coalesce(answered_at, $4), cost_estimate = $5, record = $6 where id = $1', [c.id, status, why.slice(0, 60), c.answeredAt ? new Date(c.answeredAt) : null, cost(secs, c.dir) + (c.mobileAt ? cost((Date.now() - c.mobileAt) / 1000, 'out') : 0) + c.extraCost, c.record])
         if (keep) await q('insert into recordings (call_id, tenant_id, kind, path) values ($1,$2,$3,$4) on conflict do nothing', [c.id, c.tenantId, status === 'voicemail' ? 'voicemail' : 'call', `${c.tenantId}/${c.id}.wav`])
-        await trackCallback(q, { tenantId: c.tenantId, dir: c.dir, customer: c.customer, status, callId: c.id, userId: c.userId })
+        if (!c.roomCall) await trackCallback(q, { tenantId: c.tenantId, dir: c.dir, customer: c.customer, status, callId: c.id, userId: c.userId }) // a guest of a meeting is nobody to call back
       }); saved = true
     } catch (e) { console.error('saving call:', (e as Error).message) }
     this.tell(c, people, shown)

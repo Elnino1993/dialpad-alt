@@ -75,8 +75,9 @@ export function roomRoutes(app: FastifyInstance, db: Db) {
   /** hostPin null takes the host PIN away. A new guest PIN also ends a dial-in lock: guesses at the old one no longer matter. */
   app.put<{ Params: { id: string }; Body: { guestPin?: string; hostPin?: string | null } }>('/api/rooms/:id/pins', { schema: { params: idParams, body: body([], { guestPin: pin, hostPin: { anyOf: [pin, { type: 'null' }] } }) } }, async req => {
     const u = me(req), b = req.body; if (b.guestPin && b.guestPin === b.hostPin) throw new Refused(SAME)
+    const guest = b.guestPin ? await hashPin(b.guestPin) : null, host = b.hostPin ? await hashPin(b.hostPin) : null // before the row is locked: hashing is slow on purpose
     return db.tenant(u.tenantId, async q => {
-      const r = await room(q, u, req.params.id), guest = b.guestPin ? await hashPin(b.guestPin) : null, host = b.hostPin ? await hashPin(b.hostPin) : null
+      const r = await room(q, u, req.params.id)
       if ((b.hostPin && !b.guestPin && await checkPin(r.guest_pin_hash, b.hostPin)) || (b.guestPin && b.hostPin === undefined && await checkPin(r.host_pin_hash, b.guestPin))) throw new Refused(SAME)
       await q('update conference_rooms set guest_pin_hash = coalesce($2, guest_pin_hash), host_pin_hash = case when $3 then $4 else host_pin_hash end, locked_until = case when $2 is null then locked_until end where id = $1', [r.id, guest, b.hostPin !== undefined, host])
       await audit(q, u, 'room_pins_changed', { id: r.id, name: r.name, ...(b.guestPin ? { guest: 'set' } : {}), ...(b.hostPin !== undefined ? { host: b.hostPin ? 'set' : 'removed' } : {}) }); return { ok: true }
