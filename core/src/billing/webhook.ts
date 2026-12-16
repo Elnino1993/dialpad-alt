@@ -3,11 +3,12 @@ import type Stripe from 'stripe'
 import type { Db } from '../db.ts'
 import type { Mailer } from '../mail.ts'
 import { billableMinutes } from './minutes.ts'
-import { DROP_TO_FREE, type Payments } from './payments.ts'
+import { CLOSED, DROP_TO_FREE, type Payments } from './payments.ts'
 import { createFromCheckout } from './signup.ts'
 
 /** A paused subscription is a trial that ended without a card; incomplete, a first payment that did not go through: both overdue, so access ends on the usual clock. */
 const STATES: Record<string, string> = { trialing: 'trial', active: 'active', past_due: 'past_due', unpaid: 'past_due', paused: 'past_due', incomplete: 'past_due', canceled: 'cancelled', incomplete_expired: 'cancelled' }
+const INVOICE_STATES = ['draft', 'open', 'paid', 'uncollectible', 'void']
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const idOf = (x: string | { id: string } | null | undefined) => x == null ? null : typeof x === 'string' ? x : x.id
 const at = (secs: number) => new Date(secs * 1000)
@@ -49,6 +50,7 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
   async function settle(e: Stripe.Event, subscription: string) {
     const t = await find(e.id, null, subscription), now = t ? await pay!.subscriptionNow(subscription) : null; if (!t || !now) return
     await db.system('select billing_subscription($1,$2,$3,$4,$5)', [t.tenant, at(e.created), STATES[now.status] ?? null, now.start, now.end])
+    if (now.invoice?.raw) await record(e, now.invoice.raw, t)
     if (now.invoice?.paidCents) { await db.system('select billing_paid($1,$2,$3)', [t.tenant, at(e.created), now.invoice.paidCents]); await db.system('select billing_last_paid($1,$2,$3,$4)', [t.tenant, at(e.created), now.invoice.id, now.invoice.paidCents]) }
   }
 
@@ -69,7 +71,7 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
       if (r !== 'duplicate') return settle(e, subscription)
       const u = await undo(subscription, invoice)
       if (UUID.test(tenant)) await db.system('select billing_refunded($1,$2,$3)', [tenant, null, JSON.stringify({ email, subscription, refunded: u === 'refunded' })])
-      tell(email, 'Your new Switchyard subscription was cancelled', `Your company already pays for Switchyard, or is not on a plan, so we cancelled the new subscription${undone(u)}\n\nTo change your card, open Billing in Switchyard.`)
+      tell(email, 'Your new Switchyard subscription was cancelled', `Your company already pays for Switchyard, is not on a plan, or is closed, so we cancelled the new subscription${undone(u)}\n\nTo change your card, open Billing in Switchyard.`)
     }
   }
 
@@ -77,6 +79,8 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
     const t = await find(e.id, null, s.id); if (!t) return
     // The operator made the company free: nothing to bill, hold or tell. The event finishes the drop, in case the operator's request failed after Stripe cancelled.
     if (e.type === 'customer.subscription.deleted' && s.cancellation_details?.comment === DROP_TO_FREE) { await db.system('select billing_drop($1)', [t.tenant]); return }
+    // The operator closed the company: no last bill either. The event finishes it, in case the operator's request failed after Stripe cancelled.
+    if (e.type === 'customer.subscription.deleted' && s.cancellation_details?.comment === CLOSED) { await db.system('select billing_closed($1)', [t.tenant]); return }
     const item: any = s.items?.data?.[0], start = item?.current_period_start ?? (s as any).current_period_start, end = item?.current_period_end ?? (s as any).current_period_end
     if (e.type === 'customer.subscription.deleted' && t.has_plan && start && end) await finalBill(t, s, start, s.ended_at ?? end)
     const pause = (await db.system('select billing_subscription($1,$2,$3,$4,$5) p', [t.tenant, at(e.created), STATES[s.status] ?? null, start ? at(start) : null, end ? at(end) : null]))[0].p as Date | null
@@ -108,13 +112,28 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
     await db.system('select billing_plan_due($1)', [t.tenant])
   }
 
+  /** Every invoice event keeps the invoice as Stripe shows it. A redelivery, or an event that comes after a newer one, changes nothing. */
+  async function record(e: Stripe.Event, i: Stripe.Invoice, t?: Found) {
+    t ??= await findInvoice(e, i); if (!t || !i.id || !INVOICE_STATES.includes(i.status as string)) return
+    const when = (secs: number | null | undefined) => secs ? at(secs) : null
+    await db.system('select billing_invoice($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)', [t.tenant, at(e.created), i.id, i.number, i.total ?? i.amount_due ?? 0, i.amount_paid ?? 0, i.status === 'open' ? i.amount_remaining ?? Math.max(0, (i.total ?? 0) - (i.amount_paid ?? 0)) : 0, i.status, when(i.period_start), when(i.period_end), i.hosted_invoice_url ?? null, when(i.due_date),
+      i.status === 'paid' ? when(i.status_transitions?.paid_at) ?? at(e.created) : null, when(i.created)])
+  }
+
+  /** What a charge has given back so far; money kept net of it. */
+  async function refunded(e: Stripe.Event, c: Stripe.Charge) {
+    const t = await find(e.id, idOf(c.customer as any), null); if (t && c.amount_refunded > 0) await db.system('select billing_refund($1,$2,$3,$4)', [t.tenant, at(e.created), c.id, c.amount_refunded])
+  }
+
   async function paid(e: Stripe.Event, i: Stripe.Invoice) {
     const t = await findInvoice(e, i); if (!t) return
+    await record(e, i, t)
     await db.system('select billing_paid($1,$2,$3)', [t.tenant, at(e.created), i.amount_paid ?? 0]); await db.system('select billing_last_paid($1,$2,$3,$4)', [t.tenant, at(e.created), i.id, i.amount_paid ?? 0])
   }
 
   async function failed(e: Stripe.Event, i: Stripe.Invoice) {
-    const t = await findInvoice(e, i); if (!t || !(await db.system('select billing_failed($1,$2,$3) ok', [t.tenant, at(e.created), i.id]))[0].ok) return
+    const t = await findInvoice(e, i); if (t) await record(e, i, t)
+    if (!t || !(await db.system('select billing_failed($1,$2,$3) ok', [t.tenant, at(e.created), i.id]))[0].ok) return
     tell(t.owner_email, 'Your Switchyard payment did not go through', 'We could not charge your card for Switchyard. Stripe will try again over the next days.\n\nOpen Switchyard, go to Billing and update your card. If payment still fails, outgoing calls stop 7 days after the last try. Incoming calls keep working.')
   }
 
@@ -130,7 +149,9 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
     switch (e.type) {
       case 'checkout.session.completed': return checkout(e, o)
       case 'customer.subscription.created': case 'customer.subscription.updated': case 'customer.subscription.deleted': return subscriptionChanged(e, o)
-      case 'invoice.created': return bill(e, o)
+      case 'invoice.created': await record(e, o); return bill(e, o)
+      case 'invoice.finalized': case 'invoice.voided': case 'invoice.marked_uncollectible': return record(e, o)
+      case 'charge.refunded': return refunded(e, o)
       case 'invoice.paid': return paid(e, o)
       case 'invoice.payment_failed': return failed(e, o)
       case 'charge.dispute.created': return dispute(e, o)

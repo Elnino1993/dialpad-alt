@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify'
 import type { Person } from '../crm.ts'
 import type { Db, Query } from '../db.ts'
 import type { Mailer } from '../mail.ts'
-import { operatorOnly } from '../owner.ts'
+import { operatorIs } from '../owner.ts'
 import { billableMinutes } from './minutes.ts'
 import { DROP_TO_FREE, refusedByStripe, type Payments, type PlanRow } from './payments.ts'
 
@@ -13,7 +13,20 @@ const dollars = (cents: number) => '$' + (cents / 100).toFixed(2)
 /** As on the invoice: minutes at a price in thousandths of a cent, rounded up to whole cents. */
 const centsUp = (minutes: number, milli: number) => Math.ceil(minutes * milli / 1000)
 
-interface Mine { plan: PlanRow | null; next_plan: { id: string; name: string } | null; state: string; period_start: Date | null; period_end: Date | null; new_until: Date | null; failed_at: Date | null; customer: string | null; subscription: string | null; live: boolean; trial_days: number | null; people: number; numbers: number; owner_email: string | null; terms: { package: number; over_milli: number; ai_milli: number | null; tax_bp: number } }
+export interface Mine { plan: PlanRow | null; next_plan: { id: string; name: string } | null; state: string; period_start: Date | null; period_end: Date | null; new_until: Date | null; failed_at: Date | null; customer: string | null; subscription: string | null; live: boolean; trial_days: number | null; people: number; numbers: number; owner_email: string | null; terms: { package: number; over_milli: number; ai_milli: number | null; tax_bp: number } }
+
+const mine = async (q: Query) => (await q('select * from billing_mine()'))[0] as Mine
+/** What the next invoice will come to: seats and numbers for the next month, minutes of this one (free in a trial), tax last. Before a subscription the calendar month stands in; minutes count on the terms of the month that runs. */
+export async function expectedBill(q: Query, b: Mine) {
+  const p = b.plan, now = new Date(), tm = b.terms
+  const from = b.period_start ?? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)), to = b.period_end ?? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1))
+  const used = await billableMinutes(q, from, to), included = p ? tm.package * b.people : 0; let expected = 0
+  if (p) {
+    const free = b.state === 'trial', subtotal = p.seat_cents * b.people + p.number_cents * b.numbers + (free ? 0 : centsUp(Math.max(0, used.talk - included), tm.over_milli) + (tm.ai_milli === null ? 0 : centsUp(used.ai, tm.ai_milli)))
+    expected = subtotal + Math.floor((subtotal * tm.tax_bp + 5000) / 10000)
+  }
+  return { used, included, expected }
+}
 
 /** The bill a company sees, and the operator's billing controls. Stripe is the only thing that charges; we never hold money. */
 export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string; pay: Payments | null; mail: Mailer; reload(tenantId: string): void }) {
@@ -24,22 +37,11 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
   // The company: admins see the bill and the card; only the owner changes the plan or leaves.
   root.register(async app => {
     app.addHook('preHandler', async (req, reply) => { if (req.user?.role !== 'admin') return reply.code(403).send({ code: 'role', message: 'Only admins can see billing.' }) })
-    const mine = async (q: Query) => (await q('select * from billing_mine()'))[0] as Mine
     const owner = async (u: Person) => !!(await db.tenant(u.tenantId, q => q('select owner from users where id = $1', [u.id])))[0]?.owner
     const notOwner = { code: 'role', message: 'Only the owner of the company can change the plan.' }
 
     app.get('/api/billing', async req => db.tenant(req.user!.tenantId, async q => {
-      const b = await mine(q), p = b.plan, now = new Date()
-      // Before a subscription there is no billing month yet: the calendar month stands in.
-      const from = b.period_start ?? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1)), to = b.period_end ?? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1))
-      // Minutes count on the terms of the month that runs, which a plan edited since does not change.
-      const tm = b.terms, used = await billableMinutes(q, from, to), included = p ? tm.package * b.people : 0, me = (await q('select owner from users where id = $1', [req.user!.id]))[0]?.owner === true
-      let expected = 0
-      if (p) {
-        // Seats and numbers for the next month, minutes of this one; minutes of a trial are free. Tax last, on all of it.
-        const free = b.state === 'trial', subtotal = p.seat_cents * b.people + p.number_cents * b.numbers + (free ? 0 : centsUp(Math.max(0, used.talk - included), tm.over_milli) + (tm.ai_milli === null ? 0 : centsUp(used.ai, tm.ai_milli)))
-        expected = subtotal + Math.floor((subtotal * tm.tax_bp + 5000) / 10000)
-      }
+      const b = await mine(q), p = b.plan, { used, included, expected } = await expectedBill(q, b), me = (await q('select owner from users where id = $1', [req.user!.id]))[0]?.owner === true
       return {
         plan: p && { id: p.id, name: p.name, seatCents: p.seat_cents, minutesPerSeat: p.minutes_per_seat, overageCentsPerMin: Number(p.overage_cents_per_min), numberCents: p.number_cents, numbersIncluded: p.numbers_included, aiCentsPerMin: p.ai_cents_per_min === null ? null : Number(p.ai_cents_per_min), trialDays: p.trial_days },
         state: b.state, periodStart: b.period_start, periodEnd: b.period_end, people: b.people, seatCents: p?.seat_cents ?? 0, minutes: { used: used.talk, included }, expectedCents: expected,
@@ -82,10 +84,23 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
 
   // The operator. Discounts and refunds carry an id from the page, so a second click or a retry does nothing twice.
   root.register(async app => {
-    app.addHook('preHandler', operatorOnly)
+    app.addHook('preHandler', operatorIs('owner', 'billing'))
     const me = (r: { user?: Person }) => r.user!.id
     const company = async (by: string, id: string) => (await db.system('select * from desk_billing($1,$2)', [by, id]))[0] as { plan_id: string | null; name: string; subscription: string | null; live: boolean; owner_email: string | null } | undefined
-    const missing = { code: 'request', message: 'Company not found.' }, noPlan = { code: 'plan', message: 'This company is not on a plan.' }
+    // Money of the whole platform for a period (default: this month, UTC). Cents are as Stripe has them; costs are our estimate from minutes and AI use, in dollars.
+    const date = { type: 'string', pattern: '^20[0-9]{2}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$' }
+    app.get<{ Querystring: { from?: string; to?: string } }>('/api/owner/money', { schema: { querystring: { type: 'object', properties: { from: date, to: date } } } }, async (req, reply) => {
+      const now = new Date(), day = (d: Date) => d.toISOString().slice(0, 10), from = req.query.from ?? day(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))), to = req.query.to ?? day(new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1)))
+      if (!(from < to) || Date.parse(to) - Date.parse(from) > 366 * 864e5 || new Date(from + 'T00:00Z').toISOString().slice(0, 10) !== from || new Date(to + 'T00:00Z').toISOString().slice(0, 10) !== to) return reply.code(400).send({ code: 'request', message: 'Choose a period of up to one year.' })
+      const m = (await db.system('select desk_money($1,$2,$3) m', [me(req), from, to]))[0].m as { paidCents: number; refundedCents: number; months: object[]; companies: any[]; invoices: object[] }
+      // Paid and refunded for the period come from all invoices and refunds, deleted companies included; the list is per company that still exists.
+      // What each subscribed company will be billed at the end of its month, by the same sum its own billing page shows.
+      for (const c of m.companies) c.expectedCents = c.subscribed ? (await db.tenant(c.id, async q => expectedBill(q, await mine(q)))).expected : 0
+      return { from, to, months: m.months, companies: m.companies, invoices: m.invoices, expectedCents: m.companies.reduce((n, c) => n + c.expectedCents, 0), paidCents: m.paidCents, refundedCents: m.refundedCents, netCents: m.paidCents - m.refundedCents, owedCents: m.companies.reduce((n, c) => n + c.owedCents, 0) }
+    })
+    const missing = { code: 'request', message: 'Company not found.' }, noPlan = { code: 'plan', message: 'This company is not on a plan.' }, shut = { code: 'closed', message: 'This company is closed. Reopen it first.' }
+    // Before Stripe is asked anything; the database refuses too.
+    const closed = async (by: string, id: string) => !!(await db.system('select 1 from desk_closed($1) where id = $2', [by, id])).length
 
     app.post<{ Params: { id: string }; Body: { planId: string | null } }>('/api/owner/companies/:id/plan', { schema: { params: idParams, body: body({ planId: { type: ['string', 'null'], format: 'uuid' } }) } }, async (req, reply) => {
       const by = me(req), id = req.params.id, c = await company(by, id); if (!c) return reply.code(404).send(missing)
@@ -99,6 +114,7 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
         }
         await db.system('select desk_drop_plan($1,$2)', [by, id]); o.reload(id); return { ok: true }
       }
+      if (await closed(by, id)) return reply.code(409).send(shut)
       const p = (await db.system('select * from desk_plans($1)', [by])).find(x => x.id === req.body.planId && !x.archived_at) as PlanRow | undefined
       if (!p) return reply.code(400).send({ code: 'plan', message: 'This plan does not exist or is archived.' })
       if (!p.stripe_seat_price || !p.stripe_number_price) return reply.code(409).send({ code: 'stripe', message: 'This plan is not in Stripe yet. Save it again first.' })
@@ -112,7 +128,7 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
     })
     // The trial ends that many days from now. Without a subscription yet, Checkout gives it when the card is added.
     app.post<{ Params: { id: string }; Body: { days: number } }>('/api/owner/companies/:id/trial', { schema: { params: idParams, body: body({ days: { type: 'integer', minimum: 1, maximum: 365 } }) } }, async (req, reply) => {
-      const by = me(req), id = req.params.id, c = await company(by, id); if (!c) return reply.code(404).send(missing); if (!c.plan_id) return reply.code(409).send(noPlan)
+      const by = me(req), id = req.params.id, c = await company(by, id); if (!c) return reply.code(404).send(missing); if (!c.plan_id) return reply.code(409).send(noPlan); if (await closed(by, id)) return reply.code(409).send(shut)
       if (c.live) { if (!o.pay) return reply.code(503).send(off); try { await o.pay.trialUntil(c.subscription!, new Date(Date.now() + req.body.days * 86400_000)) } catch (e) { return stripeSays(reply, e) } }
       await db.system('select desk_trial($1,$2,$3,$4)', [by, id, req.body.days, !c.live]); return { ok: true }
     })

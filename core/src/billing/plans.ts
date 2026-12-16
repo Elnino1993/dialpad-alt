@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify'
 import type { Person } from '../crm.ts'
 import type { Db, Row } from '../db.ts'
 import type { Mailer } from '../mail.ts'
-import { operatorOnly } from '../owner.ts'
+import { operatorIs } from '../owner.ts'
 import type { Payments, PlanRow } from './payments.ts'
 
 const int = (minimum: number, maximum: number) => ({ type: 'integer', minimum, maximum }), num = (maximum: number) => ({ type: 'number', minimum: 0, maximum }), orNull = (maximum: number) => ({ type: ['number', 'null'], minimum: 0, maximum })
@@ -36,7 +36,7 @@ function termsText(p: PlanRow) {
 /** Plans on the operator's desk. Our plan is the source; Stripe gets a product and new prices on every save that changes an amount. */
 export function planRoutes(root: FastifyInstance, db: Db, pay: Payments | null, mail: Mailer) {
   root.register(async app => {
-    app.addHook('preHandler', operatorOnly)
+    app.addHook('preHandler', operatorIs('owner', 'billing'))
     app.addHook('preHandler', async (_req, reply) => { if (!pay) return reply.code(503).send({ code: 'billing-off', message: 'Payments are not set up on this server.' }) })
     const me = (r: { user?: Person }) => r.user!.id, all = async (by: string) => (await db.system('select * from desk_plans($1)', [by])).map(plan)
     const put = async (by: string, id: string | null, row: object) => { const [r] = await db.system('select * from desk_save_plan($1,$2,$3)', [by, id, JSON.stringify(row)]); return r ? plan(r) : null }

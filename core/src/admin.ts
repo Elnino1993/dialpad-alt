@@ -21,7 +21,7 @@ const email = { type: 'string', maxLength: 200, pattern: '^[^\\s@]+@[^\\s@]+\\.[
 const ZONES = ['America/New_York', 'America/Chicago', 'America/Denver', 'America/Phoenix', 'America/Los_Angeles', 'America/Anchorage', 'Pacific/Honolulu']
 const dept = { anyOf: [uuid, { type: 'null' }] }, text = str(MAX_TEXT), person = dept
 const menu = { type: 'array', maxItems: 10, items: { type: 'object', additionalProperties: false, required: ['key', 'deptId'], properties: { key: { type: 'string', pattern: '^[0-9]$' }, deptId: dept, skill: str(40, 1) } } }
-interface DeptBody { name?: string; ringSecs?: number; memberIds?: string[]; hours?: Hours; closedTo?: string | null; greeting?: string; closedText?: string; menuText?: string; ringMode?: string; waitSecs?: number; waitText?: string; callBack?: boolean; extension?: string; skillWait?: number | null; areas?: { codes: string[]; deptId: string }[]; officeId?: string | null; menu?: { key: string; deptId: string | null; skill?: string }[] }
+interface DeptBody { name?: string; ringSecs?: number; memberIds?: string[]; hours?: Hours; closedTo?: string | null; greeting?: string; closedText?: string; menuText?: string; ringMode?: string; waitSecs?: number; waitText?: string; callBack?: boolean; record?: boolean; extension?: string; skillWait?: number | null; areas?: { codes: string[]; deptId: string }[]; officeId?: string | null; menu?: { key: string; deptId: string | null; skill?: string }[] }
 const INVITE_HOURS = 72
 const ext = { type: 'string', pattern: '^([1-9][0-9]{2,4})?$' }, skills = { type: 'array', maxItems: 20, items: str(40, 1) }
 /** Keeps the spelling that was typed first. "spanish" and "Spanish" are one skill. */
@@ -41,6 +41,20 @@ export function inviteRoutes(app: FastifyInstance, db: Db) {
     return { ok: true }
   })
 }
+
+/** Everything the admin screens show, for the company the query runs under. Reads only, and nothing secret: no keys, tokens or passwords. Support sees the same while the company allows it. */
+export const readAdmin = async (q: Query) => { const holidays = await q("select id, name, to_char(date, 'YYYY-MM-DD') date, yearly, office_id \"officeId\" from holidays order by date"), tz = (await q('select tz from tenants'))[0].tz, offices = await q('select id, name, tz, record from offices order by name'); return { offices,
+      holidays, texts: DEFAULT_TEXT,
+      company: (await q(`select name, max_calls "maxCalls", max_calls_per_minute "perMinute", max_spend_per_day::float "maxSpend", calling_enabled "callingEnabled", calls_ceiling "callsCeiling", spend_ceiling::float "spendCeiling", can_add_numbers "canAddNumbers", hidden_callers "hiddenCallers", tz, drop_text "dropText", survey_enabled "surveyOn", survey_text "surveyText", require_totp "requireTotp", keep_recordings_days "keepDays", call_from "callFrom", call_to "callTo", max_attempts "maxAttempts", wrap_seconds "wrapSecs",
+        (select coalesce(sum(cost_estimate), 0)::float from calls where started_at > now() - interval '24 hours') "spentToday" from tenants`))[0],
+      owner: (await q('select id, name from users where owner'))[0] ?? null,
+      people: await q(`select u.id, u.name, u.email, u.role, u.owner, u.team_only "teamOnly", u.active, u.office_id "officeId", coalesce(u.extension, '') extension, u.skills, coalesce((select confirmed from totp_get(u.id)), false) totp, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u order by u.active desc, u.name`),
+      departments: (await q(`select d.id, d.name, d.ring_seconds "ringSecs", d.hours, d.closed_department_id "closedTo", d.greeting, d.closed_text "closedText", d.menu_text "menuText", d.menu, d.ring_mode "ringMode", d.wait_seconds "waitSecs", d.wait_text "waitText", d.offer_callback "callBack", d.record, d.areas, d.office_id "officeId", coalesce(d.extension, '') extension, d.skill_wait "skillWait", coalesce((select json_agg(m.user_id order by m.position, m.user_id) from department_members m where m.department_id = d.id), '[]') "memberIds" from departments d order by d.name`)).map(d => ({ ...d, open: isOpen(d.hours, (holidays as (Holiday & { officeId: string | null })[]).filter(h => !h.officeId || h.officeId === d.officeId), offices.find(o => o.id === d.officeId)?.tz ?? tz) })),
+      numbers: await q(`select e164 id, e164, carrier, department_id "deptId", user_id "userId", local_pool "pool", active, skill from numbers order by active desc, local_pool, e164`),
+      dnc: await q(`select d.phone id, d.phone, d.reason, d.created_at at, u.name "by" from dnc_entries d left join users u on u.id = d.created_by order by d.created_at desc limit 2000`),
+      blocked: await q(`select b.phone id, b.phone, b.hits, b.last_at "lastAt", b.created_at at, u.name "by" from blocked_callers b left join users u on u.id = b.created_by order by b.created_at desc limit 2000`),
+      audit: await q(`select a.id::text, a.at, a.action, a.detail, coalesce(u.name, 'System') who from audit_log a left join users u on u.id = a.user_id order by a.id desc limit 500`),
+} }
 
 export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks, mail: Mailer, origin: string) {
   root.register(async app => {
@@ -76,18 +90,16 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks, ma
     }
     const invite = async (q: Query, userId: string) => { const t = token(); if (!(await q('select invite_create($1,$2,$3) ok', [sha256(t), userId, new Date(Date.now() + INVITE_HOURS * 3600_000)]))[0].ok) throw new Refused('Person not found.', 404); return { invite: t, hours: INVITE_HOURS } }
 
-    app.get('/api/admin', async req => db.tenant(me(req).tenantId, async q => { const holidays = await q("select id, name, to_char(date, 'YYYY-MM-DD') date, yearly, office_id \"officeId\" from holidays order by date"), tz = (await q('select tz from tenants'))[0].tz, offices = await q('select id, name, tz from offices order by name'); return { offices,
-      holidays, texts: DEFAULT_TEXT,
-      company: (await q(`select name, max_calls "maxCalls", max_calls_per_minute "perMinute", max_spend_per_day::float "maxSpend", calling_enabled "callingEnabled", calls_ceiling "callsCeiling", spend_ceiling::float "spendCeiling", can_add_numbers "canAddNumbers", hidden_callers "hiddenCallers", tz, drop_text "dropText", survey_enabled "surveyOn", survey_text "surveyText", require_totp "requireTotp", keep_recordings_days "keepDays", call_from "callFrom", call_to "callTo", max_attempts "maxAttempts", wrap_seconds "wrapSecs",
-        (select coalesce(sum(cost_estimate), 0)::float from calls where started_at > now() - interval '24 hours') "spentToday" from tenants`))[0],
-      owner: (await q('select id, name from users where owner'))[0] ?? null,
-      people: await q(`select u.id, u.name, u.email, u.role, u.owner, u.team_only "teamOnly", u.active, u.office_id "officeId", coalesce(u.extension, '') extension, u.skills, coalesce((select confirmed from totp_get(u.id)), false) totp, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u order by u.active desc, u.name`),
-      departments: (await q(`select d.id, d.name, d.ring_seconds "ringSecs", d.hours, d.closed_department_id "closedTo", d.greeting, d.closed_text "closedText", d.menu_text "menuText", d.menu, d.ring_mode "ringMode", d.wait_seconds "waitSecs", d.wait_text "waitText", d.offer_callback "callBack", d.areas, d.office_id "officeId", coalesce(d.extension, '') extension, d.skill_wait "skillWait", coalesce((select json_agg(m.user_id order by m.position, m.user_id) from department_members m where m.department_id = d.id), '[]') "memberIds" from departments d order by d.name`)).map(d => ({ ...d, open: isOpen(d.hours, (holidays as (Holiday & { officeId: string | null })[]).filter(h => !h.officeId || h.officeId === d.officeId), offices.find(o => o.id === d.officeId)?.tz ?? tz) })),
-      numbers: await q(`select e164 id, e164, carrier, department_id "deptId", user_id "userId", local_pool "pool", active, skill from numbers order by active desc, local_pool, e164`),
-      dnc: await q(`select d.phone id, d.phone, d.reason, d.created_at at, u.name "by" from dnc_entries d left join users u on u.id = d.created_by order by d.created_at desc limit 2000`),
-      blocked: await q(`select b.phone id, b.phone, b.hits, b.last_at "lastAt", b.created_at at, u.name "by" from blocked_callers b left join users u on u.id = b.created_by order by b.created_at desc limit 2000`),
-      audit: await q(`select a.id::text, a.at, a.action, a.detail, coalesce(u.name, 'System') who from audit_log a left join users u on u.id = a.user_id order by a.id desc limit 500`),
-    } }))
+    app.get('/api/admin', async req => db.tenant(me(req).tenantId, readAdmin))
+
+    // Support may read these settings, read-only, while the owner's window is open. Every view lands in this company's audit log.
+    const onlyOwner = async (q: Query, u: Person) => { if (!(await q('select 1 from users where id = $1 and owner and active', [u.id])).length) throw new Refused('Only the owner of the company can open or close support access.', 403) }
+    app.get('/api/admin/support-access', async req => db.tenant(me(req).tenantId, async q => ({ until: (await q('select until from support_grants where revoked_at is null and until > now() order by until desc limit 1'))[0]?.until ?? null, mayChange: !!(await q('select 1 from users where id = $1 and owner', [me(req).id])).length })))
+    app.post<{ Body: { hours: number } }>('/api/admin/support-access', { schema: { body: body(['hours'], { hours: { enum: [1, 24, 72] } }) } }, async req => {
+      const u = me(req), hours = req.body.hours
+      return change(u, 'support_access_granted', { hours }, async q => { await onlyOwner(q, u); await q('update support_grants set revoked_at = now() where revoked_at is null and until > now()'); return (await q("insert into support_grants (tenant_id, granted_by, until) values ($1,$2, now() + $3 * interval '1 hour') returning until", [u.tenantId, u.id, hours]))[0] })
+    })
+    app.delete('/api/admin/support-access', async req => { const u = me(req); return change(u, 'support_access_revoked', {}, async q => { await onlyOwner(q, u); if (!(await q('update support_grants set revoked_at = now() where revoked_at is null and until > now() returning id')).length) throw new Refused('Support access is not open.'); return { ok: true } }) })
 
     app.post<{ Body: { name: string; email: string; role: string; deptIds: string[]; officeId?: string | null; extension?: string; skills?: string[]; teamOnly?: boolean } }>('/api/admin/people', { schema: { body: body(['name', 'email', 'role', 'deptIds'], { name: str(120, 1), email, role, deptIds: ids, officeId: dept, extension: ext, skills, teamOnly: { type: 'boolean' } }) } }, async req => {
       const u = me(req), b = req.body, unusable = await hashPassword(token())
@@ -138,7 +150,7 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks, ma
     app.post<{ Params: { id: string } }>('/api/admin/people/:id/invite', { schema: { params: idParams } }, async req => { const u = me(req), r = await change(u, 'password_link_created', { id: req.params.id }, q => invite(q, req.params.id)); mailLink(u, req.params.id, r.invite); return r })
 
     app.post<{ Body: { name: string } }>('/api/admin/departments', { schema: { body: body(['name'], { name: str(80, 1) }) } }, async req => { const u = me(req); return change(u, 'department_added', req.body, async q => (await q('insert into departments (tenant_id, name) values ($1,$2) returning id', [u.tenantId, req.body.name.trim()]))[0]) })
-    app.patch<{ Params: { id: string }; Body: DeptBody }>('/api/admin/departments/:id', { schema: { params: idParams, body: body([], { name: str(80, 1), ringSecs: { type: 'integer', minimum: 10, maximum: 60 }, memberIds: ids, hours: hoursSchema, ringMode: { enum: ['all', 'idle', 'order', 'turn'] }, extension: ext, skillWait: { anyOf: [{ type: 'integer', minimum: 0, maximum: 1800 }, { type: 'null' }] }, waitSecs: { type: 'integer', minimum: 0, maximum: 1800 }, waitText: text, callBack: { type: 'boolean' }, officeId: dept, areas: { type: 'array', maxItems: 20, items: { type: 'object', additionalProperties: false, required: ['codes', 'deptId'], properties: { codes: { type: 'array', minItems: 1, maxItems: 60, uniqueItems: true, items: { type: 'string', pattern: '^[2-9][0-9]{2}$' } }, deptId: uuid } } }, closedTo: dept, greeting: text, closedText: text, menuText: text, menu }, 1) } }, async req => {
+    app.patch<{ Params: { id: string }; Body: DeptBody }>('/api/admin/departments/:id', { schema: { params: idParams, body: body([], { name: str(80, 1), ringSecs: { type: 'integer', minimum: 10, maximum: 60 }, memberIds: ids, hours: hoursSchema, ringMode: { enum: ['all', 'idle', 'order', 'turn'] }, extension: ext, skillWait: { anyOf: [{ type: 'integer', minimum: 0, maximum: 1800 }, { type: 'null' }] }, waitSecs: { type: 'integer', minimum: 0, maximum: 1800 }, waitText: text, callBack: { type: 'boolean' }, record: { type: 'boolean' }, officeId: dept, areas: { type: 'array', maxItems: 20, items: { type: 'object', additionalProperties: false, required: ['codes', 'deptId'], properties: { codes: { type: 'array', minItems: 1, maxItems: 60, uniqueItems: true, items: { type: 'string', pattern: '^[2-9][0-9]{2}$' } }, deptId: uuid } } }, closedTo: dept, greeting: text, closedText: text, menuText: text, menu }, 1) } }, async req => {
       const u = me(req), id = req.params.id, b = req.body
       const wrong = hoursProblem(b.hours); if (wrong) throw new Refused(wrong, 400)
       if (b.menu && new Set(b.menu.map(m => m.key)).size !== b.menu.length) throw new Refused('Each key can be used only once.', 400)
@@ -146,15 +158,18 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks, ma
       const codes = b.areas?.flatMap(a => a.codes) ?? []; if (new Set(codes).size !== codes.length) throw new Refused('Each area code can lead to only one department.', 400); if (b.areas?.some(a => a.deptId === id)) throw new Refused('Choose another department for these area codes.', 400)
       if (b.closedTo === id) throw new Refused('Choose another department for closed hours.', 400)
       // Several states require everyone on the line to know about the recording.
-      if (b.greeting?.trim() && !b.greeting.startsWith('sound:') && !/record/i.test(b.greeting)) throw new Refused('Keep the recording notice in the greeting, for example: "This call may be recorded and transcribed."', 400)
       // Made now, so a mistake shows up here and not in front of a customer.
       for (const t of [b.greeting, b.closedText, b.menuText, b.waitText]) if (t?.trim() && !t.startsWith('sound:')) await hooks.speak(t)
       return change(u, 'department_changed', { id, ...b }, async q => {
-        for (const [t, notice] of [[b.greeting, true], [b.closedText], [b.menuText], [b.waitText]] as [string | undefined, boolean?][]) { const bad = await soundProblem(q, t, notice); if (bad) throw new Refused(bad, 400) }
+        // Read under a lock, so two admins saving at once (recording on, a plain greeting) cannot both pass: the second one sees what the first stored.
+        // Only while the department records does a greeting of its own have to carry the notice, whether it is sent now or already stored.
+        const stored = (await q('select record, greeting from departments where id = $1 for update', [id]))[0], records = b.record ?? stored?.record !== false, greeting = (b.greeting ?? stored?.greeting ?? '').trim()
+        if (records && greeting && !greeting.startsWith('sound:') && !/record/i.test(greeting)) throw new Refused(b.greeting === undefined ? 'This department has a greeting without the recording notice. Change the greeting first, or keep recording off.' : 'Keep the recording notice in the greeting, for example: "This call may be recorded and transcribed."', 400)
+        for (const [t, notice] of [[records ? greeting : b.greeting, records], [b.closedText], [b.menuText], [b.waitText]] as [string | undefined, boolean?][]) { const bad = await soundProblem(q, t, notice); if (bad) throw new Refused(bad, 400) }
         for (const m of b.menu ?? []) if (m.deptId) await one(q, 'select id from departments where id = $1', [m.deptId], 'Department in the menu')
         await setOffice(q, 'departments', id, b.officeId); await setExt(q, 'departments', id, b.extension); if (b.skillWait !== undefined) await q('update departments set skill_wait = $2 where id = $1', [id, b.skillWait])
         for (const a of b.areas ?? []) await one(q, 'select id from departments where id = $1', [a.deptId], 'Department for the area codes')
-        await q('update departments set offer_callback = coalesce($2, offer_callback), areas = coalesce($3::jsonb, areas) where id = $1', [id, b.callBack ?? null, b.areas ? JSON.stringify(b.areas) : null])
+        await q('update departments set offer_callback = coalesce($2, offer_callback), areas = coalesce($3::jsonb, areas), record = coalesce($4, record) where id = $1', [id, b.callBack ?? null, b.areas ? JSON.stringify(b.areas) : null, b.record ?? null])
         if (b.hours !== undefined) await q('update departments set hours = $2 where id = $1', [id, b.hours ? JSON.stringify(b.hours) : null])
         if (b.closedTo !== undefined) await q('update departments set closed_department_id = $2 where id = $1', [id, b.closedTo])
         await q('update departments set greeting = coalesce($2, greeting), closed_text = coalesce($3, closed_text), menu_text = coalesce($4, menu_text), menu = coalesce($5::jsonb, menu) where id = $1', [id, b.greeting?.trim() ?? null, b.closedText?.trim() ?? null, b.menuText?.trim() ?? null, b.menu ? JSON.stringify(b.menu) : null])

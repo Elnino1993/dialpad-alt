@@ -9,11 +9,13 @@ import { housekeeping } from './housekeeping.ts'
 import { mailer } from './mail.ts'
 import { missedNotices } from './notices.ts'
 import { paymentsFromEnv } from './billing/payments.ts'
+import { carrierFromEnv } from './carrier.ts'
 import { sendReports } from './reports.ts'
 import { billingClock } from './billing/clock.ts'
 import { Capture } from './capture.ts'
 import { withSounds } from './sounds.ts'
 import { lateTasks } from './tasks.ts'
+import { purgeClosed } from './leaving.ts'
 import { Vault } from './totp.ts'
 import { DEFAULT_TEXT, speaker } from './voice.ts'
 
@@ -34,7 +36,7 @@ if (!process.env.MAIL_URL) console.warn('WARNING: MAIL_URL is empty, so no mail 
 const mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${domain}>`)
 const capture = new Capture(db, esl, { log: process.env.FS_LOG || undefined })
 calls.on('leg closed', (leg, e) => void capture.closed(leg, e))
-const web = build(db, calls, logins, { capture, origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, mail, operatorMail: process.env.OPERATOR_MAIL || undefined })
+const web = build(db, calls, logins, { capture, origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, carrier: carrierFromEnv(), mail, operatorMail: process.env.OPERATOR_MAIL || undefined })
 calls.on('ended', missedNotices(db, mail, 'https://' + domain))
 const dir = buildDirectory(logins, env('DIRECTORY_SECRET'), () => calls.status(), (tenantId, callId) => calls.emit('saved', tenantId, callId), (tenantId, contactId) => calls.emit('contact', tenantId, contactId), (user, asked) => deskDirectory(db, vault, domain, user, asked))
 const inbound = inboundServer(c => void calls.incoming(c).catch(e => console.error('incoming call:', e.message)))
@@ -51,6 +53,8 @@ const tidy = () => housekeeping(db, recordingsDir).then(r => { if (r.removed || 
 setTimeout(tidy, 60_000).unref(); setInterval(tidy, 3600_000).unref()
 const bill = () => billingClock(db, pay, mail).then(r => { if (r.held || r.suspended || r.graduated) console.log(`billing: ${r.held} held, ${r.suspended} paused, ${r.graduated} graduated`) }).catch(e => console.error('billing clock:', e.message))
 setTimeout(bill, 90_000).unref(); setInterval(bill, 3600_000).unref()
+const purge = () => purgeClosed(db, { recordingsDir, voicesDir: env('VOICES_DIR'), pay }).then(r => { if (r.deleted.length || r.expired) console.log(`leaving: ${r.deleted.length} closed companies deleted, ${r.expired} data archives expired`) }).catch(e => console.error('deletion job:', e.message))
+setTimeout(purge, 300_000).unref(); setInterval(purge, 86400_000).unref()
 const reports = () => sendReports(db, mail, 'https://' + domain).then(n => { if (n) console.log(`reports: ${n} mailed`) }).catch(e => console.error('reports:', e.message))
 // At about a minute past each full hour, so a report set for 8 AM arrives at about 8:01.
 setTimeout(() => { void reports(); setInterval(reports, 3600_000).unref() }, 3600_000 - Date.now() % 3600_000 + 60_000).unref()

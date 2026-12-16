@@ -74,11 +74,11 @@ const billingClock = () => JSON.parse(execSync(`set -a; . ${RUN}/env; set +a; AD
 const planFor = (name, extra = {}) => ({ name, public: true, seatCents: 2000, minutesPerSeat: 500, overageCentsPerMin: 2, numberCents: 500, ...extra })
 /** Bob as the operator of the service, in a browser of his own. The second step is covered elsewhere, so the session is made directly; his phone session stays. */
 async function asOperator() {
-  sql("insert into user_totp (user_id, secret, confirmed) select id, 'x', true from users where email = 'bob@e2e.test' on conflict (user_id) do update set confirmed = true"); sql("update users set operator = true where email = 'bob@e2e.test'")
+  sql("insert into user_totp (user_id, secret, confirmed) select id, 'x', true from users where email = 'bob@e2e.test' on conflict (user_id) do update set confirmed = true"); sql("update users set operator_role = 'owner' where email = 'bob@e2e.test'")
   const { createHash, randomBytes } = await import('node:crypto'), key = randomBytes(32).toString('base64url'), hash = createHash('sha256').update(key).digest('hex'); sql(`insert into sessions values ('${hash}', (select id from users where email = 'bob@e2e.test'), now() + interval '1 hour')`)
   const b = await chromium.launch({ args: ['--no-sandbox'] }), ctx = await b.newContext({ ignoreHTTPSErrors: true, permissions: [], viewport: { width: 1280, height: 860 } }); await ctx.addCookies([{ name: '__Host-sy', value: key, url: URL, secure: true, httpOnly: true, sameSite: 'Strict' }])
   const p = await ctx.newPage(); await p.goto(URL); await p.waitForSelector('text=No access to the microphone')
-  return { p, api: (path, method, body) => api(p, path, method, body), async done() { await b.close(); sql("update users set operator = false where email = 'bob@e2e.test'"); sql(`delete from sessions where token_hash = '${hash}'`); sql("delete from user_totp where user_id = (select id from users where email = 'bob@e2e.test')") } }
+  return { p, api: (path, method, body) => api(p, path, method, body), async done() { await b.close(); sql("update users set operator_role = null where email = 'bob@e2e.test'"); sql(`delete from sessions where token_hash = '${hash}'`); sql("delete from user_totp where user_id = (select id from users where email = 'bob@e2e.test')") } }
 }
 const tenantRow = (where, cols) => JSON.parse(sql(`select row_to_json(x) from (select ${cols} from tenants where ${where}) x`) || 'null')
 

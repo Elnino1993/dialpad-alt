@@ -4,12 +4,14 @@ import { access, mkdir, rename, unlink } from 'node:fs/promises'
 import path from 'node:path'
 
 /** Turns text into an audio file FreeSWITCH can play. Returns the file's path. */
-export type Speak = (text: string) => Promise<string>
+/** plain: a text that fails to play is replaced by the greeting without the recording sentence, for a call that is not recorded. */
+export type Speak = (text: string, plain?: boolean) => Promise<string>
 
 /** Texts every company starts with. */
 export const DEFAULT_TEXT = {
   notice: 'This call may be recorded and transcribed.',
   greeting: 'Thank you for calling. This call may be recorded and transcribed. Please hold while we connect you.',
+  greetingPlain: 'Thank you for calling. Please hold while we connect you.',
   voicemail: 'Nobody is available right now. Please leave a message after the tone.',
   closed: 'Thank you for calling. We are closed right now. Please leave a message after the tone, and we will call you back.',
   wait: 'All of our people are helping other customers. Please stay on the line, or press 1 to leave a message.',
@@ -29,11 +31,14 @@ const say = (text: string, out: string) => new Promise<void>((ok, no) => {
   p.on('error', no); p.on('close', code => code === 0 ? ok() : no(new Error('espeak-ng failed'))); p.stdin.on('error', () => {}); p.stdin.end(text + '\n')
 })
 
+const tidy = (text: string) => text.replace(/\s+/g, ' ').trim().slice(0, MAX_TEXT)
+/** The file a text is spoken into: named after the text, so the same text is one file whoever uses it. */
+export const speechFile = (dir: string, text: string) => path.posix.join(dir, createHash('sha256').update('v1:' + tidy(text)).digest('hex').slice(0, 40) + '.wav')
 /** The same text is spoken once and reused, so a call never waits for speech to be made twice. */
 export function speaker(dir: string): Speak {
   const making = new Map<string, Promise<string>>()
   return text => {
-    const clean = text.replace(/\s+/g, ' ').trim().slice(0, MAX_TEXT), name = createHash('sha256').update('v1:' + clean).digest('hex').slice(0, 40), file = path.posix.join(dir, name + '.wav')
+    const clean = tidy(text), file = speechFile(dir, clean), name = path.posix.basename(file)
     const old = making.get(name); if (old) return old
     const job = (async () => {
       try { await access(file); return file } catch { /* not made yet */ }

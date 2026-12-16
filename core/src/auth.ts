@@ -13,6 +13,8 @@ export async function checkPassword(p: string, stored?: string) {
 }
 export const token = () => randomBytes(32).toString('base64url')
 export const sha256 = (s: string) => createHash('sha256').update(s).digest('hex')
+/** The session cookie of the web app. */
+export const COOKIE = '__Host-sy'
 export const same = (a: string, b: string) => timingSafeEqual(createHash('sha256').update(a).digest(), createHash('sha256').update(b).digest())
 /** coturn "use-auth-secret" credentials: valid for a few hours, nothing to store. */
 export function turn(secret: string, user: string, ttl = 12 * 3600) {

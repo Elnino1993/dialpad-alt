@@ -5,6 +5,7 @@ import { PASSWORD_MIN } from '../admin.ts'
 import { hashPassword, sha256, token } from '../auth.ts'
 import type { Db } from '../db.ts'
 import type { Mailer } from '../mail.ts'
+import { acceptedAtSignup, acceptedBody } from '../terms.ts'
 import type { Payments, PlanRow } from './payments.ts'
 
 const TRIES = 3, HOUR = 3600_000
@@ -48,10 +49,11 @@ export function signupRoutes(app: FastifyInstance, db: Db, o: { origin: string; 
       void o.mail.send(b.email, 'Confirm your email to start with Switchyard', `Open this link to set your password and choose a plan:\n\n${o.origin}/start.html#${link}\n\nThe link works for 24 hours. If you did not sign up, ignore this mail.`).catch(e => console.error('signup mail:', e.message))
     return { ok: true }
   })
-  app.post<{ Body: { token: string; password: string } }>('/api/signup/confirm', { schema: { body: body(['token', 'password'], { token: t, password: str(200, PASSWORD_MIN) }) } }, async (req, reply) => {
+  app.post<{ Body: { token: string; password: string; accepted?: { kind: string; version: number }[] } }>('/api/signup/confirm', { schema: { body: body(['token', 'password'], { token: t, password: str(200, PASSWORD_MIN), accepted: acceptedBody }) } }, async (req, reply) => {
     const h = sha256(req.body.token), s = (await db.system('select * from signup_lookup($1)', [h]))[0]
     if (!s || s.expired) return reply.code(400).send(expired) // before the slow hashing
-    if (!(await db.system('select signup_confirm($1,$2) ok', [h, await hashPassword(req.body.password)]))[0].ok) return reply.code(400).send(expired)
+    const accepted = await acceptedAtSignup(db, req.body.accepted) // the texts in force are accepted before a password is stored
+    if (!(await db.system('select signup_confirm($1,$2,$3,$4) ok', [h, await hashPassword(req.body.password), JSON.stringify(accepted), req.ip]))[0].ok) return reply.code(400).send(expired)
     return { plans: await plans() }
   })
   app.post<{ Body: { token: string; planId: string } }>('/api/signup/checkout', { schema: { body: body(['token', 'planId'], { token: t, planId: { type: 'string', format: 'uuid' } }) } }, async (req, reply) => {

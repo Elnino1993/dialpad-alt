@@ -4,7 +4,7 @@ import { normalize } from './rules.ts'
 import { withQuality } from './quality.ts'
 import { maySeeTask, taskRows } from './tasks.ts'
 
-export interface Person { id: string; tenantId: string; name: string; email: string; role: string; /** Runs the whole service, not only this company. */ operator?: boolean; /** A supervisor of some departments: the people they may see. */ team?: string[] | null }
+export interface Person { id: string; tenantId: string; name: string; email: string; role: string; /** Runs the whole service, not only this company. */ operator?: boolean; /** What part of the service: owner, support or billing. */ operatorRole?: string | null; /** A supervisor of some departments: the people they may see. */ team?: string[] | null }
 /** Whose calls, reviews and tasks this person may see. null means everyone's. What belongs to nobody is open to all. */
 export const sees = (u: { id: string; role: string; team?: string[] | null }): string[] | null => u.role === 'agent' ? [u.id] : u.role === 'supervisor' && u.team ? u.team : null
 /** The same in SQL: $n is the result of sees(). */
@@ -22,7 +22,7 @@ const CONTACT = `select c.id, c.name, c.phone, c.email, c.city, c.state, coalesc
 const CALL = `select k.id, c.id "contactId", 'call' kind, k.direction dir, extract(epoch from k.started_at)::float * 1000 as at, coalesce(k.user_id, k.direct_user_id) "agentId", coalesce(k.department_id::text, '') "deptId", k.line,
   case when k.direction = 'out' and k.status = 'answered' and k.outcome = 'Left voicemail' then 'voicemail' else k.status end status, k.outcome disposition,
   case when k.answered_at is not null and k.ended_at is not null then extract(epoch from k.ended_at - k.answered_at)::float end secs,
-  case when k.direction = 'in' and k.answered_at is not null then extract(epoch from k.answered_at - k.started_at)::float end "waitSecs", r.call_id is not null recorded, k.transferred_from is not null transferred,
+  case when k.direction = 'in' and k.answered_at is not null then extract(epoch from k.answered_at - k.started_at)::float end "waitSecs", r.call_id is not null recorded, (not k.record and r.call_id is null) "notRecorded", k.transferred_from is not null transferred,
   x.status "textState", case when r.kind = 'voicemail' and x.body <> '' then left(x.body, 1000) end as text, y.summary, nullif(y.next_step, '') "nextStep", y.mood, y.score, k.rating, exists (select 1 from reviews w where w.call_id = k.id) reviewed
   from calls k join contacts c on c.phone = k.customer left join recordings r on r.call_id = k.id left join transcripts x on x.call_id = k.id left join insights y on y.call_id = k.id and y.status = 'done' where k.ended_at is not null`
 const NOTE = `select n.id, n.contact_id "contactId", 'note' kind, 'out' dir, extract(epoch from n.at)::float * 1000 as at, n.user_id "agentId", '' "deptId", '' line, n.body as text from contact_notes n`

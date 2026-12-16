@@ -19,14 +19,14 @@ export function wav(pcm: Buffer): Buffer {
 }
 /** Plays recordings as well as texts. The file is made from the database when it is first needed, for example after a move to a new server. */
 export function withSounds(db: Db, dir: string, speak: Speak): Speak {
-  return async text => {
+  return async (text, plain) => {
     const id = soundId(text); if (!id) return speak(text)
     const file = path.posix.join(dir, `sound-${id}.wav`)
     try {
       try { await access(file); return file } catch { /* not there yet */ }
       const pcm = (await db.system('select sound_get($1) pcm', [id]))[0]?.pcm; if (!pcm) throw new Error('sound is missing: ' + id)
       await mkdir(dir, { recursive: true }); const tmp = `${file}.${randomUUID()}`; await writeFile(tmp, wav(Buffer.from(pcm))); await rename(tmp, file); return file
-    } catch (e) { console.error('sound:', (e as Error).message); return speak(DEFAULT_TEXT.greeting) } // a caller must never be left in silence, and this text carries the recording notice
+    } catch (e) { console.error('sound:', (e as Error).message); return speak(plain ? DEFAULT_TEXT.greetingPlain : DEFAULT_TEXT.greeting) } // a caller must never be left in silence; the standard text carries the recording notice only when the call is recorded
   }
 }
 /** A text that points to a recording must point to one of this company. Returns what is wrong. */
