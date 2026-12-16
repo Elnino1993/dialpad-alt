@@ -20,6 +20,8 @@ import { Vault } from './totp.ts'
 import { DEFAULT_TEXT, speaker } from './voice.ts'
 import { LiveAudio, liveConfig } from './live/audio.ts'
 import { engineUp, Hearing, whisperServer, wireLive } from './live/hear.ts'
+import Anthropic from '@anthropic-ai/sdk'
+import { MODELS, suggester } from './insight.ts'
 
 const env = (k: string): string => { const v = process.env[k]; if (!v) { console.error(`Missing ${k} in the environment`); process.exit(1) } return v }
 const domain = env('DOMAIN'), recordingsDir = env('RECORDINGS_DIR')
@@ -34,6 +36,8 @@ const status = async () => { const s = await calls.status(); return live.enabled
 const stale = (await db.system('select close_stale_calls() n'))[0].n
 if (stale) console.log(`${stale} unfinished calls closed after a restart`)
 const vault = new Vault(env('APP_SECRET'))
+// Suggested answers during a call: the same key and model as the call summaries, and a short wait, because the agent is on the phone.
+const suggest = process.env.ANTHROPIC_API_KEY ? (() => { try { return suggester(new Anthropic({ timeout: 30_000, maxRetries: 1 }), process.env.AI_MODEL || MODELS[0]) } catch (e) { console.error((e as Error).message); process.exit(1) } })() : undefined
 // Billing runs only where Stripe is set up.
 const pay = (() => { try { return paymentsFromEnv() } catch (e) { console.error((e as Error).message); process.exit(1) } })()
 // With payments on, sign-up links and payment warnings must reach people.
@@ -42,7 +46,7 @@ if (!process.env.MAIL_URL) console.warn('WARNING: MAIL_URL is empty, so no mail 
 const mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${domain}>`)
 const capture = new Capture(db, esl, { log: process.env.FS_LOG || undefined })
 calls.on('leg closed', (leg, e) => void capture.closed(leg, e))
-const web = build(db, calls, logins, { capture, origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, carrier: carrierFromEnv(), mail, operatorMail: process.env.OPERATOR_MAIL || undefined, livePaused: id => hearing.pausedOf(id) })
+const web = build(db, calls, logins, { capture, origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, carrier: carrierFromEnv(), mail, operatorMail: process.env.OPERATOR_MAIL || undefined, livePaused: id => hearing.pausedOf(id), liveRecent: id => hearing.recent(id), suggest })
 calls.on('ended', missedNotices(db, mail, 'https://' + domain))
 const dir = buildDirectory(logins, env('DIRECTORY_SECRET'), status, (tenantId, callId) => calls.emit('saved', tenantId, callId), (tenantId, contactId) => calls.emit('contact', tenantId, contactId), (user, asked) => deskDirectory(db, vault, domain, user, asked))
 const inbound = inboundServer(c => void calls.incoming(c).catch(e => console.error('incoming call:', e.message)))

@@ -47,6 +47,8 @@ export interface HearOptions {
   /** Whether the engine answers at all (its /health), to tell a busy engine from a dead one after a timeout. */ up?: () => Promise<boolean>
 }
 const WINDOW = 15 * 60_000
+/** How far back a call's lines are kept, for a suggested answer. Only in memory, and gone when the call ends. */
+export const RECENT_MS = 3 * 60_000
 
 /**
  * The queue between the cutter and the speech engine. Emits 'line' (LiveLine), 'paused' ({ callId, reason }) and 'resumed' ({ callId }).
@@ -60,6 +62,8 @@ export class Hearing extends EventEmitter {
   private paused = new Map<string, PauseReason>()
   /** Calls with live text now. What comes back for a call that has ended is thrown away. */
   private known = new Set<string>()
+  /** Each call's lines of the last few minutes, with the time they came. */
+  private lines = new Map<string, { got: number; l: LiveLine }[]>()
   private engine: Engine; private workers: number; private maxWait: number; private late: number; private timeout: number; private up: () => Promise<boolean>
   private tick: NodeJS.Timeout
   constructor(engine: Engine, o: HearOptions) {
@@ -71,12 +75,14 @@ export class Hearing extends EventEmitter {
   /** The server had no room for this call (LIVE_MAX): it gets no live text at all. */
   noRoom(callId: string) { this.full.push(Date.now()); this.known.add(callId); this.pause(callId, 'busy') }
   /** The call ended: its waiting phrases go, and so does its state. */
-  forget(callId: string) { this.queue = this.queue.filter(j => j.callId !== callId); this.paused.delete(callId); this.known.delete(callId) }
+  forget(callId: string) { this.queue = this.queue.filter(j => j.callId !== callId); this.paused.delete(callId); this.known.delete(callId); this.lines.delete(callId) }
+  /** The call's lines of the last 3 minutes, in the order they were said. */
+  recent(callId: string): LiveLine[] { const since = Date.now() - RECENT_MS; return (this.lines.get(callId) ?? []).filter(x => x.got > since).map(x => x.l).sort((a, b) => a.at - b.at) }
   pausedOf(callId: string) { return this.paused.get(callId) ?? null }
   status() { this.trim(); return { queue: this.queue.length, dropped: this.dropped.length, full: this.full.length } }
   private trim() { const since = Date.now() - WINDOW; this.dropped = this.dropped.filter(t => t > since); this.full = this.full.filter(t => t > since) }
   private drop(callId: string) { this.dropped.push(Date.now()); this.pause(callId, 'busy') }
-  close() { clearInterval(this.tick); this.queue = [] }
+  close() { clearInterval(this.tick); this.queue = []; this.lines.clear() }
   private pause(callId: string, reason: PauseReason) { if (!this.known.has(callId) || this.paused.get(callId) === reason) return; this.paused.set(callId, reason); this.emit('paused', { callId, reason }) }
   private sweep() {
     const old = Date.now() - this.maxWait
@@ -98,7 +104,8 @@ export class Hearing extends EventEmitter {
     if (Date.now() - j.queued > this.maxWait + this.late) return this.drop(j.callId) // too late to be of use to anyone on the call
     if (this.paused.delete(j.callId)) this.emit('resumed', { callId: j.callId })
     const text = hideNumbers(clean(raw)); if (!/[\p{L}\p{N}]/u.test(text)) return
-    this.emit('line', { callId: j.callId, who: j.p.who, at: Math.round(j.p.at * 10) / 10, text } satisfies LiveLine)
+    const l: LiveLine = { callId: j.callId, who: j.p.who, at: Math.round(j.p.at * 10) / 10, text }, now = Date.now(), kept = (this.lines.get(j.callId) ?? []).filter(x => x.got > now - RECENT_MS)
+    kept.push({ got: now, l }); this.lines.set(j.callId, kept); this.emit('line', l)
   }
 }
 

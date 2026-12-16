@@ -11,7 +11,7 @@ interface ServerCall { id: string; dir: 'in' | 'out'; customer: string; line: st
 export interface Link { server: boolean; phone: boolean; error?: string; /** Another tab or computer of this person has the phone. */ elsewhere?: boolean; /** The connection of this person is failing during a call. */ weak?: boolean }
 interface Login { uri: string; password: string; server: string; ice: RTCIceServer[] }
 
-export interface PhoneOptions { onPatch?: (p: unknown) => void; onReconnect?: () => void; onMonitor?: (m: { id: string; agentId: string; mode: 'listen' | 'whisper' | 'join'; ready: boolean } | null) => void; microphone?: () => string; /** 0 to 1. */ ringVolume?: () => number; describe?: (c: { customer: string; by?: string; intercom?: boolean; offer?: boolean }) => { title: string; body: string } }
+export interface PhoneOptions { onPatch?: (p: unknown) => void; onReconnect?: () => void; onMonitor?: (m: { id: string; agentId: string; callId: string; mode: 'listen' | 'whisper' | 'join'; ready: boolean } | null) => void; /** Live text, hints and alarms of calls. */ onLive?: (event: string, data: unknown) => void; microphone?: () => string; /** 0 to 1. */ ringVolume?: () => number; describe?: (c: { customer: string; by?: string; intercom?: boolean; offer?: boolean }) => { title: string; body: string } }
 
 /** The real phone: the server owns the call, JsSIP only carries this person's audio. */
 export class ApiPhone implements PhoneClient {
@@ -81,6 +81,7 @@ export class ApiPhone implements PhoneClient {
     // Another tab of the same person has finished with this call.
     es.addEventListener('done', () => { if (this.call?.state === 'ended') { this.call = null; this.emit() } })
     es.addEventListener('call', e => this.onServer(JSON.parse((e as MessageEvent).data)))
+    for (const ev of ['live', 'live-paused', 'live-resumed', 'live-hint', 'live-alarm']) es.addEventListener(ev, e => this.opts.onLive?.(ev, JSON.parse((e as MessageEvent).data)))
   }
   stop() { this.stopped = true; clearTimeout(this.retry); clearTimeout(this.relisten); this.events?.close(); this.session?.terminate(); this.ua?.stop() }
   private async connect() {

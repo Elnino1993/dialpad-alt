@@ -16,6 +16,9 @@ import { deviceRoutes } from './devices.ts'
 import { CallError, sipUser, type Calls, type CallView, type MonitorMode, type MonitorView } from './calls.ts'
 import { coachRoutes } from './coach.ts'
 import { hintRoutes } from './live/hints.ts'
+import type { LiveLine } from './live/hear.ts'
+import { suggestRoutes } from './live/suggest.ts'
+import type { Suggest } from './insight.ts'
 import type { Db } from './db.ts'
 import { linkRoutes, publicApi } from './links.ts'
 import { lineRoutes } from './line.ts'
@@ -43,7 +46,7 @@ import { numberShopRoutes } from './numbers.ts'
 import { resetRoutes } from './reset.ts'
 import { isOpen, type Hours } from './rules.ts'
 
-export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** Null when Stripe is not set up. */ pay?: Payments | null; mail?: Mailer; /** Where disputes are reported. */ operatorMail?: string; /** Null when number buying is not set up. */ carrier?: Carrier | null; /** For tests. */ get?: typeof fetch; /** SIP capture for the operator; without it the routes are not there. */ capture?: Capture; /** Why live text is paused on a call, if it is. */ livePaused?: (callId: string) => string | null }
+export interface WebConfig { origin: string; sipDomain: string; turnHost: string; turnSecret: string; recordingsDir: string; speak: Speak; vault: Vault; /** Null when Stripe is not set up. */ pay?: Payments | null; mail?: Mailer; /** Where disputes are reported. */ operatorMail?: string; /** Null when number buying is not set up. */ carrier?: Carrier | null; /** For tests. */ get?: typeof fetch; /** SIP capture for the operator; without it the routes are not there. */ capture?: Capture; /** Why live text is paused on a call, if it is. */ livePaused?: (callId: string) => string | null; /** The call's live text of the last few minutes, kept only in memory. */ liveRecent?: (callId: string) => LiveLine[]; /** Without it (no ANTHROPIC_API_KEY) the agent gets no suggested answers. */ suggest?: Suggest }
 declare module 'fastify' { interface FastifyRequest { user?: Person; totp?: boolean; mustEnroll?: boolean; session?: string } }
 
 const SESSION = 12 * 3600
@@ -105,11 +108,13 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   calls.on('parked', (tenantId: string) => send(tenantId, { parked: calls.parkedOf(tenantId) }))
   // Whoever parks a call is not finished with a customer, so there is nothing to write down yet.
   calls.on('call', (id: string, c: CallView) => { if (c.state === 'ended' && c.mine && c.status !== 'parked' && streams.get(id)?.size) { const ms = pause.get(who.get(id)?.tenantId ?? '') ?? 180_000; wrap.set(id, Date.now() + ms); setTimeout(() => showPresence(who.get(id)), ms + 50).unref() } write(id, 'call', c); showPresence(who.get(id)) })
-  calls.on('monitor', (id: string, m: MonitorView | null) => {
-    write(id, 'monitor', m); showPresence(who.get(id))
-    // A supervisor who starts listening to a call whose live text is paused learns it at once.
-    const reason = m?.ready && cfg.livePaused?.(m.callId); if (reason) write(id, 'live-paused', { callId: m!.callId, reason })
-  })
+  /** Someone who starts listening, or opens the app during a call, gets its recent lines and learns whether live text is paused or off. */
+  const catchUp = (id: string, callId: string) => {
+    if (!calls.audience(callId).includes(id)) return
+    for (const l of cfg.liveRecent?.(callId) ?? []) write(id, 'live', l)
+    const reason = calls.liveCall(callId)?.liveOff ? 'off' : cfg.livePaused?.(callId); if (reason) write(id, 'live-paused', { callId, reason })
+  }
+  calls.on('monitor', (id: string, m: MonitorView | null) => { write(id, 'monitor', m); showPresence(who.get(id)); if (m?.ready) catchUp(id, m.callId) })
   // Live text: only the agent of the call and the supervisors listening to it, never the whole company.
   calls.on('live', (callId: string, event: string, data: unknown) => { for (const id of calls.audience(callId)) write(id, event, data) })
   // Hints for the agent and alarms for supervisors: only to people of the call's company.
@@ -193,6 +198,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
     reply.raw.write(`event: phone\ndata: ${JSON.stringify({ tab: holder.get(id) ?? null })}\n\n`)
     reply.raw.write(`event: call\ndata: ${JSON.stringify(calls.current(id))}\n\n`)
     reply.raw.write(`event: monitor\ndata: ${JSON.stringify(calls.monitorOf(id))}\n\n`)
+    for (const callId of new Set([calls.current(id)?.id, calls.monitorOf(id)?.callId])) if (callId) catchUp(id, callId)
     const beat = setInterval(() => reply.raw.write(': ok\n\n'), 10_000)
     reply.raw.on('close', () => { clearInterval(beat); set.delete(reply); showPresence(who.get(id)); if (req.query.tab && holder.get(id) === req.query.tab) handOver(id, req.query.tab) })
   })
@@ -206,7 +212,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   linkRoutes(app, db, links); publicApi(app, db, links, contactsChanged); calls.on('contact', (t: string, id: string) => contactsChanged(t, [id]))
   taskRoutes(app, db, { send: (t, tasks) => send(t, { tasks }), reload: t => send(t, { reload: true }) }); calls.on('tasks', (t: string, ids: string[]) => void db.tenant(t, q => taskRows(q, 'where t.id = any($1)', [ids])).then(tasks => send(t, { tasks })).catch(e => console.error('tasks:', e.message)))
   coachRoutes(app, db, { reload: t => send(t, { reload: true }), saved: (t, id) => calls.emit('saved', t, id), liveOff: t => void calls.stopLiveText(t).catch(e => console.error('live text:', e.message)) })
-  hintRoutes(app, db)
+  hintRoutes(app, db); suggestRoutes(app, db, calls, { suggest: cfg.suggest, recent: cfg.liveRecent })
   soundRoutes(app, db); textRoutes(app, db, t => send(t, { reload: true })); lineRoutes(app, db, cfg.speak, (u, ringOn) => void (ringOn ? calls.setRingOn(u.id, ringOn) : Promise.resolve()).then(() => refresh(u.tenantId)).then(() => showPresence(who.get(u.id))).catch(e => console.error('settings:', e.message))); inviteRoutes(app, db); totpRoutes(app, db, cfg.vault, 'Switchyard')
   const drop = (id: string) => { streams.get(id)?.forEach(r => r.raw.end()) }
   const mail = cfg.mail ?? mailer('log', '')

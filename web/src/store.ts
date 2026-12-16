@@ -16,14 +16,18 @@ const initial = {
   /** People who left: only for names in old calls. */
   former: [] as { id: string; name: string }[],
   /** Set while a supervisor is on someone else's call. */
-  monitor: null as null | { id: string; agentId: string; mode: 'listen' | 'whisper' | 'join'; ready: boolean },
+  monitor: null as null | { id: string; agentId: string; callId: string; mode: 'listen' | 'whisper' | 'join'; ready: boolean },
+  /** Live text of the calls this person is on or listens to, by call. Only in memory. */
+  live: {} as Record<string, LiveText>,
+  /** Alarm words said on calls of this person's team, newest last. */
+  alarms: [] as Alarm[],
   /** Callers waiting in line right now. */
   queue: [] as { id: string; deptId: string; customer: string; since: number; later?: boolean }[],
   /** On hold where anyone can pick them up. */
   parked: [] as { id: string; slot: number; customer: string; by: string; since: number; ringing: boolean }[],
   tasks: [] as Task[], offices: [] as { id: string; name: string }[],
   /** Name and logo of the signed-in company, live mode only. */
-  company: null as null | { name: string; logo: string | null },
+  company: null as null | { name: string; logo: string | null; /** AI and live text are both on: agents may ask for a suggested answer. */ liveAi?: boolean },
   /** Rights of the signed-in person beyond the role, live mode only. team: the people a supervisor of some departments may see. */
   rights: { team: null as string[] | null, operator: false, /** owner, support or billing: the part of the operator's desk this person sees. */ operatorRole: null as string | null },
   /** Grows when an admin changed something in the company. */
@@ -32,6 +36,10 @@ const initial = {
   settings: load(), call: null as LiveCall | null, toasts: [] as Toast[], read: {} as Record<string, number>, pendingDial: null as null | { contact: Contact; why: string; hard: boolean },
 }
 export type State = typeof initial
+export type PauseReason = 'busy' | 'engine' | 'off'
+export interface LiveLine { callId: string; who: 'customer' | 'agent'; at: number; text: string }
+export interface LiveText { lines: LiveLine[]; paused?: PauseReason; hints: { key: string; text: string; kind: 'hint' | 'suggestion' }[] }
+export interface Alarm { key: string; callId: string; agentId: string; agentName: string; phrase: string; cardName: string; at: number }
 let state: State = initial
 const subs = new Set<() => void>()
 export const get = () => state
@@ -109,6 +117,21 @@ export const finishItem = (listId: string, contactId: string) => {
   set(s => ({ lists: s.lists.map(l => l.id === listId ? { ...l, done: [...l.done, contactId] } : l) }))
   if (mode.live) api(`/lists/${listId}/done`, { contactId }).catch(fail)
 }
+
+/** Live text, hints and alarms pushed by the server. A line may come twice (after reconnecting or starting to listen), so the same line is kept once. */
+export function onLive(event: string, data: unknown) {
+  const d = data as { callId: string }, keep = (s: State) => { const now = [s.call?.id, s.monitor?.callId, d.callId]; return Object.fromEntries(Object.entries(s.live).filter(([id]) => now.includes(id))) }
+  if (event === 'live-alarm') { const a = data as Omit<Alarm, 'key' | 'at'>; return set(s => s.alarms.some(x => x.callId === a.callId && x.cardName === a.cardName) ? {} : { alarms: [...s.alarms.slice(-4), { ...a, key: a.callId + a.cardName, at: Date.now() }] }) }
+  set(s => {
+    const live = keep(s), t: LiveText = live[d.callId] ?? { lines: [], hints: [] }
+    if (event === 'live') { const l = data as LiveLine; if (!t.lines.some(x => x.at === l.at && x.who === l.who && x.text === l.text)) live[d.callId] = { ...t, lines: [...t.lines, l].sort((a, b) => a.at - b.at).slice(-200) } }
+    else if (event === 'live-paused') live[d.callId] = { ...t, paused: (data as { reason: PauseReason }).reason }
+    else if (event === 'live-resumed') live[d.callId] = { ...t, paused: undefined }
+    else if (event === 'live-hint') { const h = data as { cardId?: string; text: string; kind?: 'suggestion' }; if (!t.hints.some(x => x.key === h.cardId || (h.kind && x.text === h.text))) live[d.callId] = { ...t, hints: [...t.hints, { key: h.cardId ?? 's' + Date.now(), text: h.text, kind: h.kind ?? ('hint' as const) }].slice(-10) } }
+    return { live }
+  })
+}
+export const dismissAlarm = (key: string) => set(s => ({ alarms: s.alarms.filter(a => a.key !== key) }))
 
 /** Same area code first, then the Sales line. The number always leaves through the carrier that owns it. */
 export const pickLine = (to: string) => state.numbers.find(n => n.state === 'Active' && n.assigned === 'Local presence pool' && n.number.slice(2, 5) === to.slice(2, 5))?.number ?? state.depts[0].number
