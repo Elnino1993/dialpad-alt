@@ -58,6 +58,7 @@ sudo chmod o+x "$HOME"
 cat > "$RUN/env" <<E
 DOMAIN=$DOMAIN
 RECORDINGS_DIR=$RUN/rec
+FS_LOG=$RUN/core/log/freeswitch.log
 SOUNDS_DIR=$RUN/sounds
 VOICES_DIR=$RUN/voices
 DATABASE_URL=postgres://switchyard_app@127.0.0.1/switchyard

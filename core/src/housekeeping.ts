@@ -5,7 +5,7 @@ import type { Db } from './db.ts'
 const inside = (root: string, p: string) => { const f = path.resolve(root, p); return f.startsWith(path.resolve(root) + path.sep) ? f : null }
 const BATCH = 500
 
-/** Deletes recordings older than the company keeps them, and finds recordings of calls that were cut off by a restart. */
+/** Deletes recordings older than the company keeps them and SIP captures older than 14 days, and finds recordings of calls that were cut off by a restart. */
 export async function housekeeping(db: Db, recordingsDir: string): Promise<{ removed: number; recovered: number }> {
   let removed = 0, recovered = 0
   for (const t of (await db.system('select * from tenant_ids() id')).map(r => r.id as string)) {
@@ -25,5 +25,7 @@ export async function housekeeping(db: Db, recordingsDir: string): Promise<{ rem
       if (s && s.size > 16_000) { await db.tenant(t, q => q("insert into recordings (call_id, tenant_id, kind, path, created_at) select id, tenant_id, 'call', $2, started_at from calls where id = $1 on conflict do nothing", [c.id, rel])); recovered++ }
     }
   }
+  // Captured SIP messages go after 14 days; with their call, they go at once.
+  await db.system('select sip_expire()')
   return { removed, recovered }
 }

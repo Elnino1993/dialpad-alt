@@ -11,6 +11,7 @@ import { missedNotices } from './notices.ts'
 import { paymentsFromEnv } from './billing/payments.ts'
 import { sendReports } from './reports.ts'
 import { billingClock } from './billing/clock.ts'
+import { Capture } from './capture.ts'
 import { withSounds } from './sounds.ts'
 import { lateTasks } from './tasks.ts'
 import { Vault } from './totp.ts'
@@ -31,7 +32,9 @@ const pay = (() => { try { return paymentsFromEnv() } catch (e) { console.error(
 if (!process.env.MAIL_URL && pay) { console.error('Missing MAIL_URL in the environment: with STRIPE_SECRET set, mail must really be sent'); process.exit(1) }
 if (!process.env.MAIL_URL) console.warn('WARNING: MAIL_URL is empty, so no mail is sent. Invitation and password reset links are written only to this log, and anyone who can read the log can use them to sign in as that person.')
 const mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${domain}>`)
-const web = build(db, calls, logins, { origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, mail, operatorMail: process.env.OPERATOR_MAIL || undefined })
+const capture = new Capture(db, esl, { log: process.env.FS_LOG || undefined })
+calls.on('leg closed', (leg, e) => void capture.closed(leg, e))
+const web = build(db, calls, logins, { capture, origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, mail, operatorMail: process.env.OPERATOR_MAIL || undefined })
 calls.on('ended', missedNotices(db, mail, 'https://' + domain))
 const dir = buildDirectory(logins, env('DIRECTORY_SECRET'), () => calls.status(), (tenantId, callId) => calls.emit('saved', tenantId, callId), (tenantId, contactId) => calls.emit('contact', tenantId, contactId), (user, asked) => deskDirectory(db, vault, domain, user, asked))
 const inbound = inboundServer(c => void calls.incoming(c).catch(e => console.error('incoming call:', e.message)))
@@ -42,6 +45,7 @@ esl.on('up', () => { if (!inbound.listening) inbound.listen(8084, '127.0.0.1') }
 esl.on('down', () => inbound.close())
 esl.start()
 watchPhoneLogins(esl, ip => { console.log('blocking the phone port for', ip, 'after 30 wrong desk phone logins in 10 minutes'); void appendFile(process.env.BAN_FILE ?? '/var/lib/switchyard/ban/list', ip + '\n').catch(err => console.error('ban:', err.message)) })
+capture.run()
 console.log('Call service is running')
 const tidy = () => housekeeping(db, recordingsDir).then(r => { if (r.removed || r.recovered) console.log(`recordings: ${r.removed} expired, ${r.recovered} recovered`) }).catch(e => console.error('housekeeping:', e.message))
 setTimeout(tidy, 60_000).unref(); setInterval(tidy, 3600_000).unref()

@@ -555,6 +555,7 @@ export class Calls extends EventEmitter {
       const uuid = e['Unique-ID'], g = this.gone.get(uuid), ref = this.whose(uuid) ?? g?.ref
       if (g) { clearTimeout(g.timer); this.gone.delete(uuid) }
       const q = ref && parseLeg(e); if (ref && q) void saveLeg(this.db, ref, q).then(() => this.resend(ref.tenantId, ref.callId))
+      if (ref) this.emit('leg closed', ref, e) // for the SIP capture
     } catch (err) { console.error('call quality:', (err as Error).message) }
   }
   /** The legs close after the call is saved; one more patch (for both legs together) brings the verdict to the screens. */
