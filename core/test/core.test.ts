@@ -2160,3 +2160,51 @@ test('deletion: on day 61 a closed company goes with every row that carries its 
   for (const f of ours) assert.equal(await exists(f), true, f)
   await t.admin('delete from sounds where id = $1', [keepSound]); await t.admin("update departments set closed_text = '' where tenant_id = $1", [other.id]); await t.admin("delete from documents where version = 90"); await unstaff(); await app.close(); await rm(dir, { recursive: true }); await rm(voices, { recursive: true })
 })
+
+const recs = (uuid: string) => esl.sent.filter(x => x.startsWith(`uuid_record ${uuid} start`) || x.includes(`record::`) && x.includes(uuid)), kept = async (id: string) => (await t.admin('select 1 from recordings where call_id = $1', [id])).length
+test('recording choice: a department that does not record plays no notice, sends no record command and keeps no recording; one that does is as before', async () => {
+  await t.admin('update departments set record = false where id = $1', [co.dept])
+  const x = await ring(); await until(() => esl.pending.size === 2); const bob = await esl.answer(sipUser(co.users[1])); await x.done
+  assert.deepEqual(heard(x.uuid), ['greetingPlain']); assert.ok(esl.sent.includes(`uuid_bridge ${x.uuid} ${bob}`), 'still connected'); assert.equal(recs(x.uuid).length, 0); assert.equal(calls.current(co.users[1])?.recording, false); assert.equal(calls.current(co.users[1])?.unrecorded, true)
+  await assert.rejects(calls.pauseRecording(co.users[1], calls.current(co.users[1])!.id, true), /no recording/i)
+  esl.drop(x.uuid); await until(async () => (await lastIn()).ended_at); const r = await lastIn(); assert.equal(r.status, 'answered'); assert.equal(r.record, false); assert.equal(await kept(r.id), 0)
+  const app = web(), ann = await client(app, 'ann@example.com'); calls.setOnline(u => online.has(u)); await role('ann', 'admin'); const a = (await ann.state()).activities.find((y: any) => y.id === r.id); assert.deepEqual([a.recorded, a.notRecorded], [false, true])
+  await closeAll(); await t.admin('update departments set record = true where id = $1', [co.dept])
+  const y = await ring(); await until(() => esl.pending.size === 2); await esl.answer(sipUser(co.users[1])); await y.done
+  assert.deepEqual(heard(y.uuid), ['greeting']); assert.equal(recs(y.uuid).length, 1); esl.drop(y.uuid); await until(async () => (await lastIn()).ended_at); const q = await lastIn(); assert.equal(q.record, true); assert.equal(await kept(q.id), 1); await closeAll()
+})
+test('recording choice: the company’s own greeting is left alone, and a menu cannot lead a caller who heard no notice into a recorded department', async () => {
+  const other = (await t.admin("insert into departments (tenant_id, name, record) values ($1,'Second',true) returning id", [co.id]))[0].id; await t.admin('insert into department_members (tenant_id, department_id, user_id, position) select $1, $2, unnest($3::uuid[]), 0', [co.id, other, co.users])
+  await t.admin("update departments set record = false, greeting = 'Hello, calls are recorded.', menu = $2, menu_text = 'Press 1' where id = $1", [co.dept, JSON.stringify([{ key: '1', deptId: other }])])
+  const x = await ring(); await until(() => heard(x.uuid).length > 1 || esl.pending.size > 0); dtmf(x.uuid, '1'); await until(() => esl.pending.size === 2); await esl.answer(sipUser(co.users[1])); await x.done
+  assert.ok(heard(x.uuid).includes('Hello_calls_are_recorded_'), 'the company’s text is played as written'); assert.equal(recs(x.uuid).length, 0, 'off at the door stays off'); esl.drop(x.uuid); await until(async () => (await lastIn()).ended_at)
+  await t.admin("update departments set record = true, greeting = '', menu = '[]', menu_text = '' where id = $1", [co.dept]); await t.admin('delete from departments where id = $1', [other]); await closeAll()
+})
+test('recording choice: an outgoing call follows the person’s office, no office means recorded, and a transfer keeps the first decision', async () => {
+  const off = (await t.admin("insert into offices (tenant_id, name, tz, record) values ($1,'Quiet','America/New_York',false) returning id", [co.id]))[0].id
+  await t.admin('update users set office_id = $2 where id = $1', [co.users[0], off])
+  const x = await talking(); assert.equal(esl.sent.filter(s => s.includes('/s/notice.wav')).length, 0, 'no notice'); assert.equal(recs(x.cust).length, 0); assert.ok(esl.sent.some(s => s.startsWith(`uuid_bridge ${x.cust} ${x.agent}`)))
+  await calls.transfer(co.users[0], x.id, { userId: co.users[1] }); const bob = await esl.answer(sipUser(co.users[1])); await until(() => calls.current(co.users[1])?.state === 'active'); assert.ok(esl.sent.includes(`uuid_bridge ${x.cust} ${bob}`)); assert.equal(recs(x.cust).length, 0, 'the transfer is not recorded either')
+  esl.drop(x.cust); await until(() => !esl.up.size); await until(async () => (await lastIn()).ended_at); assert.equal((await row(x.id)).record, false); assert.equal((await lastIn()).record, false); assert.equal((await t.admin('select count(*)::int n from recordings where call_id = any($1)', [[x.id, (await lastIn()).id]]))[0].n, 0)
+  await t.admin('update users set office_id = null where id = $1', [co.users[0]]); const y = await talking(); assert.equal(esl.sent.filter(s => s.includes('/s/notice.wav')).length, 1); assert.equal(recs(y.cust).length, 1); esl.drop(y.cust); await until(() => !esl.up.size); await until(async () => (await row(y.id)).ended_at); assert.equal(await kept(y.id), 1)
+  await t.admin('update users set office_id = null'); await t.admin('delete from offices where id = $1', [off])
+})
+test('recording choice: a call to a person’s own number uses their office, not the department', async () => {
+  await t.admin("insert into numbers (e164, tenant_id, carrier, user_id) values ($1,$2,'bulkvs',$3)", [MINE, co.id, co.users[0]])
+  const off = (await t.admin("insert into offices (tenant_id, name, tz, record) values ($1,'Quiet','America/New_York',false) returning id", [co.id]))[0].id
+  await t.admin('update users set office_id = $2 where id = $1', [co.users[0], off]); await t.admin('update departments set record = false where id = $1', [co.dept])
+  const x = ringMine(); await until(() => esl.pending.size === 1); await esl.answer(sipUser(co.users[0])); await x.done; assert.deepEqual(heard(x.uuid), ['greetingPlain']); assert.equal(recs(x.uuid).length, 0); esl.drop(x.uuid); await until(async () => (await lastIn()).ended_at); assert.equal((await lastIn()).record, false)
+  await t.admin('update offices set record = true where id = $1', [off])
+  const y = ringMine(); await until(() => esl.pending.size === 1); await esl.answer(sipUser(co.users[0])); await y.done; assert.deepEqual(heard(y.uuid), ['greeting'], 'the department switch does not matter here'); assert.equal(recs(y.uuid).length, 1); esl.drop(y.uuid); await until(async () => (await lastIn()).ended_at)
+  await t.admin('update users set office_id = null'); await t.admin('delete from offices where id = $1', [off]); await t.admin('update departments set record = true'); await t.admin('delete from numbers where e164 = $1', [MINE]); await closeAll()
+})
+test('recording choice: admins switch it per department and office, the audit log says who, and agents cannot', async () => {
+  const app = web(); await role('ann', 'admin'); const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com'), d = '/api/admin/departments/' + co.dept
+  assert.ok((await ann.get('/api/admin')).json().departments.every((x: any) => x.record === true), 'on by default'); assert.equal((await bob.patch(d, { record: false })).statusCode, 403)
+  assert.equal((await ann.patch(d, { record: false })).statusCode, 200); assert.equal((await ann.get('/api/admin')).json().departments.find((x: any) => x.id === co.dept).record, false); assert.equal((await ann.patch(d, { record: 'no' })).statusCode, 400)
+  const id = (await ann.post('/api/admin/offices', { name: 'Back office', tz: 'America/New_York' })).json().id; assert.equal((await ann.get('/api/admin')).json().offices.find((o: any) => o.id === id).record, true)
+  assert.equal((await ann.put('/api/admin/offices/' + id, { name: 'Back office', tz: 'America/New_York', record: false })).statusCode, 200); assert.equal((await ann.get('/api/admin')).json().offices.find((o: any) => o.id === id).record, false)
+  assert.equal((await ann.put('/api/admin/offices/' + id, { name: 'Back office', tz: 'America/New_York' })).statusCode, 200); assert.equal((await ann.get('/api/admin')).json().offices.find((o: any) => o.id === id).record, false, 'left as it was')
+  assert.ok((await t.admin("select 1 from audit_log where tenant_id = $1 and action = 'department_changed' and detail->>'record' = 'false' and user_id = $2", [co.id, co.users[0]])).length); assert.ok((await t.admin("select 1 from audit_log where tenant_id = $1 and action = 'office_changed' and detail->>'record' = 'false'", [co.id])).length)
+  await t.admin('update departments set record = true'); await t.admin('delete from offices where id = $1', [id]); await role('ann', 'admin'); await app.close()
+})

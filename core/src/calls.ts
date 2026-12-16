@@ -18,7 +18,7 @@ export interface Config { sipDomain: string; soundsDir: string; recordingsDir: s
 export type LiveState = 'connecting' | 'queued' | 'ringing' | 'notice' | 'active' | 'voicemail' | 'parked'
 interface Live {
   id: string; tenantId: string; dir: 'in' | 'out'; customer: string; line: string; carrier: string; state: LiveState; startedAt: number; answeredAt?: number
-  userId?: string; agentUuid?: string; customerUuid: string; legs: Map<string, string>; over: boolean; recording: boolean; recordFile?: string; voicemailAt?: number
+  userId?: string; agentUuid?: string; customerUuid: string; legs: Map<string, string>; over: boolean; recording: boolean; /** Decided when the call starts and only ever turns off: nothing is recorded and no notice is played. */ record: boolean; recordFile?: string; voicemailAt?: number
   /** A person's mobile that is being rung or is in use, and since when it costs money. */
   mobile?: { userId: string; uuid: string }; mobileAt?: number; onMobile?: boolean
   /** A colleague or an outside number that was brought into this call. */
@@ -47,14 +47,14 @@ export interface ParkedView { id: string; slot: number; customer: string; by: st
 interface Intercom { id: string; tenantId: string; from: string; to: string; names: Record<string, string>; a: string; b: string; startedAt: number; answeredAt?: number }
 export interface WaitingView { id: string; deptId: string; customer: string; since: number; later: boolean }
 type RingMode = 'all' | 'idle' | 'order' | 'turn'
-interface Line { id: string; ring: number; open: boolean; greeting: string; missedTo: string | null; mobile: string | null; mobileMode: 'off' | 'missed' | 'both' }
+interface Line { id: string; record: boolean; ring: number; open: boolean; greeting: string; missedTo: string | null; mobile: string | null; mobileMode: 'off' | 'missed' | 'both' }
 interface Monitor { id: string; tenantId: string; userId: string; uuid: string; agentId: string; callId: string; mode: MonitorMode; ready: boolean }
 export type MonitorMode = 'listen' | 'whisper' | 'join'
 export interface MonitorView { id: string; agentId: string; mode: MonitorMode; ready: boolean }
 /** Keys understood by FreeSWITCH's eavesdrop when it is attached to the agent's leg: 0 silent, 2 only the agent hears, 3 everyone hears. */
 const MODE_KEY: Record<MonitorMode, string> = { listen: '0', whisper: '2', join: '3' }
-interface Desk { id: string; later: boolean; areas: { codes: string[]; deptId: string }[]; ring: number; mode: RingMode; wait: number; waitText: string; members: string[]; lastCall: Map<string, number>; hours: Hours; closedTo: string | null; greeting: string; closedText: string; menuText: string; menu: { key: string; deptId: string | null; skill?: string }[]; open: boolean; skills: Map<string, string[]>; skillWait: number | null }
-export interface CallView { id: string; dir: 'in' | 'out'; customer: string; line: string; state: LiveState | 'ended'; startedAt: number; answeredAt?: number; recording: boolean; status?: string; mine: boolean; onMobile?: boolean; third?: { userId?: string; phone?: string; name: string; state: Third['state'] }; /** A promised call back: the customer is dialled after someone takes it. */ offer?: boolean; /** This person was only brought in by someone else. */ guest?: boolean; by?: string; news?: string; need?: string; /** The person talks on their desk phone, so the microphone buttons of the app do nothing. */ onDesk?: boolean; /** A colleague on the other end, no customer. */ intercom?: boolean; /** Everyone else in a group call. */ room?: MemberView[] }
+interface Desk { id: string; later: boolean; areas: { codes: string[]; deptId: string }[]; ring: number; mode: RingMode; wait: number; waitText: string; members: string[]; lastCall: Map<string, number>; hours: Hours; closedTo: string | null; greeting: string; closedText: string; menuText: string; menu: { key: string; deptId: string | null; skill?: string }[]; record: boolean; open: boolean; skills: Map<string, string[]>; skillWait: number | null }
+export interface CallView { id: string; dir: 'in' | 'out'; customer: string; line: string; state: LiveState | 'ended'; startedAt: number; answeredAt?: number; recording: boolean; /** The company chose not to record this call. */ unrecorded?: true; status?: string; mine: boolean; onMobile?: boolean; third?: { userId?: string; phone?: string; name: string; state: Third['state'] }; /** A promised call back: the customer is dialled after someone takes it. */ offer?: boolean; /** This person was only brought in by someone else. */ guest?: boolean; by?: string; news?: string; need?: string; /** The person talks on their desk phone, so the microphone buttons of the app do nothing. */ onDesk?: boolean; /** A colleague on the other end, no customer. */ intercom?: boolean; /** Everyone else in a group call. */ room?: MemberView[] }
 export class CallError extends Error { refusal: Refusal; constructor(refusal: Refusal) { super(refusal.message); this.refusal = refusal } }
 
 export const sipUser = (userId: string) => 'u' + userId.replace(/-/g, '')
@@ -133,7 +133,7 @@ export class Calls extends EventEmitter {
     const room = c.room?.members.map(m => ({ key: m.key, userId: m.userId, phone: m.phone, name: m.name, state: m.state, muted: m.muted })), guest = c.room?.members.find(m => m.userId === userId)
     if (guest && c.userId !== userId) return { id: c.id, dir: 'in', customer: c.customer, line: c.line, state: status ? 'ended' : guest.state === 'ringing' ? 'ringing' : 'active', startedAt: c.startedAt, answeredAt: guest.answeredAt, recording: c.recording, status, mine: false, guest: true, by: c.userId, room }
     if (c.third?.userId === userId && c.userId !== userId) return { id: c.id, dir: 'in', customer: c.customer, line: c.line, state: status ? 'ended' : c.third.state === 'ringing' ? 'ringing' : 'active', startedAt: c.startedAt, answeredAt: c.third.answeredAt, recording: c.recording, status, mine: false, guest: true, by: c.userId }
-    return { id: c.id, dir: c.offer && c.userId !== userId ? 'in' : c.dir, ...(c.offer ? { offer: true } : {}), customer: c.customer, line: c.line, state: status ? 'ended' : c.state, startedAt: c.startedAt, answeredAt: c.answeredAt, recording: c.recording, status, mine: c.userId === userId, ...(c.onMobile ? { onMobile: true } : {}), ...(c.agentUuid && this.deskLegs.has(c.agentUuid) && c.userId === userId ? { onDesk: true } : {}), ...(c.third ? { third: { userId: c.third.userId, phone: c.third.phone, name: c.third.name, state: c.third.state } } : {}), ...(c.news ? { news: c.news } : {}), ...(c.need ? { need: c.need } : {}), ...(room ? { room } : {}) }
+    return { id: c.id, dir: c.offer && c.userId !== userId ? 'in' : c.dir, ...(c.offer ? { offer: true } : {}), customer: c.customer, line: c.line, state: status ? 'ended' : c.state, startedAt: c.startedAt, answeredAt: c.answeredAt, recording: c.recording, ...(c.record ? {} : { unrecorded: true as const }), status, mine: c.userId === userId, ...(c.onMobile ? { onMobile: true } : {}), ...(c.agentUuid && this.deskLegs.has(c.agentUuid) && c.userId === userId ? { onDesk: true } : {}), ...(c.third ? { third: { userId: c.third.userId, phone: c.third.phone, name: c.third.name, state: c.third.state } } : {}), ...(c.news ? { news: c.news } : {}), ...(c.need ? { need: c.need } : {}), ...(room ? { room } : {}) }
   }
   private people(c: Live) { return [...(c.userId ? [c.userId] : c.legs.keys()), ...(c.third?.userId ? [c.third.userId] : []), ...(c.room?.members.flatMap(m => m.userId ? [m.userId] : []) ?? [])] }
   private tell(c: Live, users = this.people(c), status?: string) { for (const u of users) this.emit('call', u, this.view(c, u, status)) }
@@ -168,14 +168,16 @@ export class Calls extends EventEmitter {
       await ensureContact(q, user.tenantId, to)
       const row = (await q("insert into calls (tenant_id, direction, customer, line, carrier, user_id) values ($1,'out',$2,$3,$4,$5) returning id", [user.tenantId, to, line.e164, line.carrier, user.id]))[0]
       if (reason) await q("insert into audit_log (tenant_id, user_id, action, detail) values ($1,$2,'call_outside_hours',$3)", [user.tenantId, user.id, JSON.stringify({ call: row.id, reason })])
-      return { id: row.id as string, line: line.e164 as string, carrier: line.carrier as string }
+      return { id: row.id as string, line: line.e164 as string, carrier: line.carrier as string, record: await this.officeRecords(q, user.id) }
     })
-    const c: Live = { ...made, tenantId: user.tenantId, dir: 'out', customer: to, state: 'connecting', startedAt: Date.now(), userId: user.id, agentUuid: deskLeg ?? randomUUID(), customerUuid: randomUUID(), legs: new Map(), over: false, recording: false, extraCost: 0 }
+    const c: Live = { ...made, tenantId: user.tenantId, dir: 'out', customer: to, state: 'connecting', startedAt: Date.now(), userId: user.id, agentUuid: deskLeg ?? randomUUID(), customerUuid: randomUUID(), legs: new Map(), over: false, recording: false, record: made.record, extraCost: 0 }
     this.live.set(c.id, c); this.byLeg.set(c.agentUuid!, c.id); this.byLeg.set(c.customerUuid, c.id); if (deskLeg) this.deskLegs.add(deskLeg)
     ;(deskLeg ? this.reachCustomer(c) : this.runOutgoing(c)).catch(e => { console.error('outgoing call:', e.message); return this.end(c, 'failed', 'INTERNAL') })
     this.tell(c)
     return this.view(c, user.id)
   }
+  /** A person's calls follow the recording choice of their office; no office means recorded. */
+  private async officeRecords(q: Query, userId: string) { return (await q('select coalesce(o.record, true) record from users u left join offices o on o.id = u.office_id where u.id = $1', [userId]))[0]?.record !== false }
   /** Same area code first, then the person's own number, then a main number. Other people's numbers are never used. A call always leaves through the carrier that owns the number. */
   private async pickLine(q: Query, userId: string, to: string, from?: string) {
     if (from) return (await q('select e164, carrier from numbers where e164 = $1 and active and (user_id is null or user_id = $2)', [from, userId]))[0]
@@ -222,7 +224,7 @@ export class Calls extends EventEmitter {
       return this.end(c, why === 'USER_BUSY' ? 'busy' : /^(NO_ANSWER|NO_USER_RESPONSE|ORIGINATOR_CANCEL|ALLOTTED_TIMEOUT|PROGRESS_TIMEOUT)$/.test(why) ? 'no-answer' : 'failed', why)
     }
     c.answeredAt = Date.now(); c.state = 'notice'; this.tell(c)
-    await this.say(c, DEFAULT_TEXT.notice)
+    if (c.record) await this.say(c, DEFAULT_TEXT.notice)
     await this.join(c)
   }
 
@@ -237,7 +239,7 @@ export class Calls extends EventEmitter {
     const gate = await this.db.tenant(n.tenant_id, async q => (await q('update blocked_callers set hits = hits + 1, last_at = now() where phone = $1 returning 1', [customer])).length ? 'refuse' : customer === 'anonymous' ? (await q('select hidden_callers h from tenants'))[0].h as string : 'ring')
     if (gate === 'refuse') return void await this.kill(i.uuid, 'CALL_REJECTED')
     const id = await this.db.tenant(n.tenant_id, async q => { await ensureContact(q, n.tenant_id, customer); return (await q("insert into calls (tenant_id, direction, customer, line, carrier, department_id, direct_user_id) values ($1,'in',$2,$3,$4,$5,$6) returning id", [n.tenant_id, customer, line, n.carrier, n.department_id, n.user_id]))[0].id as string })
-    const c: Live = { id, tenantId: n.tenant_id, dir: 'in', customer, line: line!, carrier: n.carrier, state: 'connecting', startedAt: Date.now(), customerUuid: i.uuid, legs: new Map(), over: false, recording: false, extraCost: 0, need: n.skill ?? undefined }
+    const c: Live = { id, tenantId: n.tenant_id, dir: 'in', customer, line: line!, carrier: n.carrier, state: 'connecting', startedAt: Date.now(), customerUuid: i.uuid, legs: new Map(), over: false, recording: false, record: true, extraCost: 0, need: n.skill ?? undefined }
     this.live.set(c.id, c); this.byLeg.set(i.uuid, c.id)
     try {
       if (!(await this.esl.api(`uuid_answer ${i.uuid}`)).startsWith('+OK')) return await this.end(c, 'abandoned', 'GONE')
@@ -248,10 +250,10 @@ export class Calls extends EventEmitter {
   private async desk(tenantId: string, id: string | null): Promise<Desk | null> {
     if (!id) return null
     return this.db.tenant(tenantId, async q => {
-      const d = (await q('select id, ring_seconds, ring_mode, wait_seconds, wait_text, offer_callback, areas, office_id, hours, closed_department_id, greeting, closed_text, menu_text, menu, skill_wait from departments where id = $1', [id]))[0]; if (!d) return null
+      const d = (await q('select id, record, ring_seconds, ring_mode, wait_seconds, wait_text, offer_callback, areas, office_id, hours, closed_department_id, greeting, closed_text, menu_text, menu, skill_wait from departments where id = $1', [id]))[0]; if (!d) return null
       const { tz, holidays } = await clockOf(q, d.office_id)
       const rows = await q(`select m.user_id, u.skills, (select extract(epoch from max(k.ended_at)) * 1000 from calls k where k.user_id = m.user_id and k.started_at > now() - interval '1 day')::float last from department_members m join users u on u.id = m.user_id where m.department_id = $1 and u.active order by m.position, u.name`, [id])
-      return { id: d.id, later: d.offer_callback, areas: d.areas, ring: d.ring_seconds, mode: d.ring_mode, wait: d.wait_seconds, waitText: d.wait_text, members: rows.map(r => r.user_id as string), lastCall: new Map(rows.map(r => [r.user_id as string, (r.last as number) ?? 0])), hours: d.hours, closedTo: d.closed_department_id, greeting: d.greeting, closedText: d.closed_text, menuText: d.menu_text, menu: d.menu, open: isOpen(d.hours, holidays, tz), skills: new Map(rows.map(r => [r.user_id as string, (r.skills as string[]).map(s => s.toLowerCase())])), skillWait: d.skill_wait }
+      return { id: d.id, later: d.offer_callback, areas: d.areas, ring: d.ring_seconds, mode: d.ring_mode, wait: d.wait_seconds, waitText: d.wait_text, members: rows.map(r => r.user_id as string), lastCall: new Map(rows.map(r => [r.user_id as string, (r.last as number) ?? 0])), hours: d.hours, closedTo: d.closed_department_id, greeting: d.greeting, record: d.record, closedText: d.closed_text, menuText: d.menu_text, menu: d.menu, open: isOpen(d.hours, holidays, tz), skills: new Map(rows.map(r => [r.user_id as string, (r.skills as string[]).map(s => s.toLowerCase())])), skillWait: d.skill_wait }
     })
   }
   /** greeting → keypad menu → people → voicemail. At most three departments are visited, so settings cannot send a caller in circles. */
@@ -269,11 +271,12 @@ export class Calls extends EventEmitter {
         if (!next?.open) return this.voicemail(c, d.closedText || DEFAULT_TEXT.closed)
         d = next; continue // somebody else is open: no need to tell the caller about it
       }
+      if (!transferred) c.record &&= d.record // a department that does not record also does not tell the caller it does
       // Keys count from the first word of the greeting, but never cut it short: it carries the recording notice.
       const menu = !menuDone && d.menu.length > 0 && !!d.menuText, ears = menu || (!greeted && exts.size) ? this.ears(c.customerUuid, menu ? d.menu.map(m => m.key) : [], [...exts.keys()]) : undefined
       let dialed: Dialed | undefined
       try {
-        if (!greeted) { greeted = true; await this.say(c, d.greeting || DEFAULT_TEXT.greeting); if (c.over) return }
+        if (!greeted) { greeted = true; await this.say(c, d.greeting || (c.record ? DEFAULT_TEXT.greeting : DEFAULT_TEXT.greetingPlain)); if (c.over) return }
         if (ears) dialed = await ears.answer(menu ? await this.cfg.speak(d.menuText) : undefined); if (c.over) return
       } finally { ears?.close() }
       if (dialed?.ext) {
@@ -356,7 +359,7 @@ export class Calls extends EventEmitter {
         return (await q('select 1 from callbacks b join contacts k on k.id = b.contact_id where k.phone = $1 and b.done_at is null', [customer])).length > 0
       }); if (made === false) return; if (made === null) { await new Promise(r => setTimeout(r, 5000)); continue }
       const pick = this.choose(d, free.filter(u => this.online(u) && !this.busy(u)), v.c.need); if (!pick.length) continue
-      const c: Live = { id: randomUUID(), tenantId, dir: 'out', customer, line: v.c.line, carrier: v.c.carrier, state: 'ringing', startedAt: Date.now(), customerUuid: randomUUID(), legs: new Map(), over: false, recording: false, extraCost: 0, offer: true, need: v.c.need }
+      const c: Live = { id: randomUUID(), tenantId, dir: 'out', customer, line: v.c.line, carrier: v.c.carrier, state: 'ringing', startedAt: Date.now(), customerUuid: randomUUID(), legs: new Map(), over: false, recording: false, record: v.c.record, extraCost: 0, offer: true, need: v.c.need }
       v.ringing = true; for (const u of pick) tried.set(u, now + d.ring * 1000 + 60_000); this.live.set(c.id, c); const won = this.ringAll(c, pick, d.ring); this.emit('queue', tenantId)
       if (!await won) { c.over = true; this.live.delete(c.id); v.ringing = false; continue }
       this.queue = this.queue.filter(w => w !== v); this.emit('queue', tenantId); this.byLeg.set(c.customerUuid, c.id)
@@ -451,15 +454,15 @@ export class Calls extends EventEmitter {
   // ---------- a person's own number
   private async line(tenantId: string, userId: string): Promise<Line | null> {
     return this.db.tenant(tenantId, async q => {
-      const u = (await q('select id, office_id, line_ring_seconds, line_hours, line_greeting, line_missed_to, mobile, mobile_mode from users where id = $1 and active', [userId]))[0]; if (!u) return null
+      const u = (await q('select id, (select coalesce(o.record, true) from offices o where o.id = office_id) record, office_id, line_ring_seconds, line_hours, line_greeting, line_missed_to, mobile, mobile_mode from users where id = $1 and active', [userId]))[0]; if (!u) return null
       const { tz, holidays } = await clockOf(q, u.office_id)
-      return { id: u.id, ring: u.line_ring_seconds, open: isOpen(u.line_hours, u.line_hours ? holidays : [], tz), greeting: u.line_greeting, missedTo: u.line_missed_to, mobile: u.mobile, mobileMode: u.mobile ? u.mobile_mode : 'off' }
+      return { id: u.id, record: u.record !== false, ring: u.line_ring_seconds, open: isOpen(u.line_hours, u.line_hours ? holidays : [], tz), greeting: u.line_greeting, missedTo: u.line_missed_to, mobile: u.mobile, mobileMode: u.mobile ? u.mobile_mode : 'off' }
     })
   }
   /** greeting → browser and mobile → department or the person's own voicemail. */
   private async personal(c: Live, userId: string, transferred = false, /** A colleague sent this caller, so closed hours do not matter. */ anyHour = transferred): Promise<void> {
     const p = await this.line(c.tenantId, userId)
-    if (!transferred) { await this.say(c, DEFAULT_TEXT.greeting); if (c.over) return }
+    if (!transferred) { c.record = p?.record ?? true; await this.say(c, c.record ? DEFAULT_TEXT.greeting : DEFAULT_TEXT.greetingPlain); if (c.over) return }
     if (p && (p.open || anyHour)) {
       const browser = () => this.ringAll(c, [userId], p.ring), mobile = () => this.ringMobile(c, p)
       const got = p.mobileMode === 'both' ? await firstTrue([browser(), mobile()]) : await browser() || (p.mobileMode === 'missed' && !c.over && await mobile())
@@ -521,9 +524,11 @@ export class Calls extends EventEmitter {
     // Without this, restarting the service would close the socket and throw a live caller back into the fallback dialplan.
     if (c.dir === 'in') await this.quiet(`uuid_setvar ${c.customerUuid} socket_resume false`)
     await this.quiet(`uuid_break ${c.agentUuid} all`)
-    await this.quiet(`uuid_setvar ${c.customerUuid} RECORD_STEREO true`)
     const file = `${this.cfg.recordingsDir}/${c.tenantId}/${c.id}.wav`
-    if ((await this.quiet(`uuid_record ${c.customerUuid} start ${file} ${this.cfg.maxCallSeconds}`)).startsWith('+OK')) { c.recordFile = file; c.recording = true }
+    if (c.record) {
+      await this.quiet(`uuid_setvar ${c.customerUuid} RECORD_STEREO true`)
+      if ((await this.quiet(`uuid_record ${c.customerUuid} start ${file} ${this.cfg.maxCallSeconds}`)).startsWith('+OK')) { c.recordFile = file; c.recording = true }
+    }
     await this.quiet(`sched_hangup +${this.cfg.maxCallSeconds} ${c.customerUuid} ALLOTTED_TIMEOUT`)
     const ok = await this.bridge(c.customerUuid, c.agentUuid!)
     if (c.over) return
@@ -628,7 +633,7 @@ export class Calls extends EventEmitter {
     if (to.userId && (!this.online(to.userId) || this.busy(to.userId))) throw new CallError({ code: 'target', message: `${target.name} cannot take a call right now.` })
     const old = await this.release(userId, callId)
     const id = await this.db.tenant(old.tenantId, async q => (await q("insert into calls (tenant_id, direction, customer, line, carrier, department_id, transferred_from, direct_user_id) values ($1,'in',$2,$3,$4,$5,$6,$7) returning id", [old.tenantId, old.customer, old.line, old.carrier, to.deptId ?? null, old.id, to.userId ?? null]))[0].id as string)
-    const c: Live = { id, tenantId: old.tenantId, dir: 'in', customer: old.customer, line: old.line, carrier: old.carrier, state: 'connecting', startedAt: Date.now(), customerUuid: old.customerUuid, legs: new Map(), over: false, recording: false, extraCost: 0 }
+    const c: Live = { id, tenantId: old.tenantId, dir: 'in', customer: old.customer, line: old.line, carrier: old.carrier, state: 'connecting', startedAt: Date.now(), customerUuid: old.customerUuid, legs: new Map(), over: false, recording: false, record: old.record, extraCost: 0 }
     this.live.set(c.id, c); this.byLeg.set(c.customerUuid, c.id) // from here a hangup by the customer belongs to the new part
     const left = old.over // the customer hung up while we were writing to the database
     void this.log(old, 'transferred', { to: target.id, name: target.name })
@@ -733,7 +738,7 @@ export class Calls extends EventEmitter {
       if (c.over || !room.members.includes(m)) return void await this.kill(m.uuid)
       if (!r.startsWith('+OK')) { this.unleg(uuid); room.members = room.members.filter(x => x !== m); c.news = `${m.name} did not answer.`; this.tell(c); c.news = undefined; return }
       m.answeredAt = Date.now()
-      if (m.phone) { await this.say(c, DEFAULT_TEXT.notice, m.uuid); if (c.over || !room.members.includes(m)) return; await this.quiet(`uuid_transfer ${m.uuid} conference:${room.name}@sy inline`) } // everyone on a recorded call has to know
+      if (m.phone && c.record) { await this.say(c, DEFAULT_TEXT.notice, m.uuid); if (c.over || !room.members.includes(m)) return; await this.quiet(`uuid_transfer ${m.uuid} conference:${room.name}@sy inline`) } // everyone on a recorded call has to know
       m.state = 'in'; this.tell(c)
     })().catch(e => { console.error('group call:', e.message); this.leaveRoom(c, m) })
   }
@@ -759,7 +764,7 @@ export class Calls extends EventEmitter {
     if (c.over || c.third !== k) return void await this.kill(k.uuid)
     if (!r.startsWith('+OK')) return this.backToCustomer(c, k, `${k.name} did not answer.`)
     k.answeredAt = Date.now()
-    if (k.phone) { await this.say(c, DEFAULT_TEXT.notice, k.uuid); if (c.over || c.third !== k) return } // everyone on a recorded call has to know
+    if (k.phone && c.record) { await this.say(c, DEFAULT_TEXT.notice, k.uuid); if (c.over || c.third !== k) return } // everyone on a recorded call has to know
     await this.quiet(`uuid_break ${c.agentUuid} all`); await this.afterBridge(k.uuid, true)
     if (!await this.bridge(c.agentUuid!, k.uuid)) return this.backToCustomer(c, k, `${k.name} could not be connected.`)
     if (c.over || c.third !== k) return; k.state = 'talking'; this.tell(c)
@@ -792,7 +797,7 @@ export class Calls extends EventEmitter {
   async consultHandOver(userId: string, callId: string) {
     const { c: old, k } = this.talking(userId, callId); if (!k.userId) throw new CallError({ code: 'target', message: 'A call can be handed over only to a colleague.' })
     const id = await this.db.tenant(old.tenantId, async q => (await q("insert into calls (tenant_id, direction, customer, line, carrier, transferred_from, direct_user_id) values ($1,'in',$2,$3,$4,$5,$6) returning id", [old.tenantId, old.customer, old.line, old.carrier, old.id, k.userId]))[0].id as string)
-    const c: Live = { id, tenantId: old.tenantId, dir: 'in', customer: old.customer, line: old.line, carrier: old.carrier, state: 'connecting', startedAt: Date.now(), userId: k.userId, agentUuid: k.uuid, customerUuid: old.customerUuid, legs: new Map(), over: false, recording: false, extraCost: 0 }
+    const c: Live = { id, tenantId: old.tenantId, dir: 'in', customer: old.customer, line: old.line, carrier: old.carrier, state: 'connecting', startedAt: Date.now(), userId: k.userId, agentUuid: k.uuid, customerUuid: old.customerUuid, legs: new Map(), over: false, recording: false, record: old.record, extraCost: 0 }
     const lost = old.over || old.third !== k
     if (!lost) { old.third = undefined; await k.stopMusic(); if (old.recordFile) await this.quiet(`uuid_record ${old.customerUuid} stop ${old.recordFile}`) }
     // The customer left before the colleague got them: marked so nobody is mailed about a missed call.
@@ -812,7 +817,7 @@ export class Calls extends EventEmitter {
     const { tenantId } = this.mine(userId, callId); if (this.parked.filter(p => p.c.tenantId === tenantId).length >= 20) throw new CallError({ code: 'state', message: 'Too many calls are parked already.' })
     const old = await this.release(userId, callId, 3600)
     const row = await this.db.tenant(old.tenantId, async q => (await q("insert into calls (tenant_id, direction, customer, line, carrier, department_id, transferred_from) select tenant_id, 'in', customer, line, carrier, department_id, id from calls where id = $1 returning id, department_id", [old.id]))[0])
-    const c: Live = { id: row.id, tenantId: old.tenantId, dir: 'in', customer: old.customer, line: old.line, carrier: old.carrier, state: 'parked', startedAt: Date.now(), customerUuid: old.customerUuid, legs: new Map(), over: false, recording: false, extraCost: 0, need: old.need }
+    const c: Live = { id: row.id, tenantId: old.tenantId, dir: 'in', customer: old.customer, line: old.line, carrier: old.carrier, state: 'parked', startedAt: Date.now(), customerUuid: old.customerUuid, legs: new Map(), over: false, recording: false, record: old.record, extraCost: 0, need: old.need }
     this.live.set(c.id, c); this.byLeg.set(c.customerUuid, c.id); const left = old.over
     await this.end(old, 'answered', 'PARKED', true, 'parked'); if (left || c.over) { if (!c.over) await this.end(c, 'abandoned', 'GONE'); throw new CallError({ code: 'gone', message: 'The customer has already hung up.' }) }
     const used = new Set(this.parked.filter(p => p.c.tenantId === c.tenantId).map(p => p.slot)); let slot = 1; while (used.has(slot)) slot++
@@ -907,7 +912,7 @@ export class Calls extends EventEmitter {
     let saved = false
     try {
       await this.db.tenant(c.tenantId, async q => {
-        await q('update calls set ended_at = now(), status = $2, hangup_cause = $3, answered_at = coalesce(answered_at, $4), cost_estimate = $5 where id = $1', [c.id, status, why.slice(0, 60), c.answeredAt ? new Date(c.answeredAt) : null, cost(secs, c.dir) + (c.mobileAt ? cost((Date.now() - c.mobileAt) / 1000, 'out') : 0) + c.extraCost])
+        await q('update calls set ended_at = now(), status = $2, hangup_cause = $3, answered_at = coalesce(answered_at, $4), cost_estimate = $5, record = $6 where id = $1', [c.id, status, why.slice(0, 60), c.answeredAt ? new Date(c.answeredAt) : null, cost(secs, c.dir) + (c.mobileAt ? cost((Date.now() - c.mobileAt) / 1000, 'out') : 0) + c.extraCost, c.record])
         if (keep) await q('insert into recordings (call_id, tenant_id, kind, path) values ($1,$2,$3,$4) on conflict do nothing', [c.id, c.tenantId, status === 'voicemail' ? 'voicemail' : 'call', `${c.tenantId}/${c.id}.wav`])
         await trackCallback(q, { tenantId: c.tenantId, dir: c.dir, customer: c.customer, status, callId: c.id, userId: c.userId })
       }); saved = true

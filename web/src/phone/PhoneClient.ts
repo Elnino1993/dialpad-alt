@@ -21,7 +21,7 @@ export interface LiveCall {
   intercom?: boolean
   /** Everyone else in a group call, besides the customer and the owner of the call. */
   room?: { key: string; userId?: string; phone?: string; name: string; state: 'ringing' | 'in'; muted: boolean }[]
-  id: string; number: string; name: string; contactId?: string; dir: 'in' | 'out'; line: string; deptId?: string; state: CallState; startedAt: number; connectedAt?: number; endedAt?: number; muted: boolean; recording: boolean; digits: string; endedBy?: string; phase?: string }
+  id: string; number: string; name: string; contactId?: string; dir: 'in' | 'out'; line: string; deptId?: string; state: CallState; startedAt: number; connectedAt?: number; endedAt?: number; muted: boolean; recording: boolean; /** The company does not record this call. */ unrecorded?: boolean; digits: string; endedBy?: string; phase?: string }
 export interface DialRequest { number: string; name: string; contactId?: string; line: string; deptId?: string; overrideReason?: string }
 export interface TransferTarget { name: string; userId?: string; deptId?: string; phone?: string }
 export interface PhoneClient {

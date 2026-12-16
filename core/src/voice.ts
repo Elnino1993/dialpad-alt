@@ -10,6 +10,7 @@ export type Speak = (text: string) => Promise<string>
 export const DEFAULT_TEXT = {
   notice: 'This call may be recorded and transcribed.',
   greeting: 'Thank you for calling. This call may be recorded and transcribed. Please hold while we connect you.',
+  greetingPlain: 'Thank you for calling. Please hold while we connect you.',
   voicemail: 'Nobody is available right now. Please leave a message after the tone.',
   closed: 'Thank you for calling. We are closed right now. Please leave a message after the tone, and we will call you back.',
   wait: 'All of our people are helping other customers. Please stay on the line, or press 1 to leave a message.',
