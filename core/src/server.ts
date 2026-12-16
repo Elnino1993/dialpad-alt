@@ -205,7 +205,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   e911Routes(app, db, reload); termsRoutes(app, db, reload); publicDocumentRoutes(app, db)
   portingRoutes(app, db, { vault: cfg.vault, mail, origin: cfg.origin, recordingsDir: cfg.recordingsDir, reload })
   if (cfg.capture) captureRoutes(app, db, cfg.capture)
-  leavingRoutes(app, db, { origin: cfg.origin, recordingsDir: cfg.recordingsDir, pay: cfg.pay ?? null, mail, reload, paused: stopCompany })
+  leavingRoutes(app, db, { origin: cfg.origin, recordingsDir: cfg.recordingsDir, pay: cfg.pay ?? null, mail, reload, paused: stopCompany, hangUp: t => calls.endCompany(t) })
   planRoutes(app, db, cfg.pay ?? null, mail); billingRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail, reload }); signupRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail })
   // Its own scope: the signature is checked over the exact bytes Stripe sent, so JSON stays unparsed here.
   app.register(async scope => { scope.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, raw, done) => done(null, raw)); webhookRoutes(scope, db, cfg.pay ?? null, mail, cfg.origin, cfg.operatorMail) })

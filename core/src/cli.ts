@@ -88,10 +88,10 @@ async function reports() {
   const db = connect(process.env.ADMIN_DATABASE_URL ?? die('ADMIN_DATABASE_URL is not set')), domain = process.env.DOMAIN || 'localhost', mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${domain}>`)
   try { console.log(JSON.stringify({ sent: await sendReports(db, mail, 'https://' + domain) })) } finally { await db.close() }
 }
-/** The daily deletion job, once: companies closed more than 60 days ago go, rows and files (RECORDINGS_DIR, VOICES_DIR), and data archives older than 7 days. Running it twice deletes nothing more. */
+/** The daily deletion job, once, with the service's settings (/etc/switchyard/env: RECORDINGS_DIR, VOICES_DIR, STRIPE_*): companies closed more than 60 days ago go, rows and files, and data archives older than 7 days. Running it twice deletes nothing more. */
 async function purge() {
-  const db = connect(process.env.ADMIN_DATABASE_URL ?? die('ADMIN_DATABASE_URL is not set')), recordingsDir = process.env.RECORDINGS_DIR ?? die('RECORDINGS_DIR is not set')
-  try { console.log(JSON.stringify(await purgeClosed(db, { recordingsDir, voicesDir: process.env.VOICES_DIR || undefined }))) } finally { await db.close() }
+  const need = (k: string) => process.env[k] || die(`${k} is not set`), recordingsDir = need('RECORDINGS_DIR'), voicesDir = need('VOICES_DIR'), db = connect(need('ADMIN_DATABASE_URL'))
+  try { console.log(JSON.stringify(await purgeClosed(db, { recordingsDir, voicesDir, pay: paymentsFromEnv() }))) } finally { await db.close() }
 }
 const commands: Record<string, (a: string[]) => Promise<void>> = { migrate, 'add-company': addCompany, 'add-user': addUser, 'add-number': addNumber, limits, 'own-numbers': ownNumbers, 'reset-second-step': resetSecondStep, 'ai-limit': aiLimit, operator, 'billing-clock': clock, 'send-reports': reports, 'purge-closed': purge }
 try { const run = commands[cmd] ?? die('Commands: ' + Object.keys(commands).join(', ')); await c.connect(); await run(args) }

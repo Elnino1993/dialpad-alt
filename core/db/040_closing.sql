@@ -12,12 +12,16 @@ create policy tenant on data_exports using (tenant_id = nullif(current_setting('
 grant select, insert on data_exports to switchyard_app;
 grant update (status, file, size, token_hash, expires_at) on data_exports to switchyard_app;
 
--- A link from the mail, before anyone signs in. Works while it is fresh and the company's data still exists.
+-- A link from the mail, before anyone signs in. Works while it is fresh, the company's data still exists, and the person who asked is still its active owner.
 create function export_find(p_hash text) returns table (id uuid, tenant_id uuid, file text) language sql security definer set search_path = public, pg_temp as
-  $$ select e.id, e.tenant_id, e.file from data_exports e where e.token_hash = p_hash and e.status = 'ready' and e.expires_at > now() $$;
--- Archives whose 7 days are over, so the daily job removes the files.
-create function exports_expired(p_now timestamptz) returns table (id uuid, tenant_id uuid, file text) language sql security definer set search_path = public, pg_temp as
-  $$ select e.id, e.tenant_id, e.file from data_exports e where e.status = 'ready' and e.expires_at <= p_now $$;
+  $$ select e.id, e.tenant_id, e.file from data_exports e join users u on u.id = e.requested_by and u.tenant_id = e.tenant_id and u.owner and u.active
+     where e.token_hash = p_hash and e.status = 'ready' and e.expires_at > now() $$;
+-- The daily job works by the database clock only. Archives whose 7 days are over, so their files go.
+create function exports_expired() returns table (id uuid, tenant_id uuid, file text) language sql security definer set search_path = public, pg_temp as
+  $$ select e.id, e.tenant_id, e.file from data_exports e where e.status = 'ready' and e.expires_at <= now() $$;
+-- Archives that were never finished within an hour: the job marks them failed and removes what was written.
+create function exports_stuck() returns table (id uuid, tenant_id uuid) language sql security definer set search_path = public, pg_temp as
+  $$ select e.id, e.tenant_id from data_exports e where e.status = 'working' and e.created_at < now() - interval '1 hour' $$;
 
 -- 'missing', 'name' (the typed name is not the company's), 'own' (the operator's own company), 'staff' (staff of the service work there), 'closed' (already), 'ok'.
 create function desk_close(p_by uuid, p_tenant uuid, p_name text) returns text language plpgsql security definer set search_path = public, pg_temp as $$ declare t tenants; begin
@@ -67,17 +71,31 @@ create function login_lookup(p_email text) returns table (user_id uuid, password
   $$ select u.id, u.password_hash, coalesce(t.confirmed, false), n.suspended_at is not null, n.suspended_at is not null and n.billing_suspended, u.role = 'admin', n.closed_at is not null
      from users u join tenants n on n.id = u.tenant_id left join user_totp t on t.user_id = u.id where lower(u.email) = lower(p_email) and u.active $$;
 
--- Companies whose deletion date has passed.
-create function purge_due(p_now timestamptz) returns setof uuid language sql security definer set search_path = public, pg_temp as
-  $$ select id from tenants where closed_at is not null and delete_after <= p_now order by delete_after $$;
+-- Texts a company has callers hear, spoken by the server and kept as files named after the text.
+create function tenant_texts() returns table (tenant_id uuid, text text) language sql security definer set search_path = public, pg_temp as $$
+  select d.tenant_id, x from departments d cross join unnest(array[d.greeting, d.closed_text, d.menu_text, d.wait_text]) x where x <> ''
+  union select u.tenant_id, u.line_greeting from users u where coalesce(u.line_greeting, '') <> ''
+  union select t.id, x from tenants t cross join unnest(array[t.drop_text, t.survey_text]) x where x <> '' $$;
+-- Of these texts, the ones some company still has callers hear, so their files stay.
+create function texts_in_use(p_texts text[]) returns setof text language sql security definer set search_path = public, pg_temp as
+  $$ select distinct k.text from tenant_texts() k where k.text = any(p_texts) $$;
+-- Closed companies whose subscription Stripe has not cancelled yet: the daily job tries again.
+create function closed_subscriptions() returns table (id uuid, subscription text) language sql security definer set search_path = public, pg_temp as
+  $$ select t.id, t.stripe_subscription from tenants t where t.closed_at is not null and t.stripe_subscription is not null and t.billing_state <> 'cancelled' $$;
+
+-- Companies whose deletion date has passed, by the database clock.
+create function purge_due() returns setof uuid language sql security definer set search_path = public, pg_temp as
+  $$ select id from tenants where closed_at is not null and delete_after <= now() order by delete_after $$;
 -- Deletes one company with every row that carries its id, in one transaction, and leaves one journal entry that names it. Nothing when it was reopened or is not due.
+-- Refuses while staff of the service work there or Stripe may still charge it; the job journals that and tries again the next day.
 -- Tables are found by their tenant_id column, so a table added later is included; a table that other rows still point to waits for them and is tried again.
-create function purge_company(p_tenant uuid, p_now timestamptz) returns table (name text, sounds uuid[]) language plpgsql security definer set search_path = public, pg_temp as $$
-declare t tenants; s uuid[]; tabs text[]; waiting text[]; tb text; begin
+create function purge_company(p_tenant uuid) returns table (name text, sounds uuid[], texts text[]) language plpgsql security definer set search_path = public, pg_temp as $$
+declare t tenants; s uuid[]; x text[]; tabs text[]; waiting text[]; tb text; begin
   select * into t from tenants where tenants.id = p_tenant for update;
-  if not found or t.closed_at is null or t.delete_after > p_now then return; end if;
-  if exists (select from users where users.tenant_id = p_tenant and operator_role is not null) then raise exception 'staff of the service work in company %', p_tenant; end if;
-  s := array(select x.id from sounds x where x.tenant_id = p_tenant);
+  if not found or t.closed_at is null or t.delete_after > now() then return; end if;
+  if exists (select from users where users.tenant_id = p_tenant and operator_role is not null and active) then raise exception 'staff of the service work in this company'; end if;
+  if t.stripe_subscription is not null and t.billing_state <> 'cancelled' then raise exception 'its Stripe subscription % is not cancelled yet', t.stripe_subscription; end if;
+  s := array(select k.id from sounds k where k.tenant_id = p_tenant); x := array(select k.text from tenant_texts() k where k.tenant_id = p_tenant);
   -- Captures are kept by number, not by company; one started by a person of this company, back when they were staff, would keep that person.
   delete from sip_captures where started_by in (select users.id from users where users.tenant_id = p_tenant);
   select array_agg(c.relname::text order by c.relname) into tabs from pg_class c join pg_namespace n on n.oid = c.relnamespace and n.nspname = 'public'
@@ -89,21 +107,26 @@ declare t tenants; s uuid[]; tabs text[]; waiting text[]; tb text; begin
       exception when foreign_key_violation then waiting := waiting || tb; end;
     end loop;
     exit when cardinality(waiting) = 0;
-    if cardinality(waiting) = cardinality(tabs) then raise exception 'company % cannot be deleted: rows of % are still pointed to', p_tenant, waiting; end if;
+    if cardinality(waiting) = cardinality(tabs) then raise exception 'rows of % are still pointed to', waiting; end if;
     tabs := waiting;
   end loop;
   delete from tenants where tenants.id = p_tenant;
-  insert into audit_log (tenant_id, action, detail) values (null, 'company_deleted', jsonb_build_object('by', 'deletion', 'id', p_tenant, 'company', t.name, 'closedAt', t.closed_at, 'sounds', s));
-  return query select t.name, s; end $$;
+  insert into audit_log (tenant_id, action, detail) values (null, 'company_deleted', jsonb_build_object('by', 'deletion', 'id', p_tenant, 'company', t.name, 'closedAt', t.closed_at, 'sounds', s, 'texts', x));
+  return query select t.name, s, x; end $$;
 -- Companies deleted in the last 7 days, so their folders are cleared again in case a file could not be removed the first time.
-create function purge_recent(p_now timestamptz) returns table (id uuid, sounds uuid[]) language sql security definer set search_path = public, pg_temp as
-  $$ select (a.detail->>'id')::uuid, array(select jsonb_array_elements_text(coalesce(a.detail->'sounds', '[]'))::uuid) from audit_log a where a.tenant_id is null and a.action = 'company_deleted' and a.at > p_now - interval '7 days' $$;
+create function purge_recent() returns table (id uuid, sounds uuid[], texts text[], last boolean) language sql security definer set search_path = public, pg_temp as
+  $$ select (a.detail->>'id')::uuid, array(select jsonb_array_elements_text(coalesce(a.detail->'sounds', '[]'))::uuid), array(select jsonb_array_elements_text(coalesce(a.detail->'texts', '[]'))), a.at <= now() - interval '6 days'
+     from audit_log a where a.tenant_id is null and a.action = 'company_deleted' and a.at > now() - interval '7 days' and not exists (select from tenants t where t.id::text = a.detail->>'id') $$;
+-- What the job could not do, for the operator: a deletion refused or stuck, files given up. Only these entries, never for a company of its own.
+create function purge_journal(p_tenant uuid, p_action text, p_detail jsonb) returns void language plpgsql security definer set search_path = public, pg_temp as $$ begin
+  if p_action not in ('company_purge_refused', 'company_files_left') then raise exception 'not a deletion entry'; end if;
+  insert into audit_log (tenant_id, action, detail) values (null, p_action, p_detail || jsonb_build_object('by', 'deletion', 'id', p_tenant, 'company', coalesce((select t.name from tenants t where t.id = p_tenant), p_detail->>'company'))); end $$;
 
 -- The journal names a deleted company from its entry, and shows the deletion job as such.
 create or replace function desk_journal(p_by uuid) returns table (at timestamptz, company text, action text, detail jsonb, operator text) language plpgsql security definer set search_path = public, pg_temp as $$ begin perform desk_check(p_by); return query
-  select a.at, coalesce(t.name, a.detail->>'company', 'No company'), a.action, a.detail - 'operator' - 'by' - 'sounds', coalesce(u.email, case when a.action = 'signed_up' then 'self sign-up' when a.detail->>'by' = 'stripe' then 'Stripe' when a.detail->>'by' = 'clock' then 'Billing clock' when a.detail->>'by' = 'deletion' then 'Deletion job' when a.detail->>'operator' = 'cli' then 'Server command' else 'removed' end)
+  select a.at, coalesce(t.name, a.detail->>'company', 'No company'), a.action, a.detail - 'operator' - 'by' - 'sounds' - 'texts', coalesce(u.email, case when a.action = 'signed_up' then 'self sign-up' when a.detail->>'by' = 'stripe' then 'Stripe' when a.detail->>'by' = 'clock' then 'Billing clock' when a.detail->>'by' = 'deletion' then 'Deletion job' when a.detail->>'operator' = 'cli' then 'Server command' else 'removed' end)
   from audit_log a left join tenants t on t.id = a.tenant_id left join users u on u.id::text = a.detail->>'operator'
   where a.detail->>'by' in ('service operator', 'stripe', 'clock', 'deletion') or a.action = 'signed_up' order by a.id desc limit 500; end $$;
 
-revoke all on function export_find, exports_expired, desk_close, desk_reopen, desk_closed, billing_closed, desk_close_billing, login_lookup, purge_due, purge_company, purge_recent from public;
-grant execute on function export_find, exports_expired, desk_close, desk_reopen, desk_closed, billing_closed, desk_close_billing, login_lookup, purge_due, purge_company, purge_recent to switchyard_app;
+revoke all on function export_find, exports_expired, exports_stuck, desk_close, desk_reopen, desk_closed, billing_closed, desk_close_billing, login_lookup, tenant_texts, texts_in_use, closed_subscriptions, purge_due, purge_company, purge_recent, purge_journal from public;
+grant execute on function export_find, exports_expired, exports_stuck, desk_close, desk_reopen, desk_closed, billing_closed, desk_close_billing, login_lookup, texts_in_use, closed_subscriptions, purge_due, purge_company, purge_recent, purge_journal to switchyard_app;

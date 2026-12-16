@@ -39,6 +39,7 @@ import { Capture, markOf, since, sipMessages, type ClosedLeg } from '../src/capt
 import { grade as soundGrade, parseLeg, QUALITY, verdict } from '../src/quality.ts'
 import { measure, Warning, type Sample } from '../../web/src/stand/linkStats.ts'
 import { purgeClosed } from '../src/leaving.ts'
+import { DEFAULT_TEXT, speechFile } from '../src/voice.ts'
 import { crc32, inflateRawSync } from 'node:zlib'
 
 const CUSTOMER = '+13055550123', LINE = '+19545550140', why = { overrideReason: 'test' }
@@ -2049,10 +2050,16 @@ test('leaving: the owner alone gets contacts, calls, tasks and notes as CSV in a
   assert.deepEqual(log.map(x => x.action).slice(-3), ['data_export_requested', 'data_export_downloaded', 'recording_opened']); assert.equal(log.at(-1)!.detail.call, c)
   // Other companies see nothing of it.
   assert.deepEqual(await t.db.tenant(other.id, q => q('select id from data_exports')), [])
+  // A link is for the owner who asked: it stops when they are no longer the owner.
+  await t.admin('update users set owner = false where id = $1', [co.users[0]]); assert.equal((await app.inject({ url: link })).statusCode, 404); assert.equal((await app.inject({ url: rec })).statusCode, 404); await t.admin('update users set owner = true where id = $1', [co.users[0]]); assert.equal((await app.inject({ url: link })).statusCode, 200)
+  if (process.platform !== 'win32') { const f = (await t.admin("select file from data_exports where tenant_id = $1 and status = 'ready'", [co.id]))[0].file; assert.equal((await stat(path.join(dir, f))).mode & 0o777, 0o600); assert.equal((await stat(path.dirname(path.join(dir, f)))).mode & 0o777, 0o700) }
+  // An archive never finished within an hour is marked failed by the daily job and what was written goes.
+  const stuck = (await t.admin("insert into data_exports (tenant_id, requested_by, created_at) values ($1,$2, now() - interval '61 minutes') returning id", [co.id, co.users[0]]))[0].id, part = path.join(dir, 'exports', co.id, stuck + '.zip'); await writeFile(part, 'half')
+  assert.equal((await ann.get('/api/admin/export')).json().exports.find((x: any) => x.id === stuck).status, 'failed', 'the page follows the one-hour rule')
   // After 7 days the links stop and the daily job removes the file.
   const file = (await t.admin("select file from data_exports where tenant_id = $1 and status = 'ready'", [co.id]))[0].file; await t.admin("update data_exports set expires_at = now() - interval '1 second' where tenant_id = $1", [co.id])
   assert.equal((await app.inject({ url: link })).statusCode, 404); assert.equal((await app.inject({ url: rec })).statusCode, 404); assert.equal((await ann.get('/api/admin/export')).json().exports[0].status, 'expired')
-  assert.ok(await stat(path.join(dir, file))); assert.ok((await purgeClosed(t.db, { recordingsDir: dir })).expired >= 1); await assert.rejects(stat(path.join(dir, file))); assert.equal((await t.admin('select status from data_exports where file is null and tenant_id = $1', [co.id])).length, 1)
+  assert.ok(await stat(path.join(dir, file))); assert.ok((await purgeClosed(t.db, { recordingsDir: dir })).expired >= 1); await assert.rejects(stat(path.join(dir, file))); await assert.rejects(stat(part)); assert.equal((await t.admin('select status from data_exports where id = $1', [stuck]))[0].status, 'failed'); assert.equal((await t.admin("select 1 from data_exports where status = 'expired' and file is null and tenant_id = $1", [co.id])).length, 1)
   assert.ok(await stat(path.join(dir, co.id, `${c}.wav`)), 'recordings stay')
   for (const tb of ['transcripts', 'recordings']) await t.admin(`delete from ${tb} where call_id = $1`, [c]); await t.admin('delete from calls where id = $1', [c]); await t.admin('delete from contacts where id = $1', [k]); await t.admin('update users set owner = false'); await role('ann', 'agent'); await app.close(); await rm(dir, { recursive: true })
 })
@@ -2062,14 +2069,17 @@ test('closing: only an owner of the service closes or reopens, with the exact na
   await t.admin("update users set role = 'admin', owner = true where id = $1", [h.users[0]]); await t.admin("update tenants set stripe_customer = 'cus_h', stripe_subscription = 'sub_h', billing_state = 'active' where id = $1", [h.id])
   await t.admin("insert into contacts (tenant_id, name, phone) values ($1, 'Lee', '+13055550412')", [h.id])
   const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com'), eve = await client(app, 'eve@example.com'), cora = await client(app, 'cora@example.com'); await staff({ ann: 'owner', bob: 'support', eve: 'billing' })
-  const rows = async () => (await t.admin("select (select count(*) from users where tenant_id = $1) people, (select count(*) from numbers where tenant_id = $1) numbers, (select count(*) from contacts where tenant_id = $1) contacts, (select count(*) from departments where tenant_id = $1) depts", [h.id]))[0], before = await rows()
+  const rows = async () => (await t.admin("select (select count(*) from users where tenant_id = $1) people, (select count(*) from numbers where tenant_id = $1) numbers, (select count(*) from contacts where tenant_id = $1) contacts, (select count(*) from departments where tenant_id = $1) depts", [h.id]))[0]
   const tenant = async () => (await t.admin('select * from tenants where id = $1', [h.id]))[0]
   for (const who of [bob, eve]) assert.equal((await who.post(url + '/close', { name: 'Harbor Movers' })).statusCode, 403, 'support and billing may not close')
   for (const name of ['harbor movers', 'Harbor', 'Harbor  Movers']) assert.equal((await ann.post(url + '/close', { name })).statusCode, 400, name)
   assert.equal((await tenant()).closed_at, null); assert.equal((await ann.post(`/api/owner/companies/${co.id}/close`, { name: 'A' })).statusCode, 409, 'not your own company')
-  // Stripe is down: the company is closed anyway; closing again cancels.
+  // A call in progress ends with the closing.
+  const talking = await calls.dial({ id: h.users[0], tenantId: h.id }, CUSTOMER, why); await esl.answer('browser'); await esl.answer('gateway'); await until(() => seen.at(-1)?.[1].state === 'active'); const before = await rows()
+  // Stripe is down: the company is closed anyway, and the owner is told; closing again cancels.
   pay.failing.add('cancelNow'); const first = await ann.post(url + '/close', { name: ' Harbor Movers ' }); assert.equal(first.statusCode, 502); assert.ok((await tenant()).closed_at); assert.equal((await tenant()).stripe_subscription, 'sub_h')
-  assert.equal((await cora.get('/api/me')).statusCode, 401, 'signed out at once')
+  assert.equal((await cora.get('/api/me')).statusCode, 401, 'signed out at once'); assert.equal((await row(talking.id)).hangup_cause, 'COMPANY_CLOSED'); await until(() => !esl.up.size, 'both legs hung up')
+  await until(() => mail.sent.some(x => x.to === 'cora@example.com' && /closed/.test(x.subject)), 'owner told even though Stripe failed')
   const again = await ann.post(url + '/close', { name: 'Harbor Movers' }); assert.equal(again.statusCode, 200, again.body); assert.deepEqual(pay.of('cancelNow'), [['sub_h', 'switchyard:closed'], ['sub_h', 'switchyard:closed']])
   let n = await tenant(); assert.equal(n.billing_state, 'none'); assert.equal(n.stripe_subscription, null); assert.ok(n.suspended_at); assert.ok(Math.abs(n.delete_after - n.closed_at - 60 * DAY) < 1000); assert.equal(n.closed_by, co.users[0])
   assert.equal((await ann.post(url + '/close', { name: 'Harbor Movers' })).statusCode, 409, 'already closed'); assert.equal(pay.of('cancelNow').length, 2)
@@ -2080,19 +2090,22 @@ test('closing: only an owner of the service closes or reopens, with the exact na
   const listed = (await bob.get('/api/owner/companies')).json().find((x: any) => x.id === h.id); assert.ok(listed.closedAt && listed.deleteAfter)
   assert.ok((await ann.get('/api/owner/journal')).json().some((x: any) => x.action === 'company_closed' && x.company === 'Harbor Movers' && x.operator === 'ann@example.com'))
   assert.ok((await t.admin("select 1 from audit_log where tenant_id = $1 and action = 'company_closed'", [h.id])).length, 'in the company audit log too')
-  await until(() => mail.sent.some(x => x.to === 'cora@example.com' && /closed/.test(x.subject)), 'owner told')
+  assert.equal(mail.sent.filter(x => x.to === 'cora@example.com' && /closed/.test(x.subject)).length, 1, 'told once')
   // Day 59: nothing is deleted, and reopening brings everything back except the subscription.
   await t.admin("update tenants set closed_at = closed_at - interval '59 days', delete_after = delete_after - interval '59 days' where id = $1", [h.id])
-  assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir })).deleted, [])
+  assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir })).deleted, []); assert.deepEqual(await t.db.system('select * from purge_company($1)', [h.id]), [], 'the app role cannot bring the date forward')
   assert.equal((await bob.post(url + '/reopen', { name: 'Harbor Movers' })).statusCode, 403); assert.equal((await ann.post(url + '/reopen', { name: 'Harbor' })).statusCode, 400)
   assert.equal((await ann.post(url + '/reopen', { name: 'Harbor Movers' })).statusCode, 200); assert.equal((await ann.post(url + '/reopen', { name: 'Harbor Movers' })).statusCode, 409, 'not closed')
   n = await tenant(); assert.deepEqual([n.closed_at, n.delete_after, n.suspended_at, n.stripe_subscription], [null, null, null, null]); assert.deepEqual(await rows(), before)
   assert.equal((await (await client(app, 'cora@example.com')).get('/api/me')).statusCode, 200, 'signs in again'); assert.equal((await t.db.system('select * from number_lookup($1)', ['+12125550177'])).length, 1, 'its number answers again')
   assert.ok((await ann.get('/api/owner/journal')).json().some((x: any) => x.action === 'company_reopened' && x.company === 'Harbor Movers'))
-  assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir }, new Date(Date.now() + 90 * DAY))).deleted, [], 'a reopened company is never deleted')
-  // After its date it cannot be reopened; the job takes it (and the test company with it).
-  assert.equal((await ann.post(url + '/close', { name: 'Harbor Movers' })).statusCode, 200); await t.admin("update tenants set delete_after = now() - interval '1 minute' where id = $1", [h.id])
-  assert.equal((await ann.post(url + '/reopen', { name: 'Harbor Movers' })).statusCode, 409); assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir })).deleted, ['Harbor Movers'])
+  assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir, pay })).deleted, [], 'a reopened company is never deleted'); assert.equal(pay.of('cancelNow').length, 2, 'nor charged or cancelled again')
+  // Closed again with a new card, and Stripe is down: after its date it cannot be reopened, and the job deletes nothing while Stripe may still charge. Once Stripe cancels, it goes (the test company with it).
+  await t.admin("update tenants set stripe_subscription = 'sub_h2', billing_state = 'active' where id = $1", [h.id]); pay.failing.add('cancelNow'); assert.equal((await ann.post(url + '/close', { name: 'Harbor Movers' })).statusCode, 502)
+  await t.admin("update tenants set delete_after = now() - interval '1 minute' where id = $1", [h.id]); assert.equal((await ann.post(url + '/reopen', { name: 'Harbor Movers' })).statusCode, 409)
+  pay.failing.add('cancelNow'); assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir, pay })).deleted, []); assert.ok(await tenant(), 'kept while the subscription stands')
+  assert.ok((await ann.get('/api/owner/journal')).json().some((x: any) => x.action === 'company_purge_refused' && x.company === 'Harbor Movers' && x.operator === 'Deletion job' && /sub_h2/.test(x.detail.reason)))
+  assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir, pay })).deleted, ['Harbor Movers']); assert.deepEqual(pay.of('cancelNow').slice(-3), [['sub_h2', 'switchyard:closed'], ['sub_h2', 'switchyard:closed'], ['sub_h2', 'switchyard:closed']])
   await unstaff(); await app.close(); await rm(dir, { recursive: true })
 })
 
@@ -2120,6 +2133,11 @@ test('deletion: on day 61 a closed company goes with every row that carries its 
   const put = async (rel: string) => { await mkdir(path.dirname(path.join(dir, rel)), { recursive: true }); await writeFile(path.join(dir, rel), 'x') }, exists = (f: string) => stat(f).then(() => true, () => false)
   const theirs = [`${g.id}/${c}.wav`, `porting/${g.id}/bill.pdf`, `exports/${g.id}/x.zip`].map(f => path.join(dir, f)), ours = [`${co.id}/keep.wav`, `porting/${co.id}/keep.pdf`, `exports/${other.id}/keep.zip`].map(f => path.join(dir, f))
   for (const f of [...theirs, ...ours]) await put(path.relative(dir, f)); for (const s of [sound, keepSound]) await writeFile(path.join(voices, `sound-${s}.wav`), 'x')
+  // Spoken texts: its own goes; one another company also uses, and the defaults, stay.
+  await t.admin("update departments set greeting = 'Welcome to Gone Movers.', closed_text = 'We are closed for the day.', wait_text = $2 where tenant_id = $1", [g.id, DEFAULT_TEXT.wait]); await t.admin("update departments set closed_text = 'We are closed for the day.' where tenant_id = $1", [other.id])
+  for (const x of ['Welcome to Gone Movers.', 'We are closed for the day.', DEFAULT_TEXT.wait]) await writeFile(speechFile(voices, x), 'x')
+  // Someone who was staff once and is no longer active does not hold the deletion up.
+  await t.admin("update users set operator_role = 'support', active = false where id = $1", [dale])
   const closed = await ann.post(url + '/close', { name: 'Gone Movers' }); assert.equal(closed.statusCode, 200, closed.body)
   const tables = (await t.admin("select c.table_name from information_schema.columns c join information_schema.tables x using (table_schema, table_name) where c.table_schema = 'public' and c.column_name = 'tenant_id' and x.table_type = 'BASE TABLE' order by 1")).map(r => r.table_name as string)
   const rowsOf = async (id: string) => Object.fromEntries(await Promise.all(tables.map(async tb => [tb, (await t.admin(`select count(*)::int n from ${tb} where tenant_id = $1`, [id]))[0].n as number])))
@@ -2133,11 +2151,12 @@ test('deletion: on day 61 a closed company goes with every row that carries its 
   for (const [tb, col] of [['user_totp', 'user_id'], ['sessions', 'user_id'], ['sip_captures', 'started_by']]) assert.equal((await t.admin(`select count(*)::int n from ${tb} where ${col} = any($1)`, [g.users]))[0].n, 0, tb)
   for (const f of theirs) assert.equal(await exists(f), false, f); for (const f of ours) assert.equal(await exists(f), true, f)
   assert.equal(await exists(path.join(voices, `sound-${sound}.wav`)), false); assert.equal(await exists(path.join(voices, `sound-${keepSound}.wav`)), true)
+  assert.equal(await exists(speechFile(voices, 'Welcome to Gone Movers.')), false); assert.equal(await exists(speechFile(voices, 'We are closed for the day.')), true, 'another company uses it'); assert.equal(await exists(speechFile(voices, DEFAULT_TEXT.wait)), true)
   assert.deepEqual(await rowsOf(co.id), keepA); assert.deepEqual(await rowsOf(other.id), keepB)
   const j = (await ann.get('/api/owner/journal')).json().filter((x: any) => x.action === 'company_deleted' && x.detail.id === g.id); assert.equal(j.length, 1); assert.equal(j[0].company, 'Gone Movers'); assert.equal(j[0].operator, 'Deletion job'); assert.equal(j[0].detail.id, g.id); assert.equal(j[0].detail.sounds, undefined)
   assert.equal((await app.inject({ method: 'POST', url: '/api/login', payload: { email: 'dora@example.com', password: 'correct horse battery' }, headers: { origin: ORIGIN } })).statusCode, 401)
   // Once: running again deletes nothing and writes nothing.
   assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir, voicesDir: voices })).deleted, []); assert.equal((await t.admin("select count(*)::int n from audit_log where action = 'company_deleted' and detail->>'id' = $1", [g.id]))[0].n, 1)
   for (const f of ours) assert.equal(await exists(f), true, f)
-  await t.admin('delete from sounds where id = $1', [keepSound]); await t.admin("delete from documents where version = 90"); await unstaff(); await app.close(); await rm(dir, { recursive: true }); await rm(voices, { recursive: true })
+  await t.admin('delete from sounds where id = $1', [keepSound]); await t.admin("update departments set closed_text = '' where tenant_id = $1", [other.id]); await t.admin("delete from documents where version = 90"); await unstaff(); await app.close(); await rm(dir, { recursive: true }); await rm(voices, { recursive: true })
 })

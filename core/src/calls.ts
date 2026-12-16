@@ -918,6 +918,12 @@ export class Calls extends EventEmitter {
     if (saved) this.emit('ended', c.tenantId, c.id, status, c.voicemailAt ? Math.round((Date.now() - c.voicemailAt) / 1000) : 0)
   }
   liveCount() { return this.live.size + this.intercoms.size }
+  /** A closed company: every call it has ends now, ringing, queued and parked ones too. */
+  async endCompany(tenantId: string) {
+    for (const c of [...this.live.values()]) if (c.tenantId === tenantId) await this.end(c, c.state === 'active' ? 'answered' : 'cancelled', 'COMPANY_CLOSED')
+    for (const i of [...this.intercoms.values()]) if (i.tenantId === tenantId) this.endIntercom(i)
+    this.queue = this.queue.filter(w => w.c.tenantId !== tenantId); this.emit('queue', tenantId) // promised call-backs are not made
+  }
   /** For the watcher. Never throws: a broken database is part of the answer. */
   async status(): Promise<Status> {
     const s: Status = { database: false, telephony: this.esl.ready, liveCalls: this.live.size, failedCalls: 0, recentCalls: 0, spending: [] }

@@ -1,5 +1,5 @@
 import { createReadStream } from 'node:fs'
-import { mkdir, rm, stat, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, rm, stat, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 import { crc32, deflateRawSync } from 'node:zlib'
 import type { FastifyInstance } from 'fastify'
@@ -10,6 +10,7 @@ import type { Db, Query, Row } from './db.ts'
 import type { Mailer } from './mail.ts'
 import { PRODUCT, sendLater } from './notices.ts'
 import { operatorIs } from './owner.ts'
+import { DEFAULT_TEXT, speechFile } from './voice.ts'
 
 const DAY = 86400_000, LINK_DAYS = 7
 const uuid = { type: 'string', format: 'uuid' }, idParams = { type: 'object', properties: { id: uuid } }, tokenParams = { type: 'object', properties: { token: { type: 'string', pattern: '^[A-Za-z0-9_-]{20,100}$' }, id: uuid } }
@@ -57,7 +58,7 @@ export async function exportFiles(q: Query, recordingLink: (callId: string) => s
   ]
 }
 
-export interface LeavingConfig { origin: string; recordingsDir: string; pay: Payments | null; mail: Mailer; /** Signs everyone of the company out and drops their phones. */ paused(tenantId: string): void; reload(tenantId: string): void }
+export interface LeavingConfig { origin: string; recordingsDir: string; pay: Payments | null; mail: Mailer; /** Signs everyone of the company out and drops their phones. */ paused(tenantId: string): void; /** Ends the company's calls in progress. */ hangUp(tenantId: string): Promise<void>; reload(tenantId: string): void }
 /** The company owner takes the data; an owner of the service closes or reopens a company. Nothing here deletes company data: the daily job does, 60 days after closing. */
 export function leavingRoutes(app: FastifyInstance, db: Db, cfg: LeavingConfig) {
   const me = (r: { user?: Person }) => r.user!, root = path.resolve(cfg.recordingsDir)
@@ -69,7 +70,7 @@ export function leavingRoutes(app: FastifyInstance, db: Db, cfg: LeavingConfig) 
     try {
       const t = token(), link = `${cfg.origin}/api/exports/${t}`, rel = `exports/${u.tenantId}/${id}.zip`, file = path.join(root, rel)
       const { files, to } = await db.tenant(u.tenantId, async q => ({ files: await exportFiles(q, call => `${link}/recordings/${call}`), to: (await q('select u.email, u.name, (select name from tenants) company from users u where u.id = $1', [u.id]))[0] }))
-      const data = zip(files); await mkdir(path.dirname(file), { recursive: true }); await writeFile(file, data)
+      const data = zip(files); await mkdir(path.dirname(file), { recursive: true, mode: 0o700 }); await writeFile(file, data, { flag: 'wx', mode: 0o600 })
       const until = new Date(Date.now() + LINK_DAYS * DAY)
       await db.tenant(u.tenantId, q => q("update data_exports set status = 'ready', file = $2, size = $3, token_hash = $4, expires_at = $5 where id = $1", [id, rel, data.length, sha256(t), until]))
       if (to) await cfg.mail.send(to.email, `Your ${PRODUCT} data is ready`, `Hi ${to.name},\n\nThe data of ${to.company} is ready: contacts, calls, tasks and notes as CSV files in one .zip archive, and a list of recordings with a link to each.\n\nDownload it here:\n${link}\n\nThe link and the recording links work until ${day(until)}. Anyone with the link can download the data, so do not forward this mail.`)
@@ -80,7 +81,7 @@ export function leavingRoutes(app: FastifyInstance, db: Db, cfg: LeavingConfig) 
     part.addHook('preHandler', async (req, reply) => { if (req.user?.role !== 'admin') return reply.code(403).send({ code: 'role', message: 'Only the owner of the company can download its data.' }) })
     part.get('/api/admin/export', async req => {
       const u = me(req), list = await db.tenant(u.tenantId, q => q("select id, status, created_at at, expires_at until, size::float size from data_exports order by created_at desc limit 5"))
-      return { mayExport: await isOwner(u), exports: list.map(x => ({ ...x, status: x.status === 'ready' && Date.parse(x.until) <= Date.now() ? 'expired' : x.status })) }
+      return { mayExport: await isOwner(u), exports: list.map(x => ({ ...x, status: x.status === 'ready' && Date.parse(x.until) <= Date.now() ? 'expired' : x.status === 'working' && Date.parse(x.at) < Date.now() - 3600_000 ? 'failed' : x.status })) }
     })
     part.post('/api/admin/export', async req => {
       const u = me(req); if (!await isOwner(u)) throw no('Only the owner of the company can download its data.', 403)
@@ -120,13 +121,14 @@ export function leavingRoutes(app: FastifyInstance, db: Db, cfg: LeavingConfig) 
     const o = (await db.system('select desk_close($1,$2,$3) o', [by, id, req.body.name]))[0].o as string
     // Closed before, but Stripe did not cancel then: this is the second try.
     if (o !== 'ok' && !(o === 'closed' && b.live)) throw no(...CLOSE[o])
-    cfg.paused(id)
+    cfg.paused(id); await cfg.hangUp(id)
+    const until = new Date((await db.system('select delete_after from desk_closed($1) where id = $2', [by, id]))[0].delete_after)
+    // Told once, at the closing itself, whatever Stripe answers; the subscription is cancelled now or by the daily job.
+    if (o === 'ok') tell(b.owner_email, `Your ${PRODUCT} company is closed`, `${b.name} is closed. Nobody can sign in, and calls no longer go through. ${b.live ? 'The subscription is cancelled and nothing more is charged.\n\n' : ''}All data of the company, recordings included, will be deleted on ${day(until)}. Until then it can be reopened: contact your phone service provider.`)
     if (b.live) {
-      try { await cfg.pay!.cancelNow(b.subscription!, CLOSED) } catch (e) { console.error('closing, Stripe:', (e as Error).message); return reply.code(502).send({ code: 'stripe', message: 'The company is closed and its calls have stopped, but Stripe did not cancel the subscription. Close it again in a minute to try once more.' }) }
+      try { await cfg.pay!.cancelNow(b.subscription!, CLOSED) } catch (e) { console.error('closing, Stripe:', (e as Error).message); return reply.code(502).send({ code: 'stripe', message: 'The company is closed and its calls have stopped, but Stripe did not cancel the subscription. Close it again to try once more; otherwise the daily job tries, and the company is not deleted until Stripe has cancelled.' }) }
     }
     await db.system('select desk_close_billing($1,$2)', [by, id])
-    const until = new Date((await db.system('select delete_after from desk_closed($1) where id = $2', [by, id]))[0].delete_after)
-    tell(b.owner_email, `Your ${PRODUCT} company is closed`, `${b.name} is closed. Nobody can sign in, and calls no longer go through. ${b.live ? 'The subscription is cancelled and nothing more is charged.\n\n' : ''}All data of the company, recordings included, will be deleted on ${day(until)}. Until then it can be reopened: contact your phone service provider.`)
     return { ok: true, deleteAfter: until }
   })
   app.post<{ Params: { id: string }; Body: { name: string } }>('/api/owner/companies/:id/reopen', { ...owners, schema: { params: idParams, body: nameBody } }, async req => {
@@ -137,28 +139,44 @@ export function leavingRoutes(app: FastifyInstance, db: Db, cfg: LeavingConfig) 
   })
 }
 
-/** Removes what a company kept on disk: recordings, uploaded bills, data archives and the sounds made from its recordings. Removing what is not there is no error. */
-async function removeFiles(recordingsDir: string, voicesDir: string | undefined, tenantId: string, sounds: string[]) {
-  const root = path.resolve(recordingsDir)
-  for (const rel of [tenantId, `porting/${tenantId}`, `exports/${tenantId}`]) { const f = inside(root, rel); if (f) await rm(f, { recursive: true, force: true }) }
-  if (voicesDir) for (const s of sounds) await rm(path.join(voicesDir, `sound-${s}.wav`), { force: true })
+/** Removes what a company kept on disk: recordings, uploaded bills, data archives, the sounds made from its recordings and the speech of its texts no other company uses. Removing what is not there is no error; whatever is still there afterwards is an error. */
+async function removeFiles(db: Db, o: PurgeConfig, tenantId: string, sounds: string[], texts: string[]) {
+  const root = path.resolve(o.recordingsDir), files: string[] = [], defaults = new Set<string>(Object.values(DEFAULT_TEXT))
+  for (const rel of [tenantId, `porting/${tenantId}`, `exports/${tenantId}`]) { const f = inside(root, rel); if (f) files.push(f) }
+  const spoken = texts.filter(x => !x.trim().startsWith('sound:') && !defaults.has(x)), used = new Set(spoken.length ? (await db.system('select * from texts_in_use($1) x', [spoken])).map(r => r.x as string) : [])
+  if (o.voicesDir) files.push(...sounds.map(s => path.join(o.voicesDir!, `sound-${s}.wav`)), ...spoken.filter(x => !used.has(x)).map(x => speechFile(o.voicesDir!, x)))
+  const left: string[] = []
+  for (const f of files) { await rm(f, { recursive: true, force: true }).catch(() => {}); if (await stat(f).then(() => true, () => false)) left.push(f) }
+  if (left.length) throw Object.assign(new Error(`${left.length} files could not be removed`), { left })
 }
 
-/** Once a day: deletes companies closed more than 60 days ago, rows first (one transaction each) and then files, and removes data archives whose 7 days are over. Running it again changes nothing. */
-export async function purgeClosed(db: Db, o: { recordingsDir: string; voicesDir?: string }, now = new Date()): Promise<{ deleted: string[]; expired: number }> {
-  const deleted: string[] = []; let expired = 0
-  for (const x of await db.system('select * from exports_expired($1)', [now])) {
-    const f = x.file && inside(o.recordingsDir, x.file)
-    try { if (f) await unlink(f).catch(e => { if (e.code !== 'ENOENT') throw e }); await db.tenant(x.tenant_id, q => q("update data_exports set status = 'expired', file = null where id = $1", [x.id])); expired++ } catch (e) { console.error('data export not removed:', x.id, (e as Error).message) }
+export interface PurgeConfig { recordingsDir: string; /** Where spoken texts and sounds are kept (VOICES_DIR). */ voicesDir?: string; /** To cancel a subscription Stripe did not cancel at closing. */ pay?: Payments | null }
+/** Once a day, by the database clock: cancels what Stripe still bills for closed companies, deletes companies closed more than 60 days ago (rows in one transaction each, then files),
+ * and removes data archives whose 7 days are over or that were never finished. Running it again changes nothing. What it cannot do goes to the operator journal. */
+export async function purgeClosed(db: Db, o: PurgeConfig): Promise<{ deleted: string[]; expired: number }> {
+  const deleted: string[] = [], root = path.resolve(o.recordingsDir), note = (id: string, action: string, detail: object) => db.system('select purge_journal($1,$2,$3)', [id, action, JSON.stringify(detail)]).catch(e => console.error('deletion journal:', e.message)); let expired = 0
+  for (const x of await db.system('select * from exports_expired()')) {
+    const f = x.file && inside(root, x.file)
+    try { if (f) await rm(f, { force: true }); await db.tenant(x.tenant_id, q => q("update data_exports set status = 'expired', file = null where id = $1", [x.id])); expired++ } catch (e) { console.error('data export not removed:', x.id, (e as Error).message) }
   }
-  for (const { purge_due: id } of await db.system('select purge_due($1)', [now])) {
-    try {
-      const r = (await db.system('select * from purge_company($1,$2)', [id, now]))[0]; if (!r) continue
-      deleted.push(r.name); console.log('company deleted 60 days after closing:', r.name, id)
-      await removeFiles(o.recordingsDir, o.voicesDir, id, r.sounds ?? [])
-    } catch (e) { console.error('company not deleted:', id, (e as Error).message) }
+  for (const x of await db.system('select * from exports_stuck()')) {
+    try { const f = inside(root, `exports/${x.tenant_id}/${x.id}.zip`); if (f) await rm(f, { force: true }); await db.tenant(x.tenant_id, q => q("update data_exports set status = 'failed' where id = $1 and status = 'working'", [x.id])) } catch (e) { console.error('data export not cleared:', x.id, (e as Error).message) }
   }
-  // Again for a week: a file that could not be removed yesterday goes today.
-  for (const r of await db.system('select * from purge_recent($1)', [now])) await removeFiles(o.recordingsDir, o.voicesDir, r.id, r.sounds ?? []).catch(e => console.error('files of a deleted company:', r.id, e.message))
+  for (const x of await db.system('select * from closed_subscriptions()')) {
+    if (!o.pay) { console.error('closed company still has a subscription, and Stripe is not set up here:', x.id); continue }
+    try { await o.pay.cancelNow(x.subscription, CLOSED); await db.system('select billing_closed($1)', [x.id]) } catch (e) { console.error('closed company, Stripe:', x.id, (e as Error).message) }
+  }
+  for (const { purge_due: id } of await db.system('select purge_due()')) {
+    let r: Row | undefined
+    try { r = (await db.system('select * from purge_company($1)', [id]))[0] } catch (e) { console.error('company not deleted:', id, (e as Error).message); await note(id, 'company_purge_refused', { reason: (e as Error).message }); continue }
+    if (!r) continue
+    deleted.push(r.name); console.log('company deleted 60 days after closing:', r.name, id)
+    await removeFiles(db, o, id, r.sounds ?? [], r.texts ?? []).catch(e => console.error('files of a deleted company:', id, e.message))
+  }
+  // Again for a week: a file that could not be removed yesterday goes today. On the last day what is left is reported.
+  for (const r of await db.system('select * from purge_recent()')) await removeFiles(db, o, r.id, r.sounds ?? [], r.texts ?? []).catch(async e => {
+    console.error('files of a deleted company:', r.id, e.message)
+    if (r.last) await note(r.id, 'company_files_left', { files: (e.left as string[] | undefined)?.map(f => path.relative(root, f)) ?? [], reason: e.message })
+  })
   return { deleted, expired }
 }
