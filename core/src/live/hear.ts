@@ -10,8 +10,8 @@ import { clean, hideNumbers } from '../transcribe.ts'
 import { RATE, type LiveAudio, type Phrase, type Who } from './audio.ts'
 
 export interface LiveLine { callId: string; who: Who; at: number; text: string }
-/** busy: the server has no room for this call, or is behind. engine: the speech engine does not answer. */
-export type PauseReason = 'busy' | 'engine'
+/** busy: the server has no room for this call, or is behind. engine: the speech engine does not answer. off: the company switched live text off. */
+export type PauseReason = 'busy' | 'engine' | 'off'
 /** One phrase (a 16 kHz mono WAV) to text. Throws when the engine does not answer properly. */
 export type Engine = (wav: Buffer, vocabulary: string, signal: AbortSignal) => Promise<string>
 
@@ -38,7 +38,13 @@ export function whisperServer(base: string): Engine {
 export const engineUp = (base: string) => fetch(base + '/health', { signal: AbortSignal.timeout(3000) }).then(r => r.ok, () => false)
 
 interface Job { callId: string; p: Phrase; vocabulary: string; queued: number }
-export interface HearOptions { /** Phrases sent to the engine at the same time. */ workers: number; /** A phrase that waited longer is dropped. */ maxWaitMs?: number; /** An answer that takes longer counts as the engine being down. */ timeoutMs?: number }
+export interface HearOptions {
+  /** Phrases sent to the engine at the same time. whisper-server answers one at a time, so this is one per whisper-server process. */ workers: number
+  /** A phrase that waited longer is dropped. */ maxWaitMs?: number
+  /** An answer that comes later than maxWaitMs plus this after the phrase was queued is too late to show, and counts as dropped. */ lateMs?: number
+  /** An answer that takes longer is given up. */ timeoutMs?: number
+  /** Whether the engine answers at all (its /health), to tell a busy engine from a dead one after a timeout. */ up?: () => Promise<boolean>
+}
 const WINDOW = 15 * 60_000
 
 /**
@@ -53,10 +59,10 @@ export class Hearing extends EventEmitter {
   private paused = new Map<string, PauseReason>()
   /** Calls with live text now. What comes back for a call that has ended is thrown away. */
   private known = new Set<string>()
-  private engine: Engine; private workers: number; private maxWait: number; private timeout: number
+  private engine: Engine; private workers: number; private maxWait: number; private late: number; private timeout: number; private up: () => Promise<boolean>
   private tick: NodeJS.Timeout
   constructor(engine: Engine, o: HearOptions) {
-    super(); this.engine = engine; this.workers = o.workers; this.maxWait = o.maxWaitMs ?? 10_000; this.timeout = o.timeoutMs ?? 20_000
+    super(); this.engine = engine; this.workers = o.workers; this.maxWait = o.maxWaitMs ?? 10_000; this.late = o.lateMs ?? 3000; this.timeout = o.timeoutMs ?? 20_000; this.up = o.up ?? (async () => false)
     // Phrases also age while every worker is stuck on a slow answer.
     this.tick = setInterval(() => this.sweep(), Math.min(1000, this.maxWait / 2)); this.tick.unref()
   }
@@ -66,13 +72,15 @@ export class Hearing extends EventEmitter {
   /** The call ended: its waiting phrases go, and so does its state. */
   forget(callId: string) { this.queue = this.queue.filter(j => j.callId !== callId); this.paused.delete(callId); this.known.delete(callId) }
   pausedOf(callId: string) { return this.paused.get(callId) ?? null }
-  status() { const since = Date.now() - WINDOW; this.dropped = this.dropped.filter(t => t > since); this.full = this.full.filter(t => t > since); return { queue: this.queue.length, dropped: this.dropped.length, full: this.full.length } }
+  status() { this.trim(); return { queue: this.queue.length, dropped: this.dropped.length, full: this.full.length } }
+  private trim() { const since = Date.now() - WINDOW; this.dropped = this.dropped.filter(t => t > since); this.full = this.full.filter(t => t > since) }
+  private drop(callId: string) { this.dropped.push(Date.now()); this.pause(callId, 'busy') }
   close() { clearInterval(this.tick); this.queue = [] }
   private pause(callId: string, reason: PauseReason) { if (!this.known.has(callId) || this.paused.get(callId) === reason) return; this.paused.set(callId, reason); this.emit('paused', { callId, reason }) }
   private sweep() {
     const old = Date.now() - this.maxWait
-    for (const j of this.queue.filter(j => j.queued < old)) { this.dropped.push(Date.now()); this.pause(j.callId, 'busy') }
-    this.queue = this.queue.filter(j => j.queued >= old)
+    for (const j of this.queue.filter(j => j.queued < old)) this.drop(j.callId)
+    this.queue = this.queue.filter(j => j.queued >= old); this.trim()
   }
   private next() {
     this.sweep()
@@ -80,8 +88,13 @@ export class Hearing extends EventEmitter {
   }
   private async hear(j: Job) {
     let raw: string
-    try { raw = await this.engine(wav16(j.p.pcm), j.vocabulary, AbortSignal.timeout(this.timeout)) } catch { return this.pause(j.callId, 'engine') }
+    try { raw = await this.engine(wav16(j.p.pcm), j.vocabulary, AbortSignal.timeout(this.timeout)) } catch (e) {
+      // A timeout from an engine that still answers its health check means it is behind, not down.
+      const slow = (e as Error).name === 'TimeoutError' && await this.up().catch(() => false)
+      return slow ? this.drop(j.callId) : this.pause(j.callId, 'engine')
+    }
     if (!this.known.has(j.callId)) return
+    if (Date.now() - j.queued > this.maxWait + this.late) return this.drop(j.callId) // too late to be of use to anyone on the call
     if (this.paused.delete(j.callId)) this.emit('resumed', { callId: j.callId })
     const text = hideNumbers(clean(raw)); if (!/[\p{L}\p{N}]/u.test(text)) return
     this.emit('line', { callId: j.callId, who: j.p.who, at: Math.round(j.p.at * 10) / 10, text } satisfies LiveLine)
@@ -89,7 +102,7 @@ export class Hearing extends EventEmitter {
 }
 
 /** Connects the company switch, the audio, the speech engine and the people on the call. */
-export function wireLive(db: Db, calls: Calls, live: LiveAudio, hearing: Hearing) {
+export function wireLive(db: Db, calls: Calls, live: Pick<LiveAudio, 'liveFor' | 'onPhrase' | 'on'>, hearing: Hearing) {
   const words = new Map<string, string>()
   live.liveFor = async tenantId => { const r = (await db.tenant(tenantId, q => q('select live_text, vocabulary from tenants')))[0]; words.set(tenantId, r?.vocabulary ?? ''); return !!r?.live_text }
   live.onPhrase = (callId, p, tenantId) => hearing.add(callId, p, words.get(tenantId ?? '') ?? '')

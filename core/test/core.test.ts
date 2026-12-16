@@ -10,7 +10,7 @@ import { callPatch } from '../src/crm.ts'
 import { EslClient, Frames, inboundServer, type Headers } from '../src/esl.ts'
 import { cost, destination, isEmergency, isOpen, normalize, refuse, withinHours, type Guard } from '../src/rules.ts'
 import { NOT_FOUND, SipLogins } from '../src/auth.ts'
-import { build, buildDirectory } from '../src/server.ts'
+import { build, buildDirectory, type WebConfig } from '../src/server.ts'
 import { base32, codeAt, matchStep, stepNow, Vault } from '../src/totp.ts'
 import { housekeeping } from '../src/housekeeping.ts'
 import { checks, messages } from '../src/watch.ts'
@@ -185,7 +185,7 @@ async function client(app: ReturnType<typeof build>, email: string) {
   const cookie = String((await post('POST', '/api/login', { email, password: 'correct horse battery' })).headers['set-cookie']).split(';')[0]
   return { cookie, post: (u: string, b?: object) => post('POST', u, b, cookie), patch: (u: string, b: object) => post('PATCH', u, b, cookie), put: (u: string, b: object) => post('PUT', u, b, cookie), del: (u: string) => post('DELETE', u, undefined, cookie), get: async (u: string) => app.inject({ url: u, headers: { cookie } }), state: async () => (await app.inject({ url: '/api/state', headers: { cookie } })).json() }
 }
-const web = () => build(t.db, calls, new SipLogins('phone.test'), { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k') })
+const web = (more: Partial<WebConfig> = {}) => build(t.db, calls, new SipLogins('phone.test'), { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k'), ...more })
 const missedCall = async (from: string) => { online.clear(); const { uuid, done } = await ring(from); await done; esl.drop(uuid); await until(async () => (await lastIn()).ended_at); online = new Set(co.users); calls.setOnline(u => online.has(u)) }
 
 test('callbacks: a missed customer gets one open callback, reached customers close it', async () => {
@@ -2517,7 +2517,7 @@ test('live text: the cutter starts a phrase on speech, ends it after 700 ms of q
   const two: Phrase[] = [], c2 = new Phrases(p => two.push(p)); c2.push('agent', speechPcm([[1, false], [0.5, true]])); assert.equal(two.length, 0); c2.skip(10); assert.equal(two.length, 1); c2.push('agent', speechPcm([[0.5, true], [1, false]]))
   assert.deepEqual(two.map(p => p.who), ['agent', 'agent']); near(two[0].at, 0.8); near(two[1].at, 11.5)
   c2.push('agent', speechPcm([[0.5, true]])); c2.flush(); assert.equal(two.length, 3)
-  assert.deepEqual(liveConfig({}), { on: false, port: 8091, max: 8, workers: 2, enginePort: 8092 }); assert.deepEqual(liveConfig({ LIVE_TEXT: '1', LIVE_PORT: '9000', LIVE_MAX: '2', LIVE_WORKERS: '3', WHISPER_PORT: '9001' }), { on: true, port: 9000, max: 2, workers: 3, enginePort: 9001 }); assert.deepEqual(liveConfig({ LIVE_PORT: '', LIVE_MAX: ' ', LIVE_WORKERS: '' }), { on: false, port: 8091, max: 8, workers: 2, enginePort: 8092 })
+  assert.deepEqual(liveConfig({}), { on: false, port: 8091, max: 8, workers: 1, enginePort: 8092 }); assert.deepEqual(liveConfig({ LIVE_TEXT: '1', LIVE_PORT: '9000', LIVE_MAX: '2', LIVE_WORKERS: '3', WHISPER_PORT: '9001' }), { on: true, port: 9000, max: 2, workers: 3, enginePort: 9001 }); assert.deepEqual(liveConfig({ LIVE_PORT: '', LIVE_MAX: ' ', LIVE_WORKERS: '' }), { on: false, port: 8091, max: 8, workers: 1, enginePort: 8092 })
   for (const [k, v] of [['LIVE_MAX', 'eight'], ['LIVE_MAX', '-1'], ['LIVE_MAX', '1.5'], ['LIVE_PORT', '70000'], ['LIVE_PORT', '0'], ['LIVE_PORT', '80a'], ['LIVE_WORKERS', '0'], ['LIVE_WORKERS', 'two'], ['LIVE_WORKERS', '65'], ['WHISPER_PORT', '0']]) assert.throws(() => liveConfig({ [k]: v }), new RegExp(`${k} must be a whole number`), `${k}=${v}`)
   const { left, right } = split(Buffer.from([1, 0, 2, 0, 3, 0, 4, 0])); assert.deepEqual([[...left], [...right]], [[1, 3], [2, 4]], 'left is the customer, right the agent')
 })
@@ -2593,65 +2593,110 @@ test('live text: after a transfer the new part streams again with a new address,
 // ---------- live text: speech engine and lines
 const phrase = (who: 'customer' | 'agent' = 'customer', at = 1.23): Phrase => ({ who, at, pcm: speechPcm([[0.5, true]]) })
 const events = (h: Hearing) => { const out: { kind: string; data: any }[] = []; for (const kind of ['line', 'paused', 'resumed']) h.on(kind, data => out.push({ kind, data })); return out }
-test('live text: each phrase goes to the speech engine as a 16 kHz WAV with the vocabulary, and comes back cleaned, with card numbers hidden', async () => {
-  const e = await fakeEngine(a => a.fields.prompt ? ' My card is 4111 1111 1111 1111, thanks. [BLANK_AUDIO]' : '[BLANK_AUDIO] (music)'), h = new Hearing(whisperServer(e.url), { workers: 2 }), out = events(h), id = randomUUID()
+const said = () => stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(0)).subarray(44)
+/** The speech engine, the queue and the audio server wired to the calls, closed after the test even when it fails. */
+const liveText = async (ctx: { after: (fn: () => unknown) => void }, o: Partial<{ workers: number; maxWaitMs: number }> = {}, answer?: (a: { fields: Record<string, string> }) => string) => {
+  const e = await fakeEngine(answer), h = new Hearing(whisperServer(e.url), { workers: 2, ...o, up: () => engineUp(e.url) }), live = new LiveAudio({ on: true, port: 0, max: 8 })
+  wireLive(t.db, calls, live, h); await live.listen(); calls.setLiveAudio(live)
+  ctx.after(async () => { h.close(); await live.close(); await e.close() })
+  return { e, h, live }
+}
+/** People who are on the screens of the app, each reading their own event stream. */
+const watchers = async (ctx: { after: (fn: () => unknown) => void }, names: string[], h: Hearing) => {
+  const app = web({ livePaused: id => h.pausedOf(id) }); await app.listen({ port: 0, host: '127.0.0.1' }); const base = `http://127.0.0.1:${(app.server.address() as net.AddressInfo).port}`, s: Record<string, Awaited<ReturnType<typeof eventStream>>> = {}
+  ctx.after(async () => { for (const n in s) s[n].close(); await app.close() })
+  for (const n of names) s[n] = await eventStream(base, (await client(app, n + '@example.com')).cookie)
+  return s
+}
+const liveOf = (s: Awaited<ReturnType<typeof eventStream>>) => s.got.filter(x => x.event.startsWith('live'))
+
+test('live text: each phrase goes to the speech engine as a 16 kHz WAV with the vocabulary, and comes back cleaned, with card numbers hidden', async ctx => {
+  const e = await fakeEngine(a => a.fields.prompt ? ' My card is 4111 1111 1111 1111, thanks. [BLANK_AUDIO]' : '[BLANK_AUDIO] (music)'), h = new Hearing(whisperServer(e.url), { workers: 2 }), out = events(h), id = randomUUID(); ctx.after(async () => { h.close(); await e.close() })
   h.add(id, phrase('customer', 1.234), 'Hoyt Moving, long carry.  '); await until(() => out.length === 1)
   assert.deepEqual(out[0], { kind: 'line', data: { callId: id, who: 'customer', at: 1.2, text: 'My card is [number removed], thanks.' } satisfies LiveLine })
   const a = e.asked[0]; assert.equal(a.fields.prompt, 'Glossary: Hoyt Moving, long carry.'); assert.equal(a.fields.response_format, 'json')
   assert.equal(a.wav.toString('latin1', 0, 4), 'RIFF'); assert.deepEqual([a.wav.readUInt16LE(22), a.wav.readUInt32LE(24), a.wav.readUInt16LE(34), a.wav.length], [1, 16000, 16, 44 + 8000 * 2])
   h.add(id, phrase('agent'), ''); await until(() => e.asked.length === 2); await wait(50); assert.equal(out.length, 1, 'no line from a remark that is not speech'); assert.equal(e.asked[1].fields.prompt, '', 'an empty hint is still sent')
-  assert.deepEqual(h.status(), { queue: 0, dropped: 0, full: 0 }); assert.equal(await engineUp(e.url), true); h.close(); await e.close(); assert.equal(await engineUp(e.url), false)
+  assert.deepEqual(h.status(), { queue: 0, dropped: 0, full: 0 }); assert.equal(await engineUp(e.url), true); await e.close(); assert.equal(await engineUp(e.url), false)
 })
-test('live text: a phrase that waited too long is dropped, the call shows "paused: busy", and the next line resumes it', async () => {
-  const e = await fakeEngine(), h = new Hearing(whisperServer(e.url), { workers: 1, maxWaitMs: 150 }), out = events(h), id = randomUUID(), other = randomUUID(); e.slow = 400
+test('live text: a phrase that waited too long is dropped, the call shows "paused: busy", and the next line resumes it', async ctx => {
+  const e = await fakeEngine(), h = new Hearing(whisperServer(e.url), { workers: 1, maxWaitMs: 150 }), out = events(h), id = randomUUID(), other = randomUUID(); ctx.after(async () => { h.close(); await e.close() }); e.slow = 400
   h.add(id, phrase()); h.add(id, phrase()); h.add(other, phrase()); assert.equal(h.status().queue, 2)
   await until(() => out.filter(x => x.kind === 'paused').length === 2, 'both calls paused'); assert.equal(h.status().queue, 0, 'dropped without waiting for the engine')
   assert.deepEqual(out.filter(x => x.kind === 'paused').map(x => x.data), [{ callId: id, reason: 'busy' }, { callId: other, reason: 'busy' }]); assert.equal(h.status().dropped, 2); assert.equal(h.pausedOf(id), 'busy')
   await until(() => out.some(x => x.kind === 'line')); assert.equal(e.asked.length, 1, 'dropped phrases never reach the engine'); assert.deepEqual(out.filter(x => x.kind !== 'paused').map(x => x.kind), ['resumed', 'line'])
   e.slow = 0; h.add(other, phrase()); await until(() => out.filter(x => x.kind === 'line').length === 2); assert.deepEqual(out.at(-2), { kind: 'resumed', data: { callId: other } }); assert.equal(h.pausedOf(other), null)
   h.noRoom(randomUUID()); assert.equal(h.status().full, 1); assert.equal(out.at(-1)!.data.reason, 'busy')
-  h.close(); await e.close()
 })
-test('live text: when the speech engine is down the call shows "paused", and live text comes back with the engine; an ended call hears nothing more', async () => {
-  const e = await fakeEngine(), h = new Hearing(whisperServer(e.url), { workers: 2, timeoutMs: 300 }), out = events(h), id = randomUUID(); e.down = true
+test('live text: an answer that comes too late is not shown, and a timeout from an engine that still answers its health check means busy, not down', async ctx => {
+  const e = await fakeEngine(), late = new Hearing(whisperServer(e.url), { workers: 1, maxWaitMs: 150, lateMs: 50 }), out = events(late), id = randomUUID(); ctx.after(async () => { late.close(); await e.close() })
+  e.slow = 300; late.add(id, phrase()); await until(() => out.length === 1); await wait(50); assert.deepEqual(out, [{ kind: 'paused', data: { callId: id, reason: 'busy' } }], 'no line'); assert.equal(late.status().dropped, 1)
+  e.slow = 0; late.add(id, phrase()); await until(() => out.length === 3); assert.deepEqual(out.slice(1).map(x => x.kind), ['resumed', 'line'])
+  const slow = new Hearing(whisperServer(e.url), { workers: 1, timeoutMs: 100, up: () => engineUp(e.url) }), o2 = events(slow), id2 = randomUUID(); ctx.after(() => slow.close())
+  e.slow = 300; slow.add(id2, phrase()); await until(() => o2.length === 1); assert.deepEqual(o2[0].data, { callId: id2, reason: 'busy' }); assert.equal(slow.status().dropped, 1)
+  e.down = true; slow.add(id2, phrase()); await until(() => o2.length === 2); assert.deepEqual(o2[1].data, { callId: id2, reason: 'engine' }, 'cut off and no health: down'); e.down = false
+  assert.equal(liveConfig({}).workers, 1, 'one phrase at a time per whisper-server')
+})
+test('live text: when the speech engine is down the call shows "paused", and live text comes back with the engine; an ended call hears nothing more', async ctx => {
+  const e = await fakeEngine(), h = new Hearing(whisperServer(e.url), { workers: 2, timeoutMs: 300 }), out = events(h), id = randomUUID(); ctx.after(async () => { h.close(); await e.close() }); e.down = true
   h.add(id, phrase()); await until(() => out.length === 1); assert.deepEqual(out[0], { kind: 'paused', data: { callId: id, reason: 'engine' } }); assert.equal(await engineUp(e.url), false)
   h.add(id, phrase()); await wait(50); assert.equal(out.length, 1, 'told once')
-  e.down = false; e.slow = 1000; h.add(id, phrase()); await wait(600); assert.equal(out.length, 1, 'a hanging engine counts as down, but it was already paused'); e.slow = 0
+  e.down = false; e.slow = 1000; h.add(id, phrase()); await wait(600); assert.equal(out.length, 1, 'a hanging engine without a health check counts as down, but it was already paused'); e.slow = 0
   h.add(id, phrase()); await until(() => out.length === 3); assert.deepEqual(out.slice(1).map(x => x.kind), ['resumed', 'line']); assert.equal(await engineUp(e.url), true)
   e.slow = 200; h.add(id, phrase()); await until(() => e.asked.length === 3); h.forget(id); await wait(300); assert.equal(out.length, 3, 'the call ended meanwhile')
-  h.close(); await e.close()
 })
-test('live text: the company switch is off by default, only admins change it, and while it is off no stream starts', async () => {
-  const e = await fakeEngine(), h = new Hearing(whisperServer(e.url), { workers: 2 }), live = new LiveAudio({ on: true, port: 0, max: 8 }); wireLive(t.db, calls, live, h); await live.listen(); calls.setLiveAudio(live)
-  const app = web(); await role('ann', 'admin'); const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com'), eve = await client(app, 'eve@example.com')
+test('live text: the company switch is off by default, only admins change it; off means no stream, and switching off ends running streams at once', async ctx => {
+  const { live } = await liveText(ctx), app = web(); ctx.after(async () => { await role('ann', 'agent'); await t.admin('update tenants set live_text = false'); await app.close() })
+  await role('ann', 'admin'); const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com'), eve = await client(app, 'eve@example.com')
   const g = (await ann.get('/api/admin/ai')).json(); assert.equal(g.live, false); assert.equal(typeof g.liveServer, 'boolean')
   const x = await talking(); await wait(50); assert.ok(!esl.sent.some(c => c.startsWith('uuid_audio_stream')), 'off: no stream'); await calls.hangup(co.users[0], x.id); await closeAll()
   assert.equal((await bob.patch('/api/admin/ai', { live: true })).statusCode, 403); assert.equal((await eve.patch('/api/admin/ai', { live: true })).statusCode, 403); assert.equal((await ann.patch('/api/admin/ai', { live: 'yes' } as any)).statusCode, 400)
   assert.equal((await ann.patch('/api/admin/ai', { live: true })).statusCode, 200); assert.equal((await ann.get('/api/admin/ai')).json().live, true); assert.equal((await t.admin('select live_text from tenants where id = $1', [other.id]))[0].live_text, false, 'only this company')
   assert.deepEqual((await t.admin("select detail from audit_log where tenant_id = $1 and action = 'ai_changed' order by at desc limit 1", [co.id]))[0].detail, { live: true })
-  const y = await talking(); await until(() => esl.streams.has(y.cust), 'on: streams'); await calls.hangup(co.users[0], y.id); await closeAll()
-  await ann.patch('/api/admin/ai', { live: false }); const z = await talking(); await wait(50); assert.ok(!esl.streams.has(z.cust)); await calls.hangup(co.users[0], z.id); await closeAll()
-  await role('ann', 'agent'); await app.close(); h.close(); await live.close(); await e.close()
+  const told: [string, string, any][] = []; calls.on('live', (id, ev, d) => told.push([id, ev, d]))
+  const y = await talking(); await until(() => esl.streams.has(y.cust), 'on: streams'); const ws = (await fakeAudioSender(esl.streams.get(y.cust)!.url))!
+  assert.equal((await ann.patch('/api/admin/ai', { live: false })).statusCode, 200); await until(() => esl.sent.includes(`uuid_audio_stream ${y.cust} stop`), 'stopped at once'); await closed(ws)
+  assert.equal(live.count(), 0); assert.equal(calls.current(co.users[0])?.state, 'active', 'the call goes on'); assert.deepEqual(told, [[y.id, 'live-paused', { callId: y.id, reason: 'off' }]])
+  await calls.pauseRecording(co.users[0], y.id, true); await calls.pauseRecording(co.users[0], y.id, false); assert.ok(!esl.streams.has(y.cust), 'does not come back'); await calls.hangup(co.users[0], y.id); await closeAll()
+  const z = await talking(); await wait(50); assert.ok(!esl.streams.has(z.cust)); await calls.hangup(co.users[0], z.id); await closeAll()
 })
-test('live text: lines reach only the call’s agent and the supervisors listening to that call', async () => {
-  const e = await fakeEngine(() => 'Hello there.'), h = new Hearing(whisperServer(e.url), { workers: 2 }), live = new LiveAudio({ on: true, port: 0, max: 8 }); wireLive(t.db, calls, live, h); await live.listen(); calls.setLiveAudio(live)
+const supervisors = async (ctx: { after: (fn: () => unknown) => void }) => {
+  const hash = (await t.admin("select password_hash from users where email = 'ann@example.com'"))[0].password_hash
+  const person = async (name: string) => (await t.admin("insert into users (tenant_id, email, name, password_hash, role) values ($1,$2,$3,$4,'supervisor') on conflict (lower(email)) do update set active = true returning id", [co.id, name + '@example.com', name, hash]))[0].id as string
+  const ids = { sue: await person('sue'), sid: await person('sid') }; ctx.after(() => t.admin('update users set active = false where id = any($1)', [[ids.sue, ids.sid]])); return ids
+}
+const listen = async (boss: string, agent: string) => { await calls.monitor({ id: boss, tenantId: co.id }, agent, 'listen'); await esl.answer(sipUser(boss)); await until(() => calls.monitorOf(boss)?.ready, 'listening') }
+test('live text: lines reach only the call’s agent and the supervisors listening to that call', async ctx => {
+  const { e, h } = await liveText(ctx, {}, () => 'Hello there.'); ctx.after(() => t.admin("update tenants set live_text = false, vocabulary = ''"))
   await t.admin('update tenants set live_text = true, vocabulary = $2 where id = $1', [co.id, 'Hoyt Moving']); await t.admin('update tenants set live_text = true where id = $1', [other.id])
-  const hash = (await t.admin("select password_hash from users where email = 'ann@example.com'"))[0].password_hash, person = async (name: string) => (await t.admin("insert into users (tenant_id, email, name, password_hash, role) values ($1,$2,$3,$4,'supervisor') returning id", [co.id, name + '@example.com', name, hash]))[0].id as string
-  const sue = await person('sue'), sid = await person('sid'), app = web(); await app.listen({ port: 0, host: '127.0.0.1' }); const base = `http://127.0.0.1:${(app.server.address() as net.AddressInfo).port}`
-  const s: Record<string, Awaited<ReturnType<typeof eventStream>>> = {}; for (const n of ['ann', 'bob', 'sue', 'sid', 'eve']) s[n] = await eventStream(base, (await client(app, n + '@example.com')).cookie)
+  const { sue, sid } = await supervisors(ctx), s = await watchers(ctx, ['ann', 'bob', 'sue', 'sid', 'eve'], h)
   const x = await talking(); await until(() => esl.streams.has(x.cust))
   const c2 = await calls.dial({ id: co.users[1], tenantId: co.id }, '+13055550124', why); await esl.answer('browser/' + sipUser(co.users[1])); const cust2 = await esl.answer('gateway'); await until(() => esl.streams.has(cust2))
-  await calls.monitor({ id: sue, tenantId: co.id }, co.users[0], 'listen'); await calls.monitor({ id: sid, tenantId: co.id }, co.users[1], 'listen')
+  await calls.monitor({ id: sue, tenantId: co.id }, co.users[0], 'listen'); assert.deepEqual(calls.audience(x.id), [co.users[0]], 'not before the supervisor’s leg is up')
+  await esl.answer(sipUser(sue)); await until(() => calls.monitorOf(sue)?.ready); await listen(sid, co.users[1]); assert.deepEqual(calls.audience(x.id), [co.users[0], sue])
   const ws = (await fakeAudioSender(esl.streams.get(x.cust)!.url, stereoWav(speechPcm([[0.3, false], [1, true], [1, false]]), speechPcm([[1.5, false], [0.8, true], [1, false]]))))!
   await until(() => s.ann.of('live').length === 2 && s.sue.of('live').length === 2, 'lines for the agent and the listening supervisor')
   assert.deepEqual(s.ann.of('live').map((l: LiveLine) => [l.callId, l.who, l.text]), [[x.id, 'customer', 'Hello there.'], [x.id, 'agent', 'Hello there.']]); assert.deepEqual(s.sue.of('live'), s.ann.of('live'))
   assert.equal(e.asked[0].fields.prompt, 'Glossary: Hoyt Moving.')
-  e.down = true; ws.send(stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(0)).subarray(44)); await until(() => s.ann.of('live-paused').length === 1 && s.sue.of('live-paused').length === 1)
-  assert.deepEqual(s.ann.of('live-paused'), [{ callId: x.id, reason: 'engine' }]); e.down = false; ws.send(stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(0)).subarray(44)); await until(() => s.ann.of('live-resumed').length === 1 && s.sue.of('live').length === 3)
-  await wait(100); for (const n of ['bob', 'sid', 'eve']) assert.deepEqual(s[n].got.filter(x => x.event.startsWith('live')), [], n + ' sees nothing of this call')
-  calls.stopMonitor(sue); ws.send(stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(0)).subarray(44)); await until(() => s.ann.of('live').length === 4); await wait(100); assert.equal(s.sue.of('live').length, 3, 'not after she stops listening')
+  e.down = true; ws.send(said()); await until(() => s.ann.of('live-paused').length === 1 && s.sue.of('live-paused').length === 1)
+  assert.deepEqual(s.ann.of('live-paused'), [{ callId: x.id, reason: 'engine' }])
+  // A supervisor who starts listening while it is paused is told at once.
+  calls.stopMonitor(sue); await listen(sue, co.users[0]); await until(() => s.sue.of('live-paused').length === 2); assert.deepEqual(s.sue.of('live-paused')[1], { callId: x.id, reason: 'engine' })
+  e.down = false; ws.send(said()); await until(() => s.ann.of('live-resumed').length === 1 && s.sue.of('live').length === 3)
+  await wait(100); for (const n of ['bob', 'sid', 'eve']) assert.deepEqual(liveOf(s[n]), [], n + ' sees nothing of this call')
+  calls.stopMonitor(sue); ws.send(said()); await until(() => s.ann.of('live').length === 4); await wait(100); assert.equal(s.sue.of('live').length, 3, 'not after she stops listening')
   calls.stopMonitor(sid); await calls.hangup(co.users[0], x.id); await calls.hangup(co.users[1], c2.id); await closeAll()
-  for (const n in s) s[n].close(); await t.admin("update users set active = false where id = any($1)", [[sue, sid]]); await t.admin('update tenants set live_text = false, vocabulary = $1', ['']); await app.close(); h.close(); await live.close(); await e.close()
+})
+test('live text: after a transfer the new agent gets the lines and the old one none; a phrase still waiting when the call ends is never heard', async ctx => {
+  const { e, h } = await liveText(ctx, { workers: 1 }, () => 'Hello there.'); ctx.after(() => t.admin('update tenants set live_text = false')); await t.admin('update tenants set live_text = true where id = $1', [co.id])
+  const s = await watchers(ctx, ['ann', 'bob'], h); calls.setOnline(u => online.has(u)) // the app would want a phone tab open
+  const x = await talking(); await until(() => esl.streams.has(x.cust))
+  await calls.transfer(co.users[0], x.id, { userId: co.users[1] }); await esl.answer(sipUser(co.users[1])); await until(() => esl.streams.has(x.cust), 'streams again for the new part')
+  const part = calls.current(co.users[1])!.id, ws = (await fakeAudioSender(esl.streams.get(x.cust)!.url, stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(0))))!
+  await until(() => s.bob.of('live').length === 1); assert.equal(s.bob.of('live')[0].callId, part); await wait(100); assert.deepEqual(liveOf(s.ann), [], 'the agent who handed the call over sees nothing more')
+  const asked = e.asked.length + 1; e.slow = 400; ws.send(said()); ws.send(said()); await until(() => h.status().queue === 1 && e.asked.length === asked, 'one phrase with the engine, one waiting')
+  await calls.hangup(co.users[1], part); await closeAll(); assert.equal(h.status().queue, 0, 'dropped when the call ended'); await wait(500)
+  assert.equal(e.asked.length, asked, 'never sent to the engine'); assert.equal(s.bob.of('live').length, 1, 'and the answer still on its way is not shown'); assert.equal(h.status().dropped, 0, 'not counted as the server falling behind')
 })
 test('live text: the watcher reports a speech engine that is down or behind, and calls refused for lack of room', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'sy-w-')), env = { statusUrl: 'x', dataDir: dir, backupFile: path.join(dir, 'b.json'), stateFile: '', host: 'h' }, ask = async (s: object) => (await checks(env, (async () => new Response(JSON.stringify(s))) as typeof fetch)).find(c => c.name === 'Live text')

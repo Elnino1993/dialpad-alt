@@ -71,7 +71,7 @@ export interface LiveConfig { /** LIVE_TEXT=1: this server may run live text at 
 /** Throws on a value that is not a whole number in range, so the service does not start with a setting it would misread. */
 export function liveConfig(env: Record<string, string | undefined> = process.env): LiveConfig {
   const num = (k: string, dflt: number, min: number, max: number) => { const v = env[k]?.trim(); if (!v) return dflt; if (!/^\d+$/.test(v) || +v < min || +v > max) throw new Error(`${k} must be a whole number from ${min} to ${max}, not "${v}"`); return +v }
-  return { on: env.LIVE_TEXT === '1', port: num('LIVE_PORT', 8091, 1, 65535), max: num('LIVE_MAX', 8, 0, 1000), workers: num('LIVE_WORKERS', 2, 1, 64), enginePort: num('WHISPER_PORT', 8092, 1, 65535) }
+  return { on: env.LIVE_TEXT === '1', port: num('LIVE_PORT', 8091, 1, 65535), max: num('LIVE_MAX', 8, 0, 1000), workers: num('LIVE_WORKERS', 1, 1, 64), enginePort: num('WHISPER_PORT', 8092, 1, 65535) }
 }
 
 interface Stream { tenantId: string; callId: string; secret: Buffer; ws?: WebSocket; paused: boolean; pausedAt: number; cut: Phrases; carry: Buffer }

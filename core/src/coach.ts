@@ -8,7 +8,7 @@ const card = { name: { type: 'string', minLength: 1, maxLength: 80 }, items: { t
 interface CardBody { name: string; items: string[]; deptId: string | null }
 
 /** Checklists, reviews and the settings of automatic summaries. */
-export function coachRoutes(app: FastifyInstance, db: Db, hooks: { reload(tenantId: string): void; saved(tenantId: string, callId: string): void }) {
+export function coachRoutes(app: FastifyInstance, db: Db, hooks: { reload(tenantId: string): void; saved(tenantId: string, callId: string): void; liveOff(tenantId: string): void }) {
   const me = (r: { user?: Person }) => r.user!, no = (reply: FastifyReply, message = 'Only supervisors can do this.') => reply.code(403).send({ code: 'role', message }), gone = (reply: FastifyReply, what: string) => reply.code(404).send({ code: 'gone', message: `${what} not found.` })
   const audit = (q: Query, u: Person, action: string, detail: object) => q('insert into audit_log (tenant_id, user_id, action, detail) values ($1,$2,$3,$4)', [u.tenantId, u.id, action, JSON.stringify(detail)])
 
@@ -55,6 +55,6 @@ export function coachRoutes(app: FastifyInstance, db: Db, hooks: { reload(tenant
     await db.tenant(u.tenantId, async q => {
       const c = (await q('select ai_ceiling::float c from tenants'))[0].c; if ((b.maxPerDay ?? 0) > c) throw Object.assign(new Error(`The highest allowed value is $${c} per day.`), { statusCode: 409 })
       await q('update tenants set ai_enabled = coalesce($1, ai_enabled), ai_max_per_day = coalesce($2, ai_max_per_day), live_text = coalesce($3, live_text)', [b.enabled ?? null, b.maxPerDay ?? null, b.live ?? null]); await audit(q, u, 'ai_changed', b)
-    }); hooks.reload(u.tenantId); return { ok: true }
+    }); if (b.live === false) hooks.liveOff(u.tenantId); hooks.reload(u.tenantId); return { ok: true }
   })
 }

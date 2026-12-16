@@ -19,7 +19,7 @@ export interface Config { sipDomain: string; soundsDir: string; recordingsDir: s
 export type LiveState = 'connecting' | 'queued' | 'ringing' | 'notice' | 'active' | 'voicemail' | 'parked'
 interface Live {
   id: string; tenantId: string; dir: 'in' | 'out'; customer: string; line: string; carrier: string; state: LiveState; startedAt: number; answeredAt?: number
-  userId?: string; agentUuid?: string; customerUuid: string; legs: Map<string, string>; over: boolean; recording: boolean; /** Live text hears this call: FreeSWITCH streams its audio to the core. */ stream?: boolean; /** Live text must not hear the call now (recording paused, on hold), even while its stream is still starting. */ streamPaused?: boolean; /** Decided when the call starts and only ever turns off: nothing is recorded and no notice is played. */ record: boolean; recordFile?: string; voicemailAt?: number
+  userId?: string; agentUuid?: string; customerUuid: string; legs: Map<string, string>; over: boolean; recording: boolean; /** Live text hears this call: FreeSWITCH streams its audio to the core. */ stream?: boolean; /** Live text must not hear the call now (recording paused, on hold), even while its stream is still starting. */ streamPaused?: boolean; /** The company switched live text off during this call. */ liveOff?: boolean; /** Decided when the call starts and only ever turns off: nothing is recorded and no notice is played. */ record: boolean; recordFile?: string; voicemailAt?: number
   /** A person's mobile that is being rung or is in use, and since when it costs money. */
   mobile?: { userId: string; uuid: string }; mobileAt?: number; onMobile?: boolean
   /** A colleague or an outside number that was brought into this call. */
@@ -51,7 +51,7 @@ type RingMode = 'all' | 'idle' | 'order' | 'turn'
 interface Line { id: string; record: boolean; ring: number; open: boolean; greeting: string; missedTo: string | null; mobile: string | null; mobileMode: 'off' | 'missed' | 'both' }
 interface Monitor { id: string; tenantId: string; userId: string; uuid: string; agentId: string; callId: string; mode: MonitorMode; ready: boolean }
 export type MonitorMode = 'listen' | 'whisper' | 'join'
-export interface MonitorView { id: string; agentId: string; mode: MonitorMode; ready: boolean }
+export interface MonitorView { id: string; agentId: string; callId: string; mode: MonitorMode; ready: boolean }
 /** Keys understood by FreeSWITCH's eavesdrop when it is attached to the agent's leg: 0 silent, 2 only the agent hears, 3 everyone hears. */
 const MODE_KEY: Record<MonitorMode, string> = { listen: '0', whisper: '2', join: '3' }
 interface Desk { id: string; later: boolean; areas: { codes: string[]; deptId: string }[]; ring: number; mode: RingMode; wait: number; waitText: string; members: string[]; lastCall: Map<string, number>; hours: Hours; closedTo: string | null; greeting: string; closedText: string; menuText: string; menu: { key: string; deptId: string | null; skill?: string }[]; record: boolean; open: boolean; skills: Map<string, string[]>; skillWait: number | null }
@@ -108,14 +108,18 @@ export class Calls extends EventEmitter {
   // ---------- live text: it hears a call only while the call is recorded
   private async streamStart(c: Live) {
     const url = await this.audio?.open(c.tenantId, c.id); if (!url) return
-    if (c.over || !c.recording) return this.audio!.end(c.id)
+    if (c.over || !c.recording || c.liveOff) return this.audio!.end(c.id)
     if (c.streamPaused) this.audio!.pause(c.id, true)
     if (!(await this.quiet(`uuid_audio_stream ${c.customerUuid} start ${url} stereo 16k`)).startsWith('+OK')) return this.audio!.end(c.id)
     c.stream = true
-    if (c.over) await this.streamStop(c); else if (c.streamPaused) await this.quiet(`uuid_audio_stream ${c.customerUuid} pause`) // paused or put on hold while it started
+    if (c.over || c.liveOff) await this.streamStop(c); else if (c.streamPaused) await this.quiet(`uuid_audio_stream ${c.customerUuid} pause`) // paused or put on hold while it started
   }
   /** Noted at once and paused in the core first, so nothing that FreeSWITCH still sends is used, even while the stream is starting. */
   private async streamPause(c: Live, paused: boolean) { c.streamPaused = paused; this.audio?.pause(c.id, paused); if (c.stream) await this.quiet(`uuid_audio_stream ${c.customerUuid} ${paused ? 'pause' : 'resume'}`) }
+  /** The company switched live text off: every stream it has ends now, the calls go on. Its people see live text as off. */
+  async stopLiveText(tenantId: string) {
+    for (const c of [...this.live.values()]) if (c.tenantId === tenantId && !c.over) { c.liveOff = true; if (c.state === 'active') this.emit('live', c.id, 'live-paused', { callId: c.id, reason: 'off' }); await this.streamStop(c) }
+  }
   private async streamStop(c: Live) { this.audio?.end(c.id); if (!c.stream) return; c.stream = false; await this.quiet(`uuid_audio_stream ${c.customerUuid} stop`) }
 
   // ---------- desk phones
@@ -887,7 +891,7 @@ export class Calls extends EventEmitter {
 
   // ---------- supervisors
   private endMonitor(m: Monitor) { if (this.monitors.get(m.userId) !== m) return; this.monitors.delete(m.userId); void this.kill(m.uuid); this.emit('monitor', m.userId, null) }
-  monitorOf(userId: string): MonitorView | null { const m = this.monitors.get(userId); return m ? { id: m.id, agentId: m.agentId, mode: m.mode, ready: m.ready } : null }
+  monitorOf(userId: string): MonitorView | null { const m = this.monitors.get(userId); return m ? { id: m.id, agentId: m.agentId, callId: m.callId, mode: m.mode, ready: m.ready } : null }
   async monitor(user: { id: string; tenantId: string }, agentId: string, mode: MonitorMode) {
     const now = this.monitors.get(user.id)
     if (now && now.agentId === agentId) { // only switching between listen, whisper and join
@@ -908,7 +912,7 @@ export class Calls extends EventEmitter {
     }).catch(() => this.endMonitor(m))
   }
   /** Who may see what is said on a call as it happens: its agent and the supervisors listening to it. Nobody once it has ended. */
-  audience(callId: string): string[] { const c = this.live.get(callId); if (!c?.userId || c.over) return []; return [c.userId, ...[...this.monitors.values()].filter(m => m.callId === callId && m.tenantId === c.tenantId).map(m => m.userId)] }
+  audience(callId: string): string[] { const c = this.live.get(callId); if (!c?.userId || c.over) return []; return [c.userId, ...[...this.monitors.values()].filter(m => m.callId === callId && m.tenantId === c.tenantId && m.ready).map(m => m.userId)] }
   stopMonitor(userId: string) { const m = this.monitors.get(userId); if (m) this.endMonitor(m) }
   private auditMonitor(u: { id: string; tenantId: string }, m: Monitor) { return this.db.tenant(u.tenantId, q => q("insert into audit_log (tenant_id, user_id, action, detail) values ($1,$2,'call_monitored',$3)", [u.tenantId, u.id, JSON.stringify({ id: m.agentId, mode: m.mode, call: m.callId })])) }
 
