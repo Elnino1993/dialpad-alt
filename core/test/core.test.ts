@@ -38,6 +38,8 @@ import { billingClock } from '../src/billing/clock.ts'
 import { Capture, markOf, since, sipMessages, type ClosedLeg } from '../src/capture.ts'
 import { grade as soundGrade, parseLeg, QUALITY, verdict } from '../src/quality.ts'
 import { measure, Warning, type Sample } from '../../web/src/stand/linkStats.ts'
+import { purgeClosed } from '../src/leaving.ts'
+import { crc32, inflateRawSync } from 'node:zlib'
 
 const CUSTOMER = '+13055550123', LINE = '+19545550140', why = { overrideReason: 'test' }
 let t: Awaited<ReturnType<typeof testDb>>, co: Awaited<ReturnType<typeof t.company>>, other: typeof co, esl: FakeEsl, calls: Calls, seen: [string, CallView][], online: Set<string>
@@ -2014,4 +2016,128 @@ test('terms at sign-up: the person accepts the texts in force at the password st
   // With nothing published, sign-up asks for nothing.
   await t.admin('delete from acceptances'); await t.admin('delete from documents'); const t2 = await start('lena@pier.test'); assert.equal((await post('/api/signup/confirm', { token: t2, password: pw })).statusCode, 200)
   await t.admin('delete from audit_log where tenant_id = $1', [id]); await t.admin('delete from department_members where tenant_id = $1', [id]); await t.admin('delete from departments where tenant_id = $1', [id]); await t.admin('delete from sessions where user_id = $1', [owner.id]); await t.admin('delete from signups'); await t.admin('delete from users where tenant_id = $1', [id]); await t.admin('delete from tenants where id = $1', [id]); await t.admin('delete from plans'); await app.close()
+})
+
+const DAY = 86400_000
+const leaveApp = async () => { const dir = await mkdtemp(path.join(tmpdir(), 'leave-')), mail = new MemoryMailer(), pay = new FakePayments(); return { dir, mail, pay, app: build(t.db, calls, new SipLogins('phone.test'), { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: dir, speak: fakeSpeak, vault: new Vault('k'), mail, pay }) } }
+/** Reads the archive the way any unzip program does, checking each file's CRC. */
+const unzip = (b: Buffer) => { const out: Record<string, string> = {}; let i = 0; while (b.readUInt32LE(i) === 0x04034b50) { const size = b.readUInt32LE(i + 18), n = b.readUInt16LE(i + 26), x = b.readUInt16LE(i + 28), name = b.toString('utf8', i + 30, i + 30 + n), data = inflateRawSync(b.subarray(i + 30 + n + x, i + 30 + n + x + size)); assert.equal(crc32(data), b.readUInt32LE(i + 14), name); out[name] = data.toString('utf8'); i += 30 + n + x + size } assert.equal(b.readUInt32LE(i), 0x02014b50, 'central directory follows'); return out }
+/** Staff of the service, signed in before they become staff, so no second-step code is asked. */
+const staff = async (roles: Record<string, string>) => { for (const [who, r] of Object.entries(roles)) { await t.admin('update users set operator_role = $2 where email = $1', [who + '@example.com', r]); await t.admin("insert into user_totp (user_id, secret, confirmed) select id, 'x', true from users where email = $1 on conflict (user_id) do update set confirmed = true", [who + '@example.com']) } }
+const unstaff = async () => { await t.admin('delete from user_totp'); await t.admin('update users set operator_role = null') }
+
+test('leaving: the owner alone gets contacts, calls, tasks and notes as CSV in a .zip by a mailed link, with a link to each recording, both for 7 days; every download is in the audit log', async () => {
+  const { dir, mail, app } = await leaveApp(); await role('ann', 'admin'); await role('bob', 'admin'); await t.admin('update users set owner = (id = $1) where tenant_id = $2', [co.users[0], co.id])
+  const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com')
+  const k = (await t.admin(`insert into contacts (tenant_id, name, phone, email, notes) values ($1, '=HYPERLINK("x")', '+13055550411', 'pat@example.com', 'Wants "two" trucks') returning id`, [co.id]))[0].id
+  await t.admin("insert into contact_notes (tenant_id, contact_id, user_id, body) values ($1,$2,$3,'Call back after lunch')", [co.id, k, co.users[0]]); await t.admin("insert into tasks (tenant_id, title, contact_id, owner_id, due_at) values ($1,'Send the quote',$2,$3, now())", [co.id, k, co.users[0]])
+  const c = (await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, user_id, started_at, answered_at, ended_at, status, outcome, note) values ($1,'out','+13055550411',$2,'bulkvs',$3, now() - interval '3 days', now() - interval '3 days' + interval '5 seconds', now() - interval '3 days' + interval '65 seconds', 'answered', 'Booked', 'Moving on Friday') returning id", [co.id, LINE, co.users[0]]))[0].id
+  await t.admin("insert into recordings (call_id, tenant_id, kind, path) values ($1,$2,'call',$3)", [c, co.id, `${co.id}/${c}.wav`]); await mkdir(path.join(dir, co.id), { recursive: true }); await writeFile(path.join(dir, co.id, `${c}.wav`), wav(Buffer.alloc(1600)))
+  assert.equal((await bob.post('/api/admin/export')).statusCode, 403, 'an admin who is not the owner'); assert.equal((await bob.get('/api/admin/export')).json().mayExport, false); await role('bob', 'agent'); assert.equal((await bob.get('/api/admin/export')).statusCode, 403, 'an agent')
+  assert.equal((await ann.post('/api/admin/export')).statusCode, 200)
+  await until(async () => (await t.admin('select status from data_exports where tenant_id = $1 order by created_at desc limit 1', [co.id]))[0].status === 'ready', 'archive made')
+  const m = mail.sent.at(-1)!; assert.equal(m.to, 'ann@example.com'); const link = new RegExp(`${ORIGIN}(/api/exports/[A-Za-z0-9_-]+)\\s`).exec(m.text)![1]
+  assert.ok(!JSON.stringify(await t.admin('select * from data_exports')).includes(link.split('/').at(-1)!), 'the token is kept only as a hash')
+  const z = await app.inject({ url: link }); assert.equal(z.statusCode, 200); assert.equal(z.headers['content-type'], 'application/zip'); const files = unzip(z.rawPayload)
+  assert.deepEqual(Object.keys(files), ['contacts.csv', 'calls.csv', 'tasks.csv', 'notes.csv', 'recordings.csv'])
+  assert.ok(files['contacts.csv'].includes(`"'=HYPERLINK(""x"")","+13055550411","pat@example.com"`), 'a formula is defused, quotes are doubled, the phone stays as it is'); assert.ok(files['contacts.csv'].includes('"Wants ""two"" trucks"'))
+  assert.ok(files['calls.csv'].includes('"out","+13055550411","+19545550140","ann","60","answered","Booked","Moving on Friday"'), files['calls.csv'])
+  assert.match(files['tasks.csv'], /"Send the quote","[^"]+","","ann","'=HYPERLINK\(""x""\)","\+13055550411"/); assert.match(files['notes.csv'], /"'=HYPERLINK\(""x""\)","\+13055550411","ann","Call back after lunch"/)
+  const rec = new RegExp(`${ORIGIN}(/api/exports/[^"]+/recordings/${c})"`).exec(files['recordings.csv'])![1], r = await app.inject({ url: rec }); assert.equal(r.statusCode, 200); assert.equal(r.rawPayload.length, 1644)
+  assert.equal((await app.inject({ url: link.slice(0, -4) + 'AAAA' })).statusCode, 404, 'a wrong token'); assert.equal((await app.inject({ url: `${link}/recordings/${randomUUID()}` })).statusCode, 404)
+  const log = await t.admin("select action, detail from audit_log where tenant_id = $1 and action in ('data_export_requested', 'data_export_downloaded', 'recording_opened') order by id", [co.id])
+  assert.deepEqual(log.map(x => x.action).slice(-3), ['data_export_requested', 'data_export_downloaded', 'recording_opened']); assert.equal(log.at(-1)!.detail.call, c)
+  // Other companies see nothing of it.
+  assert.deepEqual(await t.db.tenant(other.id, q => q('select id from data_exports')), [])
+  // After 7 days the links stop and the daily job removes the file.
+  const file = (await t.admin("select file from data_exports where tenant_id = $1 and status = 'ready'", [co.id]))[0].file; await t.admin("update data_exports set expires_at = now() - interval '1 second' where tenant_id = $1", [co.id])
+  assert.equal((await app.inject({ url: link })).statusCode, 404); assert.equal((await app.inject({ url: rec })).statusCode, 404); assert.equal((await ann.get('/api/admin/export')).json().exports[0].status, 'expired')
+  assert.ok(await stat(path.join(dir, file))); assert.ok((await purgeClosed(t.db, { recordingsDir: dir })).expired >= 1); await assert.rejects(stat(path.join(dir, file))); assert.equal((await t.admin('select status from data_exports where file is null and tenant_id = $1', [co.id])).length, 1)
+  assert.ok(await stat(path.join(dir, co.id, `${c}.wav`)), 'recordings stay')
+  for (const tb of ['transcripts', 'recordings']) await t.admin(`delete from ${tb} where call_id = $1`, [c]); await t.admin('delete from calls where id = $1', [c]); await t.admin('delete from contacts where id = $1', [k]); await t.admin('update users set owner = false'); await role('ann', 'agent'); await app.close(); await rm(dir, { recursive: true })
+})
+
+test('closing: only an owner of the service closes or reopens, with the exact name; Stripe stops at once; a closed company cannot sign in or call; reopened on day 59 nothing is gone', async () => {
+  const { dir, mail, pay, app } = await leaveApp(), h = await t.company('Harbor Movers', '+12125550177', ['cora', 'cody']), url = `/api/owner/companies/${h.id}`
+  await t.admin("update users set role = 'admin', owner = true where id = $1", [h.users[0]]); await t.admin("update tenants set stripe_customer = 'cus_h', stripe_subscription = 'sub_h', billing_state = 'active' where id = $1", [h.id])
+  await t.admin("insert into contacts (tenant_id, name, phone) values ($1, 'Lee', '+13055550412')", [h.id])
+  const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com'), eve = await client(app, 'eve@example.com'), cora = await client(app, 'cora@example.com'); await staff({ ann: 'owner', bob: 'support', eve: 'billing' })
+  const rows = async () => (await t.admin("select (select count(*) from users where tenant_id = $1) people, (select count(*) from numbers where tenant_id = $1) numbers, (select count(*) from contacts where tenant_id = $1) contacts, (select count(*) from departments where tenant_id = $1) depts", [h.id]))[0], before = await rows()
+  const tenant = async () => (await t.admin('select * from tenants where id = $1', [h.id]))[0]
+  for (const who of [bob, eve]) assert.equal((await who.post(url + '/close', { name: 'Harbor Movers' })).statusCode, 403, 'support and billing may not close')
+  for (const name of ['harbor movers', 'Harbor', 'Harbor  Movers']) assert.equal((await ann.post(url + '/close', { name })).statusCode, 400, name)
+  assert.equal((await tenant()).closed_at, null); assert.equal((await ann.post(`/api/owner/companies/${co.id}/close`, { name: 'A' })).statusCode, 409, 'not your own company')
+  // Stripe is down: the company is closed anyway; closing again cancels.
+  pay.failing.add('cancelNow'); const first = await ann.post(url + '/close', { name: ' Harbor Movers ' }); assert.equal(first.statusCode, 502); assert.ok((await tenant()).closed_at); assert.equal((await tenant()).stripe_subscription, 'sub_h')
+  assert.equal((await cora.get('/api/me')).statusCode, 401, 'signed out at once')
+  const again = await ann.post(url + '/close', { name: 'Harbor Movers' }); assert.equal(again.statusCode, 200, again.body); assert.deepEqual(pay.of('cancelNow'), [['sub_h', 'switchyard:closed'], ['sub_h', 'switchyard:closed']])
+  let n = await tenant(); assert.equal(n.billing_state, 'none'); assert.equal(n.stripe_subscription, null); assert.ok(n.suspended_at); assert.ok(Math.abs(n.delete_after - n.closed_at - 60 * DAY) < 1000); assert.equal(n.closed_by, co.users[0])
+  assert.equal((await ann.post(url + '/close', { name: 'Harbor Movers' })).statusCode, 409, 'already closed'); assert.equal(pay.of('cancelNow').length, 2)
+  const login = await app.inject({ method: 'POST', url: '/api/login', payload: { email: 'cora@example.com', password: 'correct horse battery' }, headers: { origin: ORIGIN } }); assert.equal(login.statusCode, 403); assert.equal(login.json().code, 'closed')
+  await assert.rejects(calls.dial({ id: h.users[0], tenantId: h.id }, CUSTOMER, why), refused('disabled'))
+  const callIn = randomUUID(); await calls.incoming({ uuid: callIn, to: '12125550177', from: CUSTOMER }); assert.ok(esl.sent.includes(`uuid_kill ${callIn} UNALLOCATED_NUMBER`), 'its numbers answer nobody')
+  assert.equal((await ann.post(url + '/pause', { paused: false })).statusCode, 409, 'a closed company is reopened, not resumed'); assert.ok((await tenant()).suspended_at)
+  const listed = (await bob.get('/api/owner/companies')).json().find((x: any) => x.id === h.id); assert.ok(listed.closedAt && listed.deleteAfter)
+  assert.ok((await ann.get('/api/owner/journal')).json().some((x: any) => x.action === 'company_closed' && x.company === 'Harbor Movers' && x.operator === 'ann@example.com'))
+  assert.ok((await t.admin("select 1 from audit_log where tenant_id = $1 and action = 'company_closed'", [h.id])).length, 'in the company audit log too')
+  await until(() => mail.sent.some(x => x.to === 'cora@example.com' && /closed/.test(x.subject)), 'owner told')
+  // Day 59: nothing is deleted, and reopening brings everything back except the subscription.
+  await t.admin("update tenants set closed_at = closed_at - interval '59 days', delete_after = delete_after - interval '59 days' where id = $1", [h.id])
+  assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir })).deleted, [])
+  assert.equal((await bob.post(url + '/reopen', { name: 'Harbor Movers' })).statusCode, 403); assert.equal((await ann.post(url + '/reopen', { name: 'Harbor' })).statusCode, 400)
+  assert.equal((await ann.post(url + '/reopen', { name: 'Harbor Movers' })).statusCode, 200); assert.equal((await ann.post(url + '/reopen', { name: 'Harbor Movers' })).statusCode, 409, 'not closed')
+  n = await tenant(); assert.deepEqual([n.closed_at, n.delete_after, n.suspended_at, n.stripe_subscription], [null, null, null, null]); assert.deepEqual(await rows(), before)
+  assert.equal((await (await client(app, 'cora@example.com')).get('/api/me')).statusCode, 200, 'signs in again'); assert.equal((await t.db.system('select * from number_lookup($1)', ['+12125550177'])).length, 1, 'its number answers again')
+  assert.ok((await ann.get('/api/owner/journal')).json().some((x: any) => x.action === 'company_reopened' && x.company === 'Harbor Movers'))
+  assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir }, new Date(Date.now() + 90 * DAY))).deleted, [], 'a reopened company is never deleted')
+  // After its date it cannot be reopened; the job takes it (and the test company with it).
+  assert.equal((await ann.post(url + '/close', { name: 'Harbor Movers' })).statusCode, 200); await t.admin("update tenants set delete_after = now() - interval '1 minute' where id = $1", [h.id])
+  assert.equal((await ann.post(url + '/reopen', { name: 'Harbor Movers' })).statusCode, 409); assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir })).deleted, ['Harbor Movers'])
+  await unstaff(); await app.close(); await rm(dir, { recursive: true })
+})
+
+test('deletion: on day 61 a closed company goes with every row that carries its id and its recordings, bills, archives and sounds, once; the journal keeps its name; other companies stay as they were', async () => {
+  const { dir, app } = await leaveApp(), voices = await mkdtemp(path.join(tmpdir(), 'voices-')), g = await t.company('Gone Movers', '+12125550178', ['dora', 'dale']), [dora, dale] = g.users, url = `/api/owner/companies/${g.id}`
+  await t.admin("update users set role = 'admin', owner = true where id = $1", [dora]); const ann = await client(app, 'ann@example.com'); await client(app, 'dora@example.com'); await staff({ ann: 'owner' })
+  // A row in every kind of table that belongs to a company.
+  const k = (await t.admin("insert into contacts (tenant_id, name, phone) values ($1, 'Kim', '+13055550413') returning id", [g.id]))[0].id, c = (await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, user_id, ended_at, status) values ($1,'in','+13055550413','+12125550178','bulkvs',$2, now(), 'answered') returning id", [g.id, dora]))[0].id
+  const addr = (await t.admin("insert into e911_addresses (tenant_id, label, line1, city, state, zip) values ($1,'Main','1 Pier St','Miami','FL','33101') returning id", [g.id]))[0].id, office = (await t.admin("insert into offices (tenant_id, name, tz, e911_address_id) values ($1,'Dock','America/New_York',$2) returning id", [g.id, addr]))[0].id
+  const sound = (await t.admin("insert into sounds (tenant_id, name, seconds, says_recorded, pcm, created_by) values ($1,'Hello',1,true,'\\x0000',$2) returning id", [g.id, dora]))[0].id, keepSound = (await t.admin("insert into sounds (tenant_id, name, seconds, says_recorded, pcm) values ($1,'Keep',1,true,'\\x0000') returning id", [co.id]))[0].id
+  const port = (await t.admin("insert into port_requests (tenant_id, bill_file, bill_type, created_by) values ($1,$2,'application/pdf',$3) returning id", [g.id, `porting/${g.id}/bill.pdf`, dora]))[0].id
+  await t.admin("insert into documents (kind, version, title, body) values ('terms', 90, 'T', 't') on conflict do nothing")
+  for (const [sql, p] of [
+    ["insert into contact_notes (tenant_id, contact_id, user_id, body) values ($1,$2,$3,'note')", [g.id, k, dora]], ["insert into tasks (tenant_id, title, contact_id, call_id, owner_id, due_at) values ($1,'t',$2,$3,$4, now())", [g.id, k, c, dora]],
+    ["insert into callbacks (tenant_id, contact_id, reason, owner_id) values ($1,$2,'missed',$3)", [g.id, k, dora]], ["insert into call_events (tenant_id, call_id, event) values ($1,$2,'answered')", [g.id, c]],
+    ["insert into recordings (call_id, tenant_id, kind, path) values ($1,$2,'call',$3)", [c, g.id, `${g.id}/${c}.wav`]], ["insert into call_quality (tenant_id, call_id, side) values ($1,$2,'agent')", [g.id, c]], ["insert into call_sip (call_id, tenant_id, text, size) values ($1,$2,'INVITE',6)", [c, g.id]],
+    ["insert into reviews (tenant_id, call_id, reviewer_id, card_name, checks) values ($1,$2,$3,'Card','[]')", [g.id, c, dora]], ["insert into dnc_entries (tenant_id, phone, reason) values ($1,'+13055550414','asked')", [g.id]], ["insert into blocked_callers (tenant_id, phone) values ($1,'+13055550415')", [g.id]],
+    ["update users set e911_address_id = $2, office_id = $3 where id = $1", [dale, addr, office]], ["insert into devices (tenant_id, mac, model, user_id, secret, e911_address_id) values ($1,'00a0b0c0d0e9','yealink',$2,'s',$3)", [g.id, dale, addr]],
+    ["insert into acceptances (tenant_id, kind, version, user_id, ip) values ($1,'terms',90,$2,'10.0.0.1')", [g.id, dora]], ["insert into port_events (tenant_id, request_id, status, by_user) values ($1,$2,'submitted',$3)", [g.id, port, dora]],
+    ["insert into support_grants (tenant_id, granted_by, until) values ($1,$2, now() + interval '1 hour')", [g.id, dora]], ["insert into billing_invoices (stripe_id, tenant_id, status, seen_at) values ('in_gone',$1,'paid', now())", [g.id]], ["insert into billing_refunds (charge_id, tenant_id, refunded_cents, refunded_at, seen_at) values ('ch_gone',$1,100, now(), now())", [g.id]],
+    ["insert into report_schedules (tenant_id, kind, every, hour, recipients, created_by) values ($1,'team','day',8,$2,$3)", [g.id, [dora], dora]], ["insert into data_exports (tenant_id, requested_by, status, file) values ($1,$2,'ready',$3)", [g.id, dora, `exports/${g.id}/x.zip`]],
+    ["insert into api_keys (tenant_id, name, hint, hash, can_write, created_by) values ($1,'k','sy_…','h-gone',false,$2)", [g.id, dora]], ["insert into holidays (tenant_id, name, date, yearly, office_id) values ($1,'Day','2026-12-25',true,$2)", [g.id, office]],
+    ["insert into user_totp (user_id, secret, confirmed) values ($1,'x',true)", [dale]], ["insert into sip_captures (e164, profile, started_by, until) values ('+12125550178','carrier',$1, now())", [dale]],
+  ] as [string, unknown[]][]) await t.admin(sql, p)
+  const put = async (rel: string) => { await mkdir(path.dirname(path.join(dir, rel)), { recursive: true }); await writeFile(path.join(dir, rel), 'x') }, exists = (f: string) => stat(f).then(() => true, () => false)
+  const theirs = [`${g.id}/${c}.wav`, `porting/${g.id}/bill.pdf`, `exports/${g.id}/x.zip`].map(f => path.join(dir, f)), ours = [`${co.id}/keep.wav`, `porting/${co.id}/keep.pdf`, `exports/${other.id}/keep.zip`].map(f => path.join(dir, f))
+  for (const f of [...theirs, ...ours]) await put(path.relative(dir, f)); for (const s of [sound, keepSound]) await writeFile(path.join(voices, `sound-${s}.wav`), 'x')
+  const closed = await ann.post(url + '/close', { name: 'Gone Movers' }); assert.equal(closed.statusCode, 200, closed.body)
+  const tables = (await t.admin("select c.table_name from information_schema.columns c join information_schema.tables x using (table_schema, table_name) where c.table_schema = 'public' and c.column_name = 'tenant_id' and x.table_type = 'BASE TABLE' order by 1")).map(r => r.table_name as string)
+  const rowsOf = async (id: string) => Object.fromEntries(await Promise.all(tables.map(async tb => [tb, (await t.admin(`select count(*)::int n from ${tb} where tenant_id = $1`, [id]))[0].n as number])))
+  const was = await rowsOf(g.id), filled = tables.filter(tb => was[tb]); assert.ok(filled.length >= 32, `only ${filled.join(' ')}`)
+  const keepA = await rowsOf(co.id), keepB = await rowsOf(other.id)
+  // Day 60 is not yet day 61.
+  await t.admin("update tenants set closed_at = closed_at - interval '59 days 23 hours', delete_after = delete_after - interval '59 days 23 hours' where id = $1", [g.id]); assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir, voicesDir: voices })).deleted, [])
+  await t.admin("update tenants set closed_at = closed_at - interval '1 day', delete_after = delete_after - interval '1 day' where id = $1", [g.id])
+  assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir, voicesDir: voices })).deleted, ['Gone Movers'])
+  assert.deepEqual(Object.entries(await rowsOf(g.id)).filter(x => x[1]), [], 'no row with its id is left'); assert.equal((await t.admin('select count(*)::int n from tenants where id = $1', [g.id]))[0].n, 0)
+  for (const [tb, col] of [['user_totp', 'user_id'], ['sessions', 'user_id'], ['sip_captures', 'started_by']]) assert.equal((await t.admin(`select count(*)::int n from ${tb} where ${col} = any($1)`, [g.users]))[0].n, 0, tb)
+  for (const f of theirs) assert.equal(await exists(f), false, f); for (const f of ours) assert.equal(await exists(f), true, f)
+  assert.equal(await exists(path.join(voices, `sound-${sound}.wav`)), false); assert.equal(await exists(path.join(voices, `sound-${keepSound}.wav`)), true)
+  assert.deepEqual(await rowsOf(co.id), keepA); assert.deepEqual(await rowsOf(other.id), keepB)
+  const j = (await ann.get('/api/owner/journal')).json().filter((x: any) => x.action === 'company_deleted' && x.detail.id === g.id); assert.equal(j.length, 1); assert.equal(j[0].company, 'Gone Movers'); assert.equal(j[0].operator, 'Deletion job'); assert.equal(j[0].detail.id, g.id); assert.equal(j[0].detail.sounds, undefined)
+  assert.equal((await app.inject({ method: 'POST', url: '/api/login', payload: { email: 'dora@example.com', password: 'correct horse battery' }, headers: { origin: ORIGIN } })).statusCode, 401)
+  // Once: running again deletes nothing and writes nothing.
+  assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir, voicesDir: voices })).deleted, []); assert.equal((await t.admin("select count(*)::int n from audit_log where action = 'company_deleted' and detail->>'id' = $1", [g.id]))[0].n, 1)
+  for (const f of ours) assert.equal(await exists(f), true, f)
+  await t.admin('delete from sounds where id = $1', [keepSound]); await t.admin("delete from documents where version = 90"); await unstaff(); await app.close(); await rm(dir, { recursive: true }); await rm(voices, { recursive: true })
 })

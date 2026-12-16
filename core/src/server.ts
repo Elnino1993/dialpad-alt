@@ -29,6 +29,7 @@ import { ownerRoutes } from './owner.ts'
 import { e911Routes } from './e911.ts'
 import { publicDocumentRoutes, termsRoutes } from './terms.ts'
 import { portingRoutes } from './porting.ts'
+import { leavingRoutes } from './leaving.ts'
 import { captureRoutes, type Capture } from './capture.ts'
 import { mailer, type Mailer } from './mail.ts'
 import { usageRoutes } from './usage.ts'
@@ -51,7 +52,7 @@ const BILLING = new Set(['/api/me', '/api/logout', '/api/totp/begin', '/api/totp
 /** Stripe signs its events instead of sending a session or our origin. */
 const STRIPE = '/stripe/webhook'
 /** The only addresses that work without signing in. */
-const OPEN = new Set(['/api/login', '/api/login/code', '/api/health', '/api/invite/check', '/api/invite/accept', '/api/password/forgot', '/api/password/reset', '/api/crm/zoho/callback', '/api/board', '/prov/:key/:file', '/api/plans', '/api/documents', '/api/documents/:kind/:version', '/api/signup/start', '/api/signup/confirm', '/api/signup/checkout', STRIPE])
+const OPEN = new Set(['/api/login', '/api/login/code', '/api/health', '/api/invite/check', '/api/invite/accept', '/api/password/forgot', '/api/password/reset', '/api/crm/zoho/callback', '/api/board', '/prov/:key/:file', '/api/plans', '/api/documents', '/api/documents/:kind/:version', '/api/signup/start', '/api/signup/confirm', '/api/signup/checkout', '/api/exports/:token', '/api/exports/:token/recordings/:id', STRIPE])
 /** Other programs. They bring a key instead of a session and have no web page of ours as their origin. */
 const isV1 = (url?: string) => !!url?.startsWith('/api/v1/')
 const str = (maxLength: number) => ({ type: 'string', maxLength })
@@ -133,6 +134,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
     for (const k of keys) { const t = tries.get(k); tries.set(k, { n: t && t.until > now ? t.n + 1 : 1, until: now + 900_000 }) }
     const u = (await db.system('select * from login_lookup($1)', [req.body.email]))[0]
     if (!await checkPassword(req.body.password, u?.password_hash)) return reply.code(401).send({ code: 'login', message: 'Email or password is wrong.' })
+    if (u.closed) return reply.code(403).send({ code: 'closed', message: 'Your company’s account is closed. Please contact your phone service provider.' })
     if (u.suspended && !(u.billing_suspended && u.admin)) return reply.code(403).send({ code: 'paused', message: 'Your company’s access is paused. Please contact your phone service provider.' })
     // Wrong passwords stay counted until the whole sign-in succeeds.
     if (u.totp) return { second: tickets.issue(u.user_id, keys[1]) }
@@ -196,11 +198,14 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   const drop = (id: string) => { streams.get(id)?.forEach(r => r.raw.end()) }
   const mail = cfg.mail ?? mailer('log', '')
   const kick = (id: string) => { logins.revoke(sipUser(id)); drop(id) }
+  /** A paused or closed company: everyone's phone and screens go. */
+  const stopCompany = (t: string) => { for (const [id, u] of who) if (u.tenantId === t) kick(id) }
   adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick }, mail, cfg.origin); resetRoutes(app, db, mail, cfg.origin, kick)
-  usageRoutes(app, db); reportRoutes(app, db); qualityRoutes(app, db, (t, id) => calls.resend(t, id)); reportScheduleRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, mail, cfg.origin, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: t => { for (const [id, u] of who) if (u.tenantId === t) { logins.revoke(sipUser(id)); drop(id) } } })
+  usageRoutes(app, db); reportRoutes(app, db); qualityRoutes(app, db, (t, id) => calls.resend(t, id)); reportScheduleRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, mail, cfg.origin, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: stopCompany })
   e911Routes(app, db, reload); termsRoutes(app, db, reload); publicDocumentRoutes(app, db)
   portingRoutes(app, db, { vault: cfg.vault, mail, origin: cfg.origin, recordingsDir: cfg.recordingsDir, reload })
   if (cfg.capture) captureRoutes(app, db, cfg.capture)
+  leavingRoutes(app, db, { origin: cfg.origin, recordingsDir: cfg.recordingsDir, pay: cfg.pay ?? null, mail, reload, paused: stopCompany })
   planRoutes(app, db, cfg.pay ?? null, mail); billingRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail, reload }); signupRoutes(app, db, { origin: cfg.origin, pay: cfg.pay ?? null, mail })
   // Its own scope: the signature is checked over the exact bytes Stripe sent, so JSON stays unparsed here.
   app.register(async scope => { scope.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, raw, done) => done(null, raw)); webhookRoutes(scope, db, cfg.pay ?? null, mail, cfg.origin, cfg.operatorMail) })

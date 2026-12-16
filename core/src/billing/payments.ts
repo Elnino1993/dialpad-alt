@@ -54,6 +54,8 @@ export const refusedByStripe = (e: unknown) => { const x = e as { type?: string;
 const PORTAL = 'card-and-invoices-v1'
 /** The comment of a subscription the operator ended by making the company free: its end is never billed. */
 export const DROP_TO_FREE = 'switchyard:drop-to-free'
+/** The comment of a subscription ended because the operator closed the company: its end is not billed either, and a reopened company adds a card again. */
+export const CLOSED = 'switchyard:closed'
 type Kind = 'seat' | 'number'
 const kind = (i: Stripe.SubscriptionItem) => i.price.metadata.kind as Kind | undefined
 const prices = (p: PlanRow) => { if (!p.stripe_seat_price || !p.stripe_number_price) throw new Error(`Plan ${p.name} is not in Stripe yet.`); return { seat: p.stripe_seat_price, number: p.stripe_number_price } }

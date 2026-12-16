@@ -3,7 +3,7 @@ import type Stripe from 'stripe'
 import type { Db } from '../db.ts'
 import type { Mailer } from '../mail.ts'
 import { billableMinutes } from './minutes.ts'
-import { DROP_TO_FREE, type Payments } from './payments.ts'
+import { CLOSED, DROP_TO_FREE, type Payments } from './payments.ts'
 import { createFromCheckout } from './signup.ts'
 
 /** A paused subscription is a trial that ended without a card; incomplete, a first payment that did not go through: both overdue, so access ends on the usual clock. */
@@ -79,6 +79,8 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
     const t = await find(e.id, null, s.id); if (!t) return
     // The operator made the company free: nothing to bill, hold or tell. The event finishes the drop, in case the operator's request failed after Stripe cancelled.
     if (e.type === 'customer.subscription.deleted' && s.cancellation_details?.comment === DROP_TO_FREE) { await db.system('select billing_drop($1)', [t.tenant]); return }
+    // The operator closed the company: no last bill either. The event finishes it, in case the operator's request failed after Stripe cancelled.
+    if (e.type === 'customer.subscription.deleted' && s.cancellation_details?.comment === CLOSED) { await db.system('select billing_closed($1)', [t.tenant]); return }
     const item: any = s.items?.data?.[0], start = item?.current_period_start ?? (s as any).current_period_start, end = item?.current_period_end ?? (s as any).current_period_end
     if (e.type === 'customer.subscription.deleted' && t.has_plan && start && end) await finalBill(t, s, start, s.ended_at ?? end)
     const pause = (await db.system('select billing_subscription($1,$2,$3,$4,$5) p', [t.tenant, at(e.created), STATES[s.status] ?? null, start ? at(start) : null, end ? at(end) : null]))[0].p as Date | null
