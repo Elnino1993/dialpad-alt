@@ -33,8 +33,11 @@ function Suggest({ callId }: { callId: string }) {
   useEffect(() => { if (until <= Date.now()) return; const t = setTimeout(() => tick(x => x + 1), until - Date.now() + 50); return () => clearTimeout(t) }, [until])
   const ask = async () => {
     setBusy(true); setUntil(Date.now() + SUGGEST_EVERY)
-    try { const r = await api<{ text: string }>(`/calls/${callId}/suggest`, {}); onLive('live-hint', { callId, text: r.text, kind: 'suggestion' }) }
-    catch (e) { if (e instanceof ApiError && ['ai-off', 'ai-limit', 'live-off'].includes(e.code)) setNo(e.message); else if (!(e instanceof ApiError && e.code === 'wait')) toast((e as Error).message) } finally { setBusy(false) }
+    try { onLive('live-hint', await api<{ callId: string; id: string; text: string; kind: 'suggestion' }>(`/calls/${callId}/suggest`, {})) }
+    catch (e) {
+      if (e instanceof ApiError && ['ai-off', 'ai-limit', 'live-off'].includes(e.code)) setNo(e.message); else if (!(e instanceof ApiError && e.code === 'wait')) toast((e as Error).message)
+      if (!(e instanceof ApiError) || e.code === 'ai-down') setUntil(0) // the server frees the call's turn when the service was the problem
+    } finally { setBusy(false) }
   }
   const wait = until > Date.now(), why = !on ? 'AI answers are off for your company.' : no || (off ? 'Live text is off.' : busy ? '' : wait ? 'You can ask again in a few seconds.' : !heard ? 'Available once something is said.' : '')
   return <div className="row nowrap"><Btn icon={Sparkles} disabled={!on || !!no || off || busy || wait || !heard} onClick={() => void ask()}>{busy ? 'Thinking' : 'Suggest an answer'}</Btn><small>{why}</small></div>

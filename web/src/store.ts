@@ -127,7 +127,7 @@ export function onLive(event: string, data: unknown) {
     if (event === 'live') { const l = data as LiveLine; if (!t.lines.some(x => x.at === l.at && x.who === l.who && x.text === l.text)) live[d.callId] = { ...t, lines: [...t.lines, l].sort((a, b) => a.at - b.at).slice(-200) } }
     else if (event === 'live-paused') live[d.callId] = { ...t, paused: (data as { reason: PauseReason }).reason }
     else if (event === 'live-resumed') live[d.callId] = { ...t, paused: undefined }
-    else if (event === 'live-hint') { const h = data as { cardId?: string; text: string; kind?: 'suggestion' }; if (!t.hints.some(x => x.key === h.cardId || (h.kind && x.text === h.text))) live[d.callId] = { ...t, hints: [...t.hints, { key: h.cardId ?? 's' + Date.now(), text: h.text, kind: h.kind ?? ('hint' as const) }].slice(-10) } }
+    else if (event === 'live-hint') { const h = data as { cardId?: string; id?: string; text: string; kind?: 'suggestion' }, key = h.cardId ?? h.id ?? String(Math.random()); if (!t.hints.some(x => x.key === key)) live[d.callId] = { ...t, hints: [...t.hints, { key, text: h.text, kind: h.kind ?? ('hint' as const) }].slice(-10) } }
     return { live }
   })
 }

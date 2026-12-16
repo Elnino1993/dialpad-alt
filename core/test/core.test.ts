@@ -2806,18 +2806,24 @@ test('suggest: only the call’s agent asks, with AI and live text on, within th
   assert.equal((await ask(ann, randomUUID())).statusCode, 404); assert.equal(asked.length, 0)
   // A supervisor who starts listening gets the recent lines, but never the agent's suggestion.
   await listen(sue, co.users[0]); await until(() => s.sue.of('live').length === 2, 'recent lines on listening'); assert.deepEqual(s.sue.of('live'), s.ann.of('live'))
-  const r = await ask(ann, x.id); assert.equal(r.statusCode, 200); assert.deepEqual(r.json(), { text: 'We move pianos every day.' })
+  const r = await ask(ann, x.id), got = r.json(); assert.equal(r.statusCode, 200); assert.deepEqual([got.callId, got.text, got.kind], [x.id, 'We move pianos every day.', 'suggestion']); assert.match(got.id, /^[0-9a-f-]{36}$/)
   assert.deepEqual(asked, [[{ who: 'customer', text: 'My card is [number removed], can you move a piano?' }, { who: 'agent', text: 'Yes, we can.' }]], 'the last lines, labelled, numbers hidden')
-  await until(() => s.ann.of('live-hint').length === 1); assert.deepEqual(s.ann.of('live-hint'), [{ callId: x.id, text: 'We move pianos every day.', kind: 'suggestion' }]); await wait(50); assert.deepEqual(s.sue.of('live-hint'), []); assert.deepEqual(s.bob.of('live-hint'), []); calls.stopMonitor(sue)
+  await until(() => s.ann.of('live-hint').length === 1); assert.deepEqual(s.ann.of('live-hint'), [got]); await wait(50); assert.deepEqual(s.sue.of('live-hint'), []); assert.deepEqual(s.bob.of('live-hint'), []); calls.stopMonitor(sue)
   assert.deepEqual(await code(ann, x.id), [429, 'wait'], 'once per 20 s per call'); assert.equal(asked.length, 1)
-  const spent = await t.admin('select * from ai_spend'); assert.deepEqual(spent.map(x => [x.tenant_id, x.kind, x.model, Number(x.cost)]), [[co.id, 'suggestion', 'claude-opus-5-5', .4]]); assert.deepEqual(Object.keys(spent[0]).sort(), ['at', 'cost', 'id', 'kind', 'model', 'tenant_id'], 'the price only')
+  const spent = await t.admin('select * from ai_spend'); assert.deepEqual(spent.map(x => [x.tenant_id, x.call_id, x.kind, x.model, Number(x.cost)]), [[co.id, x.id, 'suggestion', 'claude-opus-5-5', .4]]); assert.deepEqual(Object.keys(spent[0]).sort(), ['at', 'call_id', 'cost', 'id', 'kind', 'model', 'tenant_id'], 'the price only')
   assert.equal((await t.admin("select count(*)::int n from audit_log where detail::text ~ 'piano'"))[0].n, 0)
-  // A refusal still costs money; it is counted with no model.
+  // An outage frees the call's turn at once; a refusal costs money, is counted with no model, and keeps the turn.
   const c2 = await calls.dial({ id: co.users[1], tenantId: co.id }, '+13055550124', why); await esl.answer('browser/' + sipUser(co.users[1])); const cust2 = await esl.answer('gateway'); await until(() => esl.streams.has(cust2))
   const ws2 = (await fakeAudioSender(esl.streams.get(cust2)!.url, stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(0))))!; ctx.after(() => ws2.close()); await until(() => h.recent(c2.id).length === 1)
-  assert.equal((await ask(ann, c2.id)).statusCode, 404, 'not her call'); fail = new Unusable('refusal', .05); assert.deepEqual(await code(boss, c2.id), [502, 'ai']); fail = null
+  assert.equal((await ask(ann, c2.id)).statusCode, 404, 'not her call'); fail = new Unavailable('The service does not answer.'); assert.deepEqual(await code(boss, c2.id), [503, 'ai-down']); assert.equal((await t.admin('select 1 from ai_spend')).length, 1, 'nothing spent')
+  fail = new Unusable('refusal', .05); assert.deepEqual(await code(boss, c2.id), [502, 'ai'], 'asked again at once'); fail = null; assert.deepEqual(await code(boss, c2.id), [429, 'wait'])
   assert.deepEqual((await t.admin('select model, cost::float from ai_spend order by at')).map(x => [x.model, x.cost]), [['claude-opus-5-5', .4], [null, .05]])
   assert.equal((await boss.get('/api/admin/ai')).json().spentToday, .45, 'the admin sees it in today’s AI spending')
+  // An answer is still given when its price cannot be written.
+  await calls.hangup(co.users[1], c2.id); const c3 = await calls.dial({ id: co.users[1], tenantId: co.id }, '+13055550124', why); await esl.answer('browser/' + sipUser(co.users[1])); const cust3 = await esl.answer('gateway'); await until(() => esl.streams.has(cust3))
+  const ws3 = (await fakeAudioSender(esl.streams.get(cust3)!.url, stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(0))))!; ctx.after(() => ws3.close()); await until(() => h.recent(c3.id).length === 1)
+  await t.admin('revoke insert on ai_spend from switchyard_app'); try { const r3 = await ask(boss, c3.id); assert.equal(r3.statusCode, 200); assert.equal(r3.json().text, 'We move pianos every day.') } finally { await t.admin('grant insert on ai_spend to switchyard_app') }
+  assert.equal((await t.admin('select 1 from ai_spend')).length, 2)
   // The limit is the one the summaries use: suggestions count toward it there too.
   await t.admin("insert into ai_spend (tenant_id, kind, cost) values ($1, 'suggestion', .55)", [co.id]); assert.deepEqual(await code(ann, x.id), [409, 'ai-limit'])
   const body = 'We would like to move a piano and many boxes. '.repeat(6), y = (await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, status, user_id, answered_at, started_at, ended_at) values ($1,'in',$2,$3,'bulkvs','answered',$4, now(), now(), now()) returning id", [co.id, CUSTOMER, LINE, co.users[0]]))[0].id
@@ -2828,5 +2834,18 @@ test('suggest: only the call’s agent asks, with AI and live text on, within th
   await calls.stopLiveText(co.id); await until(() => s.ann.of('live-paused').length === 1); assert.deepEqual(await code(ann, x.id), [409, 'live-off'])
   await listen(sue, co.users[0]); await until(() => s.sue.of('live-paused').length === 1, 'off for a late listener'); assert.deepEqual(s.sue.of('live-paused'), [{ callId: x.id, reason: 'off' }]); assert.equal(s.sue.of('live').length, 2, 'the lines were dropped with the stream')
   assert.deepEqual(h.recent(x.id), [], 'nothing kept once live text is off')
-  calls.stopMonitor(sue); await calls.hangup(co.users[0], x.id); await calls.hangup(co.users[1], c2.id); await closeAll()
+  calls.stopMonitor(sue); await calls.hangup(co.users[0], x.id); await calls.hangup(co.users[1], c3.id); await closeAll()
+})
+test('suggest: the price of a suggested answer shows on the usage page with its call, in the operator’s AI cost of the company and in the Money margin; the button is off without an API key', async ctx => {
+  const day = new Date().toISOString().slice(0, 10), y = (await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, status, user_id, department_id, started_at, answered_at, ended_at, cost_estimate) values ($1,'in',$2,$3,'bulkvs','answered',$4,$5, now(), now(), now(), 0) returning id", [co.id, CUSTOMER, LINE, co.users[0], co.dept]))[0].id
+  ctx.after(async () => { await t.admin('delete from ai_spend'); await t.admin('delete from calls where id = $1', [y]); await t.admin('update users set operator_role = null where id = $1', [co.users[0]]); await t.admin('delete from user_totp where user_id = $1', [co.users[0]]); await t.admin('update tenants set ai_enabled = false, live_text = false'); await role('ann', 'agent') })
+  await t.admin("insert into ai_spend (tenant_id, call_id, kind, model, cost) values ($1,$2,'suggestion','claude-opus-5-5',.3), ($3,null,'suggestion','claude-opus-5-5',.7)", [co.id, y, other.id])
+  await role('ann', 'admin'); const app = web({ suggest: async () => ({ text: 'x', model: 'm', cost: 0 }) }), ann = await client(app, 'ann@example.com'); ctx.after(() => app.close())
+  const u = (await ann.get(`/api/admin/usage?from=${day}&to=${day}`)).json(); assert.equal(u.days.reduce((n: number, d: any) => n + d.ai, 0), .3, 'with its call, only this company');
+  await t.admin('update tenants set ai_enabled = true, live_text = true where id = $1', [co.id]); assert.equal((await ann.state()).company.liveAi, true)
+  const bare = web(), ann2 = await client(bare, 'ann@example.com'); ctx.after(() => bare.close()); assert.equal((await ann2.state()).company.liveAi, false, 'no API key on the server')
+  await t.admin("update users set operator_role = 'owner' where id = $1", [co.users[0]]); await t.admin("insert into user_totp (user_id, secret, confirmed) values ($1, 'x', true) on conflict (user_id) do update set confirmed = true", [co.users[0]])
+  const list = await t.db.system('select id, ai from desk_companies($1)', [co.users[0]]); assert.equal(list.find(c => c.id === co.id)?.ai, .3); assert.equal(list.find(c => c.id === other.id)?.ai, .7)
+  const m = (await t.db.system('select desk_money($1,$2,$3) m', [co.users[0], day, new Date(Date.now() + 864e5).toISOString().slice(0, 10)]))[0].m, a = m.companies.find((c: any) => c.id === co.id)
+  assert.equal(Number(a.aiCost), .3); assert.equal(Number(a.margin), Math.round((a.netCents / 100 - Number(a.carrierCost) - .3) * 100) / 100, 'the margin takes it off')
 })
