@@ -29,7 +29,7 @@ const vault = new Vault(env('APP_SECRET'))
 const pay = (() => { try { return paymentsFromEnv() } catch (e) { console.error((e as Error).message); process.exit(1) } })()
 // With payments on, sign-up links and payment warnings must reach people.
 if (!process.env.MAIL_URL && pay) { console.error('Missing MAIL_URL in the environment: with STRIPE_SECRET set, mail must really be sent'); process.exit(1) }
-if (!process.env.MAIL_URL) console.warn('MAIL_URL is empty: mail is only written to the log')
+if (!process.env.MAIL_URL) console.warn('WARNING: MAIL_URL is empty, so no mail is sent. Invitation and password reset links are written only to this log, and anyone who can read the log can use them to sign in as that person.')
 const mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${domain}>`)
 const web = build(db, calls, logins, { origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, mail, operatorMail: process.env.OPERATOR_MAIL || undefined })
 calls.on('ended', missedNotices(db, mail, 'https://' + domain))
@@ -48,7 +48,8 @@ setTimeout(tidy, 60_000).unref(); setInterval(tidy, 3600_000).unref()
 const bill = () => billingClock(db, pay, mail).then(r => { if (r.held || r.suspended || r.graduated) console.log(`billing: ${r.held} held, ${r.suspended} paused, ${r.graduated} graduated`) }).catch(e => console.error('billing clock:', e.message))
 setTimeout(bill, 90_000).unref(); setInterval(bill, 3600_000).unref()
 const reports = () => sendReports(db, mail, 'https://' + domain).then(n => { if (n) console.log(`reports: ${n} mailed`) }).catch(e => console.error('reports:', e.message))
-setTimeout(reports, 120_000).unref(); setInterval(reports, 3600_000).unref()
+// At about a minute past each full hour, so a report set for 8 AM arrives at about 8:01.
+setTimeout(() => { void reports(); setInterval(reports, 3600_000).unref() }, 3600_000 - Date.now() % 3600_000 + 60_000).unref()
 const late = () => lateTasks(db, (t, ids) => calls.emit('tasks', t, ids)).catch(e => console.error('tasks:', e.message))
 setInterval(late, 60_000).unref()
 const stop = () => {

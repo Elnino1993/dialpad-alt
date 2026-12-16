@@ -46,8 +46,13 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks, ma
   root.register(async app => {
     app.addHook('preHandler', async (req, reply: FastifyReply) => { if (req.user?.role !== 'admin') return reply.code(403).send({ code: 'role', message: 'Only admins can change company settings.' }) })
     const me = (r: { user?: Person }) => r.user!
-    /** After the change is saved. Never awaited and never fails the request: the admin still has the link on screen. */
-    const mailLink = (u: Person, userId: string, t: string) => sendLater('invitation mail', async () => { const p = (await db.tenant(u.tenantId, q => q('select u.name, u.email, (select name from tenants) company from users u where u.id = $1', [userId])))[0]; if (p) await inviteMail(mail, origin, p as { email: string; name: string }, p.company, t, INVITE_HOURS) })
+    /** After the change is saved. Never awaited and never fails the request: the admin still has the link on screen.
+     * One lookup, then one mail after another, so an import of 200 people is not a burst. A failed mail does not stop the rest. */
+    const mailLinks = (u: Person, links: [string, string][]) => { if (links.length) sendLater('invitation mail', async () => {
+      const found = await db.tenant(u.tenantId, q => q('select u.id, u.name, u.email, (select name from tenants) company from users u where u.id = any($1)', [links.map(l => l[0])]))
+      for (const [id, t] of links) { const p = found.find(x => x.id === id); if (p) await inviteMail(mail, origin, p as { email: string; name: string }, p.company, t, INVITE_HOURS).catch(e => console.error('invitation mail:', e.message)) }
+    }) }
+    const mailLink = (u: Person, userId: string, t: string) => mailLinks(u, [[userId, t]])
     /** Every change goes through here: one transaction, one audit entry, then everyone's screen refreshes. */
     const change = async <T>(u: Person, action: string, detail: object, fn: (q: Query) => Promise<T>): Promise<T> => {
       const r = await db.tenant(u.tenantId, async q => {
@@ -108,7 +113,7 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks, ma
           }
         } return { people: out, hours: INVITE_HOURS }
       })
-      for (const [id, l] of ids) mailLink(u, id, l); return r
+      mailLinks(u, ids); return r
     })
     app.patch<{ Params: { id: string }; Body: { name?: string; email?: string; role?: string; deptIds?: string[]; active?: boolean; officeId?: string | null; extension?: string; skills?: string[]; teamOnly?: boolean } }>('/api/admin/people/:id', { schema: { params: idParams, body: body([], { name: str(120, 1), email, role, deptIds: ids, officeId: dept, extension: ext, skills, teamOnly: { type: 'boolean' }, active: { type: 'boolean' } }, 1) } }, async req => {
       const u = me(req), id = req.params.id, b = req.body

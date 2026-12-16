@@ -3,7 +3,7 @@ import { NavLink, Navigate, useParams } from 'react-router-dom'
 import { LogOut, Mic } from 'lucide-react'
 import { Settings } from '../components/forms'
 import { Avatar, Btn, Field, Page, Toggle } from '../components/ui'
-import { MyLine, MyShift } from '../live/MyLine'
+import { MailMissed, MyLine, MyShift } from '../live/MyLine'
 import { Report } from '../live/Report'
 import { SignInSettings } from '../live/SecondStep'
 import { install, installed, useOffer } from '../live/install'
@@ -39,7 +39,7 @@ function Desktop() {
   const offer = useOffer(), [bell, setBell] = useSetting('me.bell', 'normal'), [, again] = useState(0), allowed = typeof Notification !== 'undefined' ? Notification.permission : 'denied'
   return <><section className="panel"><div className="setrow" style={{ cursor: 'default' }}><span><b>Install on this computer</b><small>{installed() ? 'You are using the installed program.' : offer ? 'A window of its own and an icon on the desktop. Keep it open to receive calls.' : 'In Chrome or Edge, choose “Install” at the right end of the address bar. In Safari, choose File, then Add to Dock.'}</small></span>{offer && !installed() && <Btn onClick={() => void install().then(ok => ok && toast('Installed. Open it from the desktop or the Start menu.'))}>Install</Btn>}</div>
     <div className="setrow" style={{ cursor: 'default' }}><span><b>Show incoming calls over other windows</b><small>{allowed === 'granted' ? 'On. Calls appear even when this window is in the background.' : allowed === 'denied' ? 'Blocked. Allow notifications for this site in the browser settings.' : 'Off. You could miss a call while you work in another window.'}</small></span>{allowed === 'default' && <Btn kind="primary" onClick={() => void Notification.requestPermission().then(() => again(x => x + 1))}>Turn on</Btn>}</div>
-    <label className="setrow"><span><b>Ringing sound</b><small>Plays on this computer when a call comes in.</small></span><select value={bell} onChange={e => setBell(e.target.value)}><option value="off">Off</option><option value="quiet">Quiet</option><option value="normal">Normal</option><option value="loud">Loud</option></select></label></section></>
+    <label className="setrow"><span><b>Ringing sound</b><small>Plays on this computer when a call comes in.</small></span><select value={bell} onChange={e => setBell(e.target.value)}><option value="off">Off</option><option value="quiet">Quiet</option><option value="normal">Normal</option><option value="loud">Loud</option></select></label></section><MailMissed /></>
 }
 export default function Personal() {
   const { section = 'profile' } = useParams(), me = useStore(s => s.users.find(u => u.id === ME)!), [dark, setDark] = useSetting('dark', false), tab = tabs.find(t => t[0] === section)
