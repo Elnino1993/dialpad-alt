@@ -11,8 +11,8 @@ import { soundProblem } from './sounds.ts'
 import { DEFAULT_TEXT, MAX_TEXT, type Speak } from './voice.ts'
 import type { Check } from './watch.ts'
 
-/** reload: everyone in the company fetches fresh data. kick: this person is signed out of the phone and the event stream at once. */
-export interface AdminHooks { speak: Speak; system(): Promise<Check[]>; reload(tenantId: string): void; kick(userId: string): void; reconnect(userId: string): void }
+/** reload: everyone in the company fetches fresh data. kick: this person is signed out of the phone and the event stream at once. removed: they left the company, so they leave its rooms too. */
+export interface AdminHooks { speak: Speak; system(): Promise<Check[]>; reload(tenantId: string): void; kick(userId: string): void; reconnect(userId: string): void; removed(userId: string): Promise<void> }
 class Refused extends Error { statusCode: number; constructor(message: string, statusCode = 409) { super(message); this.statusCode = statusCode } }
 
 const str = (maxLength: number, minLength = 0) => ({ type: 'string', maxLength, minLength }), uuid = { type: 'string', format: 'uuid' }, ids = { type: 'array', maxItems: 500, uniqueItems: true, items: uuid }, role = { enum: ['agent', 'supervisor', 'admin'] }
@@ -46,7 +46,7 @@ export function inviteRoutes(app: FastifyInstance, db: Db) {
 export const readAdmin = async (q: Query) => { const holidays = await q("select id, name, to_char(date, 'YYYY-MM-DD') date, yearly, office_id \"officeId\" from holidays order by date"), tz = (await q('select tz from tenants'))[0].tz, offices = await q('select id, name, tz, record from offices order by name'); return { offices,
       holidays, texts: DEFAULT_TEXT,
       company: (await q(`select name, max_calls "maxCalls", max_calls_per_minute "perMinute", max_spend_per_day::float "maxSpend", calling_enabled "callingEnabled", calls_ceiling "callsCeiling", spend_ceiling::float "spendCeiling", can_add_numbers "canAddNumbers", hidden_callers "hiddenCallers", tz, drop_text "dropText", survey_enabled "surveyOn", survey_text "surveyText", require_totp "requireTotp", keep_recordings_days "keepDays", call_from "callFrom", call_to "callTo", max_attempts "maxAttempts", wrap_seconds "wrapSecs",
-        (select coalesce(sum(cost_estimate), 0)::float from calls where started_at > now() - interval '24 hours') "spentToday" from tenants`))[0],
+        (select coalesce(sum(cost_estimate), 0)::float from calls where started_at > now() - interval '24 hours' and not room_line) "spentToday" from tenants`))[0],
       owner: (await q('select id, name from users where owner'))[0] ?? null,
       people: await q(`select u.id, u.name, u.email, u.role, u.owner, u.team_only "teamOnly", u.active, u.office_id "officeId", coalesce(u.extension, '') extension, u.skills, coalesce((select confirmed from totp_get(u.id)), false) totp, coalesce((select json_agg(m.department_id) from department_members m where m.user_id = u.id), '[]') "deptIds" from users u order by u.active desc, u.name`),
       departments: (await q(`select d.id, d.name, d.ring_seconds "ringSecs", d.hours, d.closed_department_id "closedTo", d.greeting, d.closed_text "closedText", d.menu_text "menuText", d.menu, d.ring_mode "ringMode", d.wait_seconds "waitSecs", d.wait_text "waitText", d.offer_callback "callBack", d.record, d.areas, d.office_id "officeId", coalesce(d.extension, '') extension, d.skill_wait "skillWait", coalesce((select json_agg(m.user_id order by m.position, m.user_id) from department_members m where m.department_id = d.id), '[]') "memberIds" from departments d order by d.name`)).map(d => ({ ...d, open: isOpen(d.hours, (holidays as (Holiday & { officeId: string | null })[]).filter(h => !h.officeId || h.officeId === d.officeId), offices.find(o => o.id === d.officeId)?.tz ?? tz) })),
@@ -142,7 +142,7 @@ export function adminRoutes(root: FastifyInstance, db: Db, hooks: AdminHooks, ma
         if (b.active === false) { await q('update tasks set owner_id = null where owner_id = $1 and done_at is null', [id]); await q("update automations set assign = 'nobody', user_id = null where user_id = $1", [id]) }
         await keepAdmin(q); if (b.active === false) await q('select sign_out_user($1)', [id]); return old
       })
-      if (b.active === false) hooks.kick(id); else if (b.role && b.role !== before.role) hooks.reconnect(id) // the open stream still carries the old rights
+      if (b.active === false) { hooks.kick(id); await hooks.removed(id) } else if (b.role && b.role !== before.role) hooks.reconnect(id) // the open stream still carries the old rights
       return { ok: true }
     })
     // Only the owner, and only to an active person of the same company. They become an admin, the old owner stays one.

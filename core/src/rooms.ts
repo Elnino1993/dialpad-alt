@@ -69,13 +69,14 @@ export function roomRoutes(app: FastifyInstance, db: Db, calls: Calls) {
     })
   })
   app.delete<{ Params: { id: string } }>('/api/rooms/:id', { schema: { params: idParams } }, async req => {
-    const u = me(req); return db.tenant(u.tenantId, async q => { const r = await room(q, u, req.params.id, false); await q('delete from conference_rooms where id = $1', [r.id]); await audit(q, u, 'room_deleted', { id: r.id, name: r.name }); return { ok: true } })
+    const u = me(req); await db.tenant(u.tenantId, async q => { const r = await room(q, u, req.params.id, false); await q('delete from conference_rooms where id = $1', [r.id]); await audit(q, u, 'room_deleted', { id: r.id, name: r.name }) })
+    await calls.endRoom(u.tenantId, req.params.id, 'ROOM_DELETED'); return { ok: true } // its calls and recording keep their rows, without the room
   })
   // Who knew the old room number can no longer dial into the room.
   app.post<{ Params: { id: string } }>('/api/rooms/:id/code', { schema: { params: idParams } }, async req => {
     const u = me(req); return db.tenant(u.tenantId, async q => { await lock(q, u); const r = await room(q, u, req.params.id), code = await freeCode(q); await q('update conference_rooms set code = $2 where id = $1', [r.id, code]); await audit(q, u, 'room_code_changed', { id: r.id, name: r.name }); return { code } })
   })
-  /** hostPin null takes the host PIN away. A new guest PIN also ends a dial-in lock: guesses at the old one no longer matter. */
+  /** hostPin null takes the host PIN away. A new guest PIN also ends a dial-in lock and forgets the wrong PINs counted so far: guesses at the old one no longer matter. */
   app.put<{ Params: { id: string }; Body: { guestPin?: string; hostPin?: string | null } }>('/api/rooms/:id/pins', { schema: { params: idParams, body: body([], { guestPin: pin, hostPin: { anyOf: [pin, { type: 'null' }] } }) } }, async req => {
     const u = me(req), b = req.body; if (b.guestPin && b.guestPin === b.hostPin) throw new Refused(SAME)
     const guest = b.guestPin ? await hashPin(b.guestPin) : null, host = b.hostPin ? await hashPin(b.hostPin) : null // before the row is locked: hashing is slow on purpose
@@ -83,6 +84,7 @@ export function roomRoutes(app: FastifyInstance, db: Db, calls: Calls) {
       const r = await room(q, u, req.params.id)
       if ((b.hostPin && !b.guestPin && await checkPin(r.guest_pin_hash, b.hostPin)) || (b.guestPin && b.hostPin === undefined && await checkPin(r.host_pin_hash, b.guestPin))) throw new Refused(SAME)
       await q('update conference_rooms set guest_pin_hash = coalesce($2, guest_pin_hash), host_pin_hash = case when $3 then $4 else host_pin_hash end, locked_until = case when $2 is null then locked_until end where id = $1', [r.id, guest, b.hostPin !== undefined, host])
+      if (guest) await q('delete from room_pin_failures where room_id = $1', [r.id])
       await audit(q, u, 'room_pins_changed', { id: r.id, name: r.name, ...(b.guestPin ? { guest: 'set' } : {}), ...(b.hostPin !== undefined ? { host: b.hostPin ? 'set' : 'removed' } : {}) }); return { ok: true }
     })
   })
@@ -111,7 +113,7 @@ export function roomRoutes(app: FastifyInstance, db: Db, calls: Calls) {
     const u = me(req); return db.tenant(u.tenantId, async q => {
       const r = (await q('select id, owner_id from conference_rooms where id = $1', [req.params.id]))[0]; if (!r) throw new Refused('Room not found.', 404)
       if (!admin(u) && r.owner_id !== u.id) throw new Refused('Only admins and the room’s owner can hear its recordings.', 403)
-      return { recordings: await q('select id, started_at "startedAt", ended_at "endedAt" from room_recordings where room_id = $1 order by started_at desc limit 200', [r.id]) }
+      return { recordings: await q('select id, started_at "startedAt", ended_at "endedAt" from room_recordings where room_id = $1 and ended_at is not null order by started_at desc limit 200', [r.id]) }
     })
   })
 }

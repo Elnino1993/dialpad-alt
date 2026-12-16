@@ -48,7 +48,7 @@ export function missedNotices(db: Db, mail: Mailer, origin: string) {
     const found = await db.tenant(tenantId, async q => {
       const c = (await q(`select k.id, k.customer, k.line, k.direct_user_id, k.department_id, k.user_id, k.started_at, o.name contact, d.name dept, n.tz,
         (select left(x.body, 300) from transcripts x where x.call_id = k.id and x.status = 'done' and x.body <> '') said
-        from calls k join tenants n on n.id = k.tenant_id left join contacts o on o.phone = k.customer left join departments d on d.id = k.department_id where k.id = $1 and k.direction = 'in'
+        from calls k join tenants n on n.id = k.tenant_id left join contacts o on o.phone = k.customer left join departments d on d.id = k.department_id where k.id = $1 and k.direction = 'in' and not k.room_line
         and not (k.status = 'abandoned' and (k.ended_at < k.started_at + interval '5 seconds' or k.hangup_cause = 'GONE_BEFORE_HANDOVER'))`, [callId]))[0]
       if (!c) return null
       // The person the call was for; otherwise everyone in its department; otherwise the one person it rang.
