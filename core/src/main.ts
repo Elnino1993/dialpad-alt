@@ -9,6 +9,7 @@ import { housekeeping } from './housekeeping.ts'
 import { mailer } from './mail.ts'
 import { missedNotices } from './notices.ts'
 import { paymentsFromEnv } from './billing/payments.ts'
+import { sendReports } from './reports.ts'
 import { billingClock } from './billing/clock.ts'
 import { withSounds } from './sounds.ts'
 import { lateTasks } from './tasks.ts'
@@ -46,6 +47,8 @@ const tidy = () => housekeeping(db, recordingsDir).then(r => { if (r.removed || 
 setTimeout(tidy, 60_000).unref(); setInterval(tidy, 3600_000).unref()
 const bill = () => billingClock(db, pay, mail).then(r => { if (r.held || r.suspended || r.graduated) console.log(`billing: ${r.held} held, ${r.suspended} paused, ${r.graduated} graduated`) }).catch(e => console.error('billing clock:', e.message))
 setTimeout(bill, 90_000).unref(); setInterval(bill, 3600_000).unref()
+const reports = () => sendReports(db, mail, 'https://' + domain).then(n => { if (n) console.log(`reports: ${n} mailed`) }).catch(e => console.error('reports:', e.message))
+setTimeout(reports, 120_000).unref(); setInterval(reports, 3600_000).unref()
 const late = () => lateTasks(db, (t, ids) => calls.emit('tasks', t, ids)).catch(e => console.error('tasks:', e.message))
 setInterval(late, 60_000).unref()
 const stop = () => {

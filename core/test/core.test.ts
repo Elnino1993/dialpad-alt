@@ -28,6 +28,7 @@ import { claude, grade, insightNext, question, Unavailable, Unusable, type Answe
 import { dialogue, hideNumbers, transcribeNext, type Hear } from '../src/transcribe.ts'
 import { mailer, MemoryMailer } from '../src/mail.ts'
 import { missedNotices } from '../src/notices.ts'
+import { sendReports } from '../src/reports.ts'
 import { billableMinutes } from '../src/billing/minutes.ts'
 import { FakeEsl, FakePayments, fakeSpeak, testDb, until, wait } from './helpers.ts'
 import { refusedByStripe, stripePayments } from '../src/billing/payments.ts'
@@ -1397,4 +1398,37 @@ test('fake Stripe of the stand: the real adapter makes a plan, a sign-up pays on
     await t.admin('delete from signups'); await t.admin('update tenants set plan_id = null, pending_plan_id = null'); await t.admin('delete from plans'); await t.admin('delete from user_totp'); await t.admin('update users set operator = false')
     await app.close(); fake.closeAllConnections(); fake.close()
   }
+})
+test('mail reports: due at the local hour (winter and summer), once, weekly on its weekday, active recipients of the company only, admins only', async () => {
+  const mail = new MemoryMailer(), app = build(t.db, calls, new SipLogins('phone.test'), { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k'), mail })
+  await role('ann', 'admin'); await role('bob', 'agent'); await role('eve', 'admin'); const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com')
+  const at = (s: string) => new Date(s), run = (s: string) => sendReports(t.db, mail, ORIGIN, at(s)), clean = () => t.admin('delete from report_schedules')
+  const mine: string[] = [], call = async (user: string, started: string, secs: number, cost: number) => mine.push((await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, status, user_id, started_at, answered_at, ended_at, cost_estimate) values ($1,'out',$2,$3,'bulkvs','answered',$4,$5::timestamptz,$5::timestamptz,$5::timestamptz + make_interval(secs => $6),$7) returning id", [co.id, CUSTOMER, LINE, user, started, secs, cost]))[0].id)
+  await clean()
+  try {
+    assert.equal((await bob.post('/api/admin/report-schedules', { kind: 'team', every: 'day', hour: 8, recipients: [co.users[0]] })).statusCode, 403); assert.equal((await bob.get('/api/admin/report-schedules')).statusCode, 403); assert.equal((await bob.del('/api/admin/report-schedules/' + randomUUID())).statusCode, 403)
+    const bad = (b: object) => ann.post('/api/admin/report-schedules', b).then(r => r.statusCode), ok = { kind: 'team', every: 'day', hour: 8, recipients: [co.users[0], co.users[1]] }
+    assert.equal(await bad({ ...ok, recipients: [other.users[0]] }), 400, 'a person of another company'); assert.equal(await bad({ ...ok, recipients: [randomUUID()] }), 400); assert.equal(await bad({ ...ok, every: 'week' }), 400, 'weekly needs a weekday'); assert.equal(await bad({ ...ok, weekday: 2 }), 400, 'daily has none')
+    for (const x of [{ hour: 24 }, { kind: 'x' }, { recipients: [] }, { weekday: 8, every: 'week' }]) assert.equal(await bad({ ...ok, ...x }), 400, JSON.stringify(x))
+    const daily = (await ann.post('/api/admin/report-schedules', ok)).json(), weekly = (await ann.post('/api/admin/report-schedules', { kind: 'usage', every: 'week', weekday: 3, hour: 8, recipients: [co.users[0]] })).json()
+    assert.deepEqual((await ann.get('/api/admin/report-schedules')).json().schedules.map((s: any) => s.id), [daily.id, weekly.id])
+    // Monday 11 January 2027 in New York: 5 minutes by Ann at $0.12; Tuesday 5 January: 3 minutes by Ann at $0.50 for the weekly usage.
+    await call(co.users[0], '2027-01-11T15:00:00Z', 300, 0.12); await call(co.users[0], '2027-01-05T15:00:00Z', 180, 0.5)
+    assert.equal(await run('2027-01-12T12:00:00Z'), 0, '7 AM in New York'); assert.equal(mail.sent.length, 0)
+    assert.equal(await run('2027-01-12T13:00:00Z'), 2, '8 AM in winter is 13:00 UTC'); const first = mail.sent.slice(); assert.deepEqual(first.map(m => m.to).sort(), ['ann@example.com', 'bob@example.com']); first.sort((a, b) => a.to < b.to ? -1 : 1)
+    assert.ok(first[0].text.includes(`${ORIGIN}/app.html#/report`) && first[0].text.includes('Mon, Jan 11, 2027') && first[0].subject.includes('Switchyard') && first[0].text.includes('under Admin, then Reports by mail'), first[0].text)
+    assert.match(first[0].text, /ann\s+0\s+1\s+1\s+5\s+0\s+0/, 'the row of the person'); assert.equal(first[0].text.split(ORIGIN).length, 2, 'one link')
+    assert.equal(await run('2027-01-12T13:30:00Z'), 0, 'the same hour again'); assert.equal((await Promise.all([run('2027-01-13T13:00:00Z'), run('2027-01-13T13:05:00Z')])).reduce((a, b) => a + b, 0), 3, 'two runs at once: the daily mail twice and the weekly once')
+    const usage = mail.sent.find(m => m.subject.includes('weekly usage report'))!; assert.equal(mail.sent.length, 5); assert.deepEqual([usage.to, mail.sent.filter(m => m.subject.includes('weekly')).length], ['ann@example.com', 1])
+    assert.ok(usage.text.includes('Mon, Jan 4, 2027 to Sun, Jan 10, 2027') && usage.text.includes(`${ORIGIN}/app.html#/admin/usage`) && usage.text.includes('Estimated cost: $0.50') && /Outgoing\s+1\s+3/.test(usage.text), usage.text)
+    assert.equal(await run('2027-01-14T13:00:00Z'), 2, 'Thursday: only the daily report'); assert.equal(await run('2027-01-20T13:00:00Z'), 3, 'next Wednesday: both'); assert.equal(await run('2027-01-20T14:00:00Z'), 0)
+    assert.equal(await run('2027-07-13T13:00:00Z'), 0, '9 AM in summer'); mail.sent.length = 0
+    assert.equal(await run('2027-07-13T12:00:00Z'), 2, '8 AM in summer is 12:00 UTC'); assert.equal(await run('2027-07-13T12:40:00Z'), 0)
+    await role('bob', 'agent'); await t.admin('update users set active = false where id = $1', [co.users[1]]); mail.sent.length = 0
+    assert.equal(await run('2027-07-14T12:00:00Z'), 2, 'Wednesday summer: the daily mail to Ann and the weekly one'); assert.deepEqual(mail.sent.map(m => m.to).sort(), ['ann@example.com', 'ann@example.com'], 'the deactivated person is skipped')
+    assert.equal((await ann.post('/api/admin/report-schedules', { ...ok, recipients: [co.users[1]] })).statusCode, 400, 'a deactivated person cannot be chosen')
+    await t.admin('update users set active = true where id = $1', [co.users[1]]); mail.send = async () => { throw new Error('smtp down') }; assert.equal(await run('2027-07-15T12:00:00Z'), 0, 'a failing mail is logged and changes nothing else'); mail.send = MemoryMailer.prototype.send
+    assert.equal((await ann.del('/api/admin/report-schedules/' + daily.id)).statusCode, 200); assert.equal((await ann.del('/api/admin/report-schedules/' + daily.id)).statusCode, 404); assert.equal((await t.admin("select count(*)::int n from audit_log where action in ('report_added','report_deleted')"))[0].n, 3)
+    await clean(); for (let i = 0; i < 10; i++) assert.equal(await bad({ ...ok, hour: i }), 200); assert.equal(await bad({ ...ok, hour: 11 }), 409, 'at most ten')
+  } finally { await clean(); await t.admin('delete from calls where id = any($1)', [mine]); await t.admin("delete from audit_log where action in ('report_added','report_deleted')"); await t.admin('update users set active = true'); await app.close() }
 })

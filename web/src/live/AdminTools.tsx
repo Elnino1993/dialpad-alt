@@ -55,3 +55,29 @@ export function ImportPeople({ departments, onClose }: { departments: string[]; 
   return <Dialog title="Add people from a list" onClose={onClose} foot={<Btn kind="primary" disabled={busy || !list.length || list.length > 200} onClick={() => void send()}>Add {list.length || ''} {list.length === 1 ? 'person' : 'people'}</Btn>}>
     <p>Copy the cells from a spreadsheet and paste them here. Columns: name, email, role, department. The last two may be empty.</p><Field label="People" hint={`Up to 200. Roles: agent, supervisor, admin. Departments: ${departments.join(', ') || 'none yet'}. Several departments are separated with ";".`}><textarea autoFocus rows={9} spellCheck={false} placeholder={'Dana Whitlock, dana@example.com, agent, Sales\nLuis Ortega, luis@example.com'} value={text} onChange={e => setText(e.target.value)} /></Field>{list.length > 0 && <small>{list.length} read. First: {[list[0].name, list[0].email, list[0].role || 'agent', list[0].department || 'no department'].join(', ')}</small>}{err && <p role="alert" style={{ color: 'var(--bad)' }}>{err}</p>}</Dialog>
 }
+
+interface Schedule { id: string; kind: 'team' | 'usage'; every: 'day' | 'week'; weekday: number | null; hour: number; recipients: string[] }
+const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
+export function ReportsPage({ d, run }: { d: { people: { id: string; name: string; active: boolean }[]; company: { tz: string } }; run: Run }) {
+  const [list, setList] = useState<{ schedules: Schedule[]; limit: number }>(), [err, setErr] = useState(''), people = d.people.filter(p => p.active)
+  const [kind, setKind] = useState<'team' | 'usage'>('team'), [every, setEvery] = useState<'day' | 'week'>('day'), [weekday, setWeekday] = useState(1), [hour, setHour] = useState(8), [to, setTo] = useState<string[]>([])
+  const load = () => api<{ schedules: Schedule[]; limit: number }>('/admin/report-schedules').then(x => { setList(x); setErr('') }).catch(e => setErr((e as Error).message))
+  useEffect(() => { void load() }, [])
+  const names = (s: Schedule) => s.recipients.map(id => d.people.find(p => p.id === id)?.name ?? 'Someone who left').join(', ')
+  const add = async () => { if (await run(() => api('/admin/report-schedules', { kind, every, ...(every === 'week' && { weekday }), hour, recipients: to }), 'The report is set up.')) { setTo([]); await load() } }
+  const del = async (s: Schedule) => { if (await run(() => api('/admin/report-schedules/' + s.id, undefined, 'DELETE'), 'The report is stopped.')) await load() }
+  return <Page title="Reports by mail" intro={`The team report or the usage figures, mailed on their own to the people you choose. The hour is on your company’s clock (${d.company.tz.replaceAll('_', ' ')}). A daily report covers the day before; a weekly one covers the week before, Monday to Sunday.`}>
+    {err && <p role="alert" style={{ color: 'var(--bad)' }}>{err}</p>}
+    <Table rows={list?.schedules ?? []} empty="No reports by mail yet" cols={[
+      { key: 'k', label: 'Report', render: s => <b>{s.kind === 'team' ? 'Team report' : 'Usage and costs'}</b> },
+      { key: 'w', label: 'When', render: s => `${s.every === 'day' ? 'Every day' : `Every ${DAYS[s.weekday! - 1]}`} at ${HOUR(s.hour)}` },
+      { key: 'to', label: 'Sent to', render: s => names(s) },
+      { key: 'x', label: '', render: s => <Btn kind="quiet" onClick={() => void del(s)}>Stop</Btn> }]} />
+    {(list?.schedules.length ?? 0) < (list?.limit ?? 10) && <section className="panel stack">
+      <div className="row"><Seg label="Report" value={kind} onChange={setKind} options={[['team', 'Team report'], ['usage', 'Usage and costs']]} /><Seg label="How often" value={every} onChange={setEvery} options={[['day', 'Every day'], ['week', 'Every week']]} /></div>
+      <div className="row">{every === 'week' && <Field label="On"><select value={weekday} onChange={e => setWeekday(+e.target.value)}>{DAYS.map((n, i) => <option key={n} value={i + 1}>{n}</option>)}</select></Field>}
+        <Field label="At"><select value={hour} onChange={e => setHour(+e.target.value)}>{Array.from({ length: 24 }, (_, h) => <option key={h} value={h}>{HOUR(h)}</option>)}</select></Field></div>
+      <fieldset style={{ border: 0, padding: 0, margin: 0, display: 'grid', gap: 8 }}><legend style={{ fontWeight: 600, paddingBottom: 6 }}>Send to</legend>{people.map(p => <label className="row nowrap" key={p.id}><input type="checkbox" checked={to.includes(p.id)} onChange={e => setTo(e.target.checked ? [...to, p.id] : to.filter(x => x !== p.id))} />{p.name}</label>)}</fieldset>
+      <div><Btn kind="primary" disabled={!to.length} onClick={() => void add()}>Add report</Btn></div></section>}
+  </Page>
+}
