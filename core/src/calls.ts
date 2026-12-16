@@ -11,6 +11,7 @@ import { Digits, type Dialed } from './digits.ts'
 const CAN_CALL = 'calling_enabled and not billing_hold and suspended_at is null'
 import { deskUser, deviceOf } from './devices.ts'
 import { DEFAULT_TEXT, type Speak } from './voice.ts'
+import { parseLeg, saveLeg, type Side } from './quality.ts'
 import type { Status } from './watch.ts'
 
 export interface Config { sipDomain: string; soundsDir: string; recordingsDir: string; maxCallSeconds: number; speak: Speak; menuWait?: number; digitWait?: number; queueTick?: number; /** When a parked customer rings back. */ parkBack?: number; /** Shorter calls are not rated. */ surveyAfter?: number }
@@ -34,6 +35,8 @@ interface Member { key: string; uuid: string; userId?: string; phone?: string; n
 export interface MemberView { key: string; userId?: string; phone?: string; name: string; state: Member['state']; muted: boolean }
 /** The owner of the call, the customer and up to five more. More voices than that cannot be followed anyway. */
 const ROOM_MAX = 5
+/** Which call and whose side a leg is, for its sound quality when it closes. */
+interface LegRef { tenantId: string; callId: string; side: Side; userId?: string }
 interface Third { userId?: string; phone?: string; name: string; uuid: string; state: 'ringing' | 'talking' | 'together'; stopMusic: () => Promise<unknown>; answeredAt?: number }
 /** later: the customer hung up and keeps the place; we call them when it is their turn. */
 interface Waiting { c: Live; dept: string; since: number; ringing: boolean; later?: boolean; /** The waiting time is over: better anybody than voicemail. */ anyone?: boolean; /** Whether this person may take this caller right now. */ wants(userId: string): boolean }
@@ -68,6 +71,8 @@ const firstTrue = (all: Promise<boolean>[]) => new Promise<boolean>((ok, no) => 
 export class Calls extends EventEmitter {
   private live = new Map<string, Live>()
   private byLeg = new Map<string, string>()
+  /** Legs that left their call but have not closed yet: the call and side they had. */
+  private gone = new Map<string, LegRef>()
   private monitors = new Map<string, Monitor>()
   private online: (userId: string) => boolean = () => false
   private present: (userId: string) => boolean = u => this.online(u)
@@ -92,7 +97,7 @@ export class Calls extends EventEmitter {
   constructor(db: Db, esl: Esl, cfg: Config) {
     super()
     this.db = db; this.esl = esl; this.cfg = cfg
-    esl.on('event', (e: Headers) => { if (e['Event-Name'] === 'CHANNEL_HANGUP_COMPLETE') { this.onHangup(e['Unique-ID'], e['Hangup-Cause'] ?? ''); for (const m of this.monitors.values()) if (m.uuid === e['Unique-ID']) this.endMonitor(m); for (const i of this.intercoms.values()) if (i.a === e['Unique-ID'] || (i.b === e['Unique-ID'] && i.answeredAt)) this.endIntercom(i) } })
+    esl.on('event', (e: Headers) => { if (e['Event-Name'] === 'CHANNEL_HANGUP_COMPLETE') { this.measure(e); this.onHangup(e['Unique-ID'], e['Hangup-Cause'] ?? ''); for (const m of this.monitors.values()) if (m.uuid === e['Unique-ID']) this.endMonitor(m); for (const i of this.intercoms.values()) if (i.a === e['Unique-ID'] || (i.b === e['Unique-ID'] && i.answeredAt)) this.endIntercom(i) } })
     esl.on('up', () => { void this.reconcile().catch(e => console.error('reconcile:', e.message)); void this.loadDesks() })
     esl.on('event', (e: Headers) => { if (e['Event-Name'] !== 'CUSTOM' || e['profile-name'] !== 'phones') return; const id = deviceOf(e['from-user'] ?? e['user'] ?? ''); if (id) void this.deskEvent(id, e['Event-Subclass'] === 'sofia::register').catch(err => console.error('desk phone:', err.message)) })
   }
@@ -412,7 +417,7 @@ export class Calls extends EventEmitter {
         if (up && !c.over && !c.userId) { // first answer wins: no await between this check and the claim
           this.claim(c, u, this.adopt(uuid, r)); return resolve(true)
         }
-        this.byLeg.delete(uuid)
+        this.byLeg.delete(uuid) // never part of the talk, so its sound is not kept
         if (up) void this.kill(this.adopt(uuid, r), 'LOSE_RACE')
         if (c.legs.delete(u)) this.tell(c, [u], 'missed')
       })
@@ -527,6 +532,29 @@ export class Calls extends EventEmitter {
     await this.db.tenant(c.tenantId, q => q('update calls set answered_at = $2, user_id = $3 where id = $1', [c.id, new Date(c.answeredAt!), c.userId]))
     await this.log(c, 'connected', { user: c.userId, recording: c.recording })
   }
+  /** Which call a leg belongs to now, and as whose side. */
+  private whose(uuid: string): LegRef | undefined {
+    const c = this.live.get(this.byLeg.get(uuid) ?? ''); if (!c) return undefined
+    const at = (side: Side, userId?: string): LegRef => ({ tenantId: c.tenantId, callId: c.id, side, ...(userId ? { userId } : {}) })
+    if (uuid === c.customerUuid) return at('customer')
+    if (uuid === c.agentUuid) return at('agent', c.mobile?.uuid === uuid ? c.mobile.userId : c.userId)
+    if (uuid === c.mobile?.uuid) return at('agent', c.mobile.userId)
+    if (uuid === c.third?.uuid) return at('third', c.third.userId)
+    const m = c.room?.members.find(x => x.uuid === uuid); if (m) return at('third', m.userId)
+    for (const [u, leg] of c.legs) if (leg === uuid) return at('agent', u)
+  }
+  /** A leg leaves its call before it closes: remember what it was, so its sound quality still lands on that call. */
+  private unleg(uuid: string) {
+    const ref = this.whose(uuid); this.byLeg.delete(uuid); if (!ref) return
+    this.gone.set(uuid, ref); setTimeout(() => { if (this.gone.get(uuid) === ref) this.gone.delete(uuid) }, 4 * 3600_000).unref()
+  }
+  /** Runs before the call reacts to the hangup and forgets the leg. */
+  private measure(e: Headers) {
+    try {
+      const uuid = e['Unique-ID'], ref = this.whose(uuid) ?? this.gone.get(uuid); this.gone.delete(uuid)
+      const q = ref && parseLeg(e); if (ref && q) void saveLeg(this.db, ref, q)
+    } catch (err) { console.error('call quality:', (err as Error).message) }
+  }
   private onHangup(uuid: string, why: string) {
     const id = this.byLeg.get(uuid), c = id ? this.live.get(id) : undefined
     if (!c) return
@@ -562,7 +590,7 @@ export class Calls extends EventEmitter {
   private async survey(c: Live, userId: string): Promise<boolean> {
     const t = await this.db.tenant(c.tenantId, async q => (await q('select survey_enabled, survey_text from tenants'))[0]).catch(() => null); if (!t?.survey_enabled || c.over || c.state !== 'active' || c.third) return false
     try { await this.release(userId, c.id, 90) } catch { return c.over }
-    const leg = c.customerUuid; this.byLeg.delete(leg); await this.end(c, 'answered', 'NORMAL_CLEARING', true)
+    const leg = c.customerUuid; this.unleg(leg); await this.end(c, 'answered', 'NORMAL_CLEARING', true)
     void (async () => {
       const key = await this.ask(leg, t.survey_text || DEFAULT_TEXT.survey, ['1', '2', '3', '4', '5']); if (!key) return
       await this.db.tenant(c.tenantId, q => q('update calls set rating = $2 where id = $1', [c.id, +key])); this.emit('saved', c.tenantId, c.id, c.userId); await this.play(leg, await this.cfg.speak(DEFAULT_TEXT.thanks))
@@ -579,7 +607,7 @@ export class Calls extends EventEmitter {
     await this.quiet(`uuid_setvar ${c.customerUuid} hangup_after_bridge false`)
     if (seconds) await this.quiet(`uuid_setvar ${c.customerUuid} park_timeout ${seconds}`)
     // Parking the customer drops the agent's leg. Forget that leg first, or its hangup would end the whole call.
-    this.byLeg.delete(c.agentUuid!)
+    this.unleg(c.agentUuid!)
     if (!(await this.quiet(`uuid_park ${c.customerUuid}`)).startsWith('+OK') || c.over) { await this.end(c, 'answered', 'GONE'); throw new CallError({ code: 'gone', message: 'The customer has already hung up.' }) }
     return c
   }
@@ -605,7 +633,7 @@ export class Calls extends EventEmitter {
   async dropVoicemail(userId: string, callId: string) {
     if (this.mine(userId, callId).dir !== 'out') throw new CallError({ code: 'state', message: 'Messages can be left only on calls you placed.' })
     const c = await this.release(userId, callId), file = await this.cfg.speak((await this.db.tenant(c.tenantId, q => q('select drop_text from tenants')))[0].drop_text || DEFAULT_TEXT.drop)
-    this.byLeg.delete(c.customerUuid); void this.log(c, 'voicemail_dropped')
+    this.unleg(c.customerUuid); void this.log(c, 'voicemail_dropped')
     await this.end(c, 'answered', 'VOICEMAIL_DROP', true, 'voicemail')
     void this.play(c.customerUuid, file).finally(() => this.kill(c.customerUuid))
   }
@@ -661,7 +689,7 @@ export class Calls extends EventEmitter {
     if (c.recordFile) await this.quiet(`uuid_record ${c.customerUuid} mask ${c.recordFile}`) // what the customer says to themselves on hold is nobody's business
     await this.afterBridge(c.customerUuid, true); await this.afterBridge(c.agentUuid!, true)
     await this.quiet(`uuid_setvar ${c.customerUuid} park_timeout 900`) // if this service dies now, the customer is not left with silence for hours
-    if (!await this.park(c.customerUuid, c.agentUuid)) { c.third = undefined; this.byLeg.delete(k.uuid); throw new CallError({ code: 'gone', message: 'The customer has already hung up.' }) }
+    if (!await this.park(c.customerUuid, c.agentUuid)) { this.unleg(k.uuid); c.third = undefined; throw new CallError({ code: 'gone', message: 'The customer has already hung up.' }) }
     if (c.over) return; k.stopMusic = this.music(c); this.tell(c); void this.log(c, 'third_called', { to: k.userId ?? k.phone })
     void this.quiet(`uuid_broadcast ${c.agentUuid} ${RINGBACK} aleg`)
     void this.reach(c, k).catch(e => { console.error('third person:', e.message); return this.backToCustomer(c, k, `${k.name} could not be reached.`) })
@@ -693,14 +721,14 @@ export class Calls extends EventEmitter {
         : await this.esl.bgapi(`originate {origination_uuid=${uuid},originate_timeout=40,ignore_early_media=true,origination_caller_id_number=${c.line.slice(1)},origination_caller_id_name=${c.line.slice(1)},media_timeout=120000}sofia/gateway/${c.carrier}/${m.phone!.slice(1)} &park()`)
       if (r.startsWith('+OK')) m.uuid = this.adopt(uuid, r)
       if (c.over || !room.members.includes(m)) return void await this.kill(m.uuid)
-      if (!r.startsWith('+OK')) { room.members = room.members.filter(x => x !== m); this.byLeg.delete(uuid); c.news = `${m.name} did not answer.`; this.tell(c); c.news = undefined; return }
+      if (!r.startsWith('+OK')) { this.unleg(uuid); room.members = room.members.filter(x => x !== m); c.news = `${m.name} did not answer.`; this.tell(c); c.news = undefined; return }
       m.answeredAt = Date.now()
       if (m.phone) { await this.say(c, DEFAULT_TEXT.notice, m.uuid); if (c.over || !room.members.includes(m)) return; await this.quiet(`uuid_transfer ${m.uuid} conference:${room.name}@sy inline`) } // everyone on a recorded call has to know
       m.state = 'in'; this.tell(c)
     })().catch(e => { console.error('group call:', e.message); this.leaveRoom(c, m) })
   }
   private leaveRoom(c: Live, m: Member) {
-    if (!c.room?.members.includes(m)) return; c.room.members = c.room.members.filter(x => x !== m); this.byLeg.delete(m.uuid); void this.kill(m.uuid)
+    if (!c.room?.members.includes(m)) return; this.unleg(m.uuid); c.room.members = c.room.members.filter(x => x !== m); void this.kill(m.uuid)
     if (m.phone && m.answeredAt) c.extraCost += cost((Date.now() - m.answeredAt) / 1000, 'out')
     if (m.userId) this.emit('call', m.userId, { id: c.id, dir: 'in', customer: c.customer, line: c.line, state: 'ended', startedAt: c.startedAt, recording: false, status: 'answered-elsewhere', mine: false, guest: true } satisfies CallView)
     if (!c.over) { c.news = m.state === 'in' ? `${m.name} left the call.` : undefined; this.tell(c); c.news = undefined }
@@ -732,7 +760,7 @@ export class Calls extends EventEmitter {
     if (c.over) return false; if (!await this.bridge(c.customerUuid, c.agentUuid!)) { if (!c.over) await this.end(c, 'answered', 'BRIDGE'); return false }
     if (c.recordFile && c.recording) await this.quiet(`uuid_record ${c.customerUuid} unmask ${c.recordFile}`); return !c.over
   }
-  private forget(c: Live, k: Third) { this.bill(c, k); c.third = undefined; this.byLeg.delete(k.uuid); void this.kill(k.uuid); if (k.userId) this.emit('call', k.userId, { id: c.id, dir: 'in', customer: c.customer, line: c.line, state: 'ended', startedAt: c.startedAt, recording: false, status: 'answered-elsewhere', mine: false, guest: true } satisfies CallView) }
+  private forget(c: Live, k: Third) { this.bill(c, k); this.unleg(k.uuid); c.third = undefined; void this.kill(k.uuid); if (k.userId) this.emit('call', k.userId, { id: c.id, dir: 'in', customer: c.customer, line: c.line, state: 'ended', startedAt: c.startedAt, recording: false, status: 'answered-elsewhere', mine: false, guest: true } satisfies CallView) }
   private async backToCustomer(c: Live, k: Third, news?: string) {
     if (c.over || c.third !== k) return; const together = k.state === 'together'
     if (!together) { await (k.state === 'talking' ? this.park(c.agentUuid!, k.uuid) : this.park(c.agentUuid!)); if (c.over || c.third !== k) return }
@@ -759,7 +787,7 @@ export class Calls extends EventEmitter {
     if (!lost) { old.third = undefined; await k.stopMusic(); if (old.recordFile) await this.quiet(`uuid_record ${old.customerUuid} stop ${old.recordFile}`) }
     // The customer left before the colleague got them: marked so nobody is mailed about a missed call.
     this.live.set(c.id, c); if (lost || old.over) return this.end(c, 'abandoned', 'GONE_BEFORE_HANDOVER', lost)
-    this.byLeg.delete(old.agentUuid!); this.byLeg.set(c.customerUuid, c.id); this.byLeg.set(c.agentUuid!, c.id)
+    this.unleg(old.agentUuid!); this.byLeg.set(c.customerUuid, c.id); this.byLeg.set(c.agentUuid!, c.id)
     // The colleague first: in a three-way talk they hang on the agent's leg, which closes as soon as the customer is taken off it.
     for (const u of k.state === 'together' ? [k.uuid, old.customerUuid] : [k.uuid]) { if (u === old.customerUuid) await this.afterBridge(u, true); await this.park(u) }
     await this.quiet(`uuid_setvar ${c.customerUuid} park_timeout`); void this.log(old, 'transferred', { to: k.userId, name: k.name }); await this.end(old, 'answered', 'TRANSFER', true)
@@ -862,7 +890,7 @@ export class Calls extends EventEmitter {
     if (c.over) return
     c.over = true
     const people = this.people(c), legs = [...c.legs.values(), ...(c.room?.members.map(m => m.uuid) ?? [])]; for (const m of c.room?.members ?? []) if (m.phone && m.answeredAt) c.extraCost += cost((Date.now() - m.answeredAt) / 1000, 'out'); if (c.third) { void c.third.stopMusic(); this.bill(c, c.third); legs.push(c.third.uuid) }
-    for (const leg of [c.agentUuid, c.mobile?.uuid, keepCustomer ? undefined : c.customerUuid, ...legs]) if (leg) { void this.kill(leg); this.byLeg.delete(leg) }
+    for (const leg of [c.agentUuid, c.mobile?.uuid, keepCustomer ? undefined : c.customerUuid, ...legs]) if (leg) { this.unleg(leg); void this.kill(leg) }
     this.live.delete(c.id); if (c.userId) this.lastCall.set(c.userId, Date.now()); const p = this.parked.find(x => x.c === c); if (p) { this.unpark(p); void p.stop() }
     const from = c.dir === 'in' ? c.startedAt : c.answeredAt, secs = from ? (Date.now() - from) / 1000 : 0
     const keep = c.recordFile && (status === 'voicemail' || status === 'answered')

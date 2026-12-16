@@ -45,7 +45,9 @@ export class FakeEsl extends EventEmitter implements Esl {
   pairs = new Map<string, string>()
   /** What each leg was last moved to. */
   apps = new Map<string, string>()
-  fire(name: string, uuid: string, extra: Record<string, string> = {}) { this.emit('event', { 'Event-Name': name, 'Unique-ID': uuid, ...extra }) }
+  /** What each leg's hangup event carries besides the cause, such as its sound measurements. */
+  vars = new Map<string, Record<string, string>>()
+  fire(name: string, uuid: string, extra: Record<string, string> = {}) { this.emit('event', { 'Event-Name': name, 'Unique-ID': uuid, ...(name === 'CHANNEL_HANGUP_COMPLETE' ? this.vars.get(uuid) : {}), ...extra }) }
   async api(cmd: string): Promise<string> {
     this.sent.push(cmd); const [name, uuid, a, b] = cmd.split(' ')
     if (name === 'uuid_exists') return String(this.up.has(uuid))

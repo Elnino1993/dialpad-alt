@@ -34,6 +34,7 @@ import { FakeEsl, FakePayments, fakeSpeak, testDb, until, wait } from './helpers
 import { refusedByStripe, stripePayments } from '../src/billing/payments.ts'
 import { createFromCheckout, ipKey } from '../src/billing/signup.ts'
 import { billingClock } from '../src/billing/clock.ts'
+import { grade as soundGrade, parseLeg, QUALITY, verdict } from '../src/quality.ts'
 
 const CUSTOMER = '+13055550123', LINE = '+19545550140', why = { overrideReason: 'test' }
 let t: Awaited<ReturnType<typeof testDb>>, co: Awaited<ReturnType<typeof t.company>>, other: typeof co, esl: FakeEsl, calls: Calls, seen: [string, CallView][], online: Set<string>
@@ -808,6 +809,47 @@ test('group call: a third person talking together joins the room, and the limit 
   const [a, b] = co.users, x = await talking(); await calls.consult(a, x.id, { userId: b }); const leg = await bobLeg(); await until(() => cur()!.third?.state === 'talking'); await assert.rejects(calls.addToRoom(a, x.id, { phone: '+13055550178' }), refused('state'), 'not while asking privately')
   await calls.consultJoin(a, x.id); await until(() => cur()!.third?.state === 'together'); await calls.addToRoom(a, x.id, { phone: '+13055550178' }); assert.equal(cur()!.third, undefined); assert.deepEqual(cur()!.room!.map(m => m.userId ?? m.phone), [b, '+13055550178']); assert.ok(esl.sent.includes(`uuid_transfer ${leg} conference:sy${x.id.replace(/-/g, '')}@sy inline`))
   for (const n of ['+13055550179', '+13055550180', '+13055550181']) await calls.addToRoom(a, x.id, { phone: n }); await assert.rejects(calls.addToRoom(a, x.id, { phone: '+13055550182' }), refused('state')); await closeAll()
+})
+const rtp = (mos: string, packets = '1000', skipped = '0', extra: Record<string, string> = {}) => ({ variable_rtp_audio_in_mos: mos, variable_rtp_audio_in_quality_percentage: '100', variable_rtp_audio_in_packet_count: packets, variable_rtp_audio_in_skip_packet_count: skipped, variable_rtp_audio_in_jitter_max_variance: '12.5', variable_rtp_use_codec_name: 'PCMU', ...extra })
+const sound = (id: string) => t.admin('select side, user_id, mos::float, loss_pct::float, jitter_ms::float, rtt_ms, codec, packets from call_quality where call_id = $1 order by side', [id])
+test('sound quality: grades at 4.0 and 3.6, loss of 3 % and 8 % lowers them, nothing measured means nothing judged', () => {
+  assert.equal(soundGrade(4.0, 0), 'good'); assert.equal(soundGrade(3.99, 0), 'noise'); assert.equal(soundGrade(3.6, null), 'noise'); assert.equal(soundGrade(3.59, 0), 'poor')
+  assert.equal(soundGrade(4.4, 2.99), 'good'); assert.equal(soundGrade(4.4, 3), 'noise'); assert.equal(soundGrade(4.4, 7.99), 'noise'); assert.equal(soundGrade(4.4, 8), 'poor'); assert.equal(soundGrade(3.7, 8), 'poor'); assert.equal(soundGrade(3.0, 3), 'poor')
+  assert.equal(soundGrade(null, 4), 'noise', 'a codec without MOS is judged by loss'); assert.equal(soundGrade(null, null), null)
+  assert.deepEqual(parseLeg(rtp('4.31', '950', '50')), { mos: 4.31, lossPct: 5, jitterMs: 12.5, rttMs: null, codec: 'PCMU', packets: 950 })
+  assert.equal(parseLeg({}), null); assert.equal(parseLeg(rtp('4.5', '0')), null, 'no packets: the MOS is a default'); assert.equal(parseLeg({ ...rtp('x'), variable_rtp_audio_in_mos: '' })?.mos, null)
+  assert.deepEqual(parseLeg(rtp('0', '200', 'junk')), { mos: null, lossPct: null, jitterMs: 12.5, rttMs: null, codec: 'PCMU', packets: 200 }, 'nonsense is dropped, not taken as Poor')
+  assert.equal(QUALITY.good, 4); assert.equal(QUALITY.noise, 3.6)
+})
+test('sound quality: the call takes its worst side, the fault is the person’s, the customer’s or both, short talk is not judged', () => {
+  const r = (side: any, mos: number | null, loss_pct: number | null = 0) => ({ side, mos, loss_pct }), long = 60
+  assert.deepEqual(verdict([r('customer', 4.3), r('agent', 4.1)], long), { grade: 'good', fault: null })
+  assert.deepEqual(verdict([r('customer', 3.8), r('agent', 4.1)], long), { grade: 'noise', fault: null })
+  assert.deepEqual(verdict([r('customer', 4.3), r('agent', 3.1)], long), { grade: 'poor', fault: 'agent' })
+  assert.deepEqual(verdict([r('customer', 4.3), r('agent', 4.3), r('client', null, 9)], long), { grade: 'poor', fault: 'agent' }, 'the browser’s own view is the person’s connection')
+  assert.deepEqual(verdict([r('customer', '3.10' as any), r('agent', 4.3)], long), { grade: 'poor', fault: 'customer' })
+  assert.deepEqual(verdict([r('customer', 3.1), r('agent', 3.0)], long), { grade: 'poor', fault: 'both' })
+  assert.deepEqual(verdict([r('customer', 3.1), r('agent', 3.0)], 9.9), { grade: 'short', fault: null }); assert.deepEqual(verdict([r('customer', 4.3)], null), { grade: 'short', fault: null })
+  assert.equal(verdict([], long), null); assert.equal(verdict([r('customer', null, null)], long), null)
+  assert.deepEqual(verdict([r('customer', 4.3), r('agent', 4.3), r('third', 3.0)], long), { grade: 'poor', fault: null }, 'a third person’s line is nobody’s fault here')
+})
+test('sound quality: each leg is kept on the call it ended in, as the customer, the person or a group member', async () => {
+  const [a, b] = co.users
+  // An answered call: both legs, with their values. A leg without measurements adds nothing.
+  let x = await talking(); esl.vars.set(x.cust, rtp('4.21', '1000', '40')); esl.vars.set(x.agent, rtp('3.42', '2000', '0', { variable_rtp_use_codec_name: 'opus' }))
+  esl.drop(x.cust); await until(async () => (await sound(x.id)).length === 2, 'two rows')
+  assert.deepEqual(await sound(x.id), [{ side: 'agent', user_id: a, mos: 3.42, loss_pct: 0, jitter_ms: 12.5, rtt_ms: null, codec: 'opus', packets: 2000 }, { side: 'customer', user_id: null, mos: 4.21, loss_pct: 3.85, jitter_ms: 12.5, rtt_ms: null, codec: 'PCMU', packets: 1000 }])
+  x = await talking(); esl.vars.set(x.cust, rtp('4.4')); esl.drop(x.cust); await until(async () => (await row(x.id)).ended_at); await until(() => !esl.up.size); await wait(30)
+  assert.deepEqual((await sound(x.id)).map(r => r.side), ['customer'])
+  // A transfer: the person's leg stays with the first part, the customer's leg goes with the call it ended in.
+  x = await talking(); esl.vars.set(x.agent, rtp('4.1')); await calls.transfer(a, x.id, { userId: b }); const bob = await esl.answer(sipUser(b)); await until(() => cur(b)?.state === 'active')
+  const next = (await lastIn()).id; esl.vars.set(x.cust, rtp('3.3')); esl.vars.set(bob, rtp('4.0')); esl.drop(x.cust); await until(async () => (await sound(next)).length === 2, 'rows of the second part')
+  assert.deepEqual((await sound(x.id)).map(r => [r.side, r.user_id, r.mos]), [['agent', a, 4.1]]); assert.deepEqual((await sound(next)).map(r => [r.side, r.user_id, r.mos]), [['agent', b, 4], ['customer', null, 3.3]])
+  // A group member who leaves is a third side, with their person.
+  x = await talking(); await calls.addToRoom(a, x.id, { userId: b }); const leg = await bobLeg(); await until(() => cur()!.room?.[0].state === 'in'); esl.vars.set(leg, rtp('3.7'))
+  await calls.hangup(b, x.id); await until(async () => (await sound(x.id)).length === 1, 'the member’s row'); assert.deepEqual((await sound(x.id)).map(r => [r.side, r.user_id, r.mos]), [['third', b, 3.7]])
+  await calls.hangup(a, x.id); await until(() => !esl.up.size)
+  assert.deepEqual(await t.db.tenant(other.id, q => q('select * from call_quality')), [], 'another company sees none of it')
 })
 test('desk phones: added by MAC, each maker gets its own file, only through the company key, never another company’s phone', async () => {
   const app = web(); await role('ann', 'admin'); await role('eve', 'admin'); const ann = await client(app, 'ann@example.com'), eve = await client(app, 'eve@example.com'), get = (u: string) => app.inject({ url: u })
