@@ -2569,8 +2569,8 @@ test('10DLC at BulkVS: staff send a sent campaign with its brand; the order and 
   o = (await own.get(q)).json().orders; assert.deepEqual([o[0].state, o[0].orderId, o[0].feeCents], ['pending', r.json().orderId, 3600]); assert.equal((await sup.get(q)).json().orders[0].feeCents, null, 'support sees no money')
   assert.equal(JSON.stringify((await ann.get(url)).json()).includes(r.json().orderId), false); assert.equal((await ann.get(url)).json().campaigns[0].status, 'submitted', 'the company’s form says Sent')
   assert.equal((await send()).statusCode, 409, 'one open order')
-  // Every hour, but only with the campaign's id from BulkVS.
-  await app.carrierTick(); assert.equal(carrier.calls('campaignApproved').length, 0)
+  // Every hour, but only with the campaign's id from BulkVS. (An hour back, with the sending before it.)
+  await t.admin("update carrier_orders set created_at = created_at - interval '1 hour'"); await t.admin("update tendlc_events set at = at - interval '1 hour'"); await app.carrierTick(); assert.equal(carrier.calls('campaignApproved').length, 0)
   assert.equal((await own.post(`/api/owner/carrier-orders/${o[0].id}/tcr`, { tcr: 'C W' })).statusCode, 400); assert.equal((await own.post(`/api/owner/carrier-orders/${o[0].id}/tcr`, { tcr: ' cw1549 ' })).statusCode, 200)
   await app.carrierTick(); assert.deepEqual(carrier.calls('campaignApproved'), ['CW1549']); assert.equal((await own.get(q)).json().orders[0].carrierStatus, 'not found')
   carrier.campaigns.set('CW1549', false); await app.carrierTick(); assert.equal((await ann.get(url)).json().campaigns[0].status, 'submitted')
@@ -2578,8 +2578,14 @@ test('10DLC at BulkVS: staff send a sent campaign with its brand; the order and 
   await until(() => mail.sent.length > mails, 'mail'); assert.match(mail.sent.at(-1)!.subject, /approved/); assert.equal((await own.get(q)).json().orders[0].state, 'done')
   const j = (await own.get('/api/owner/journal')).json().find((x: any) => x.action === 'tendlc_status_changed'); assert.deepEqual([j.operator, j.detail.status, j.detail.tcr], ['BulkVS', 'approved', 'CW1549'])
   await app.carrierTick(); assert.equal(carrier.calls('campaignApproved').length, 3, 'not asked again once done')
-  // A closed company: nothing more; without the API key, by hand.
+  // Rejected by staff and sent again by the company: the old order's approval is not the new campaign's. One campaign id, one order.
   const c2 = (await ann.post(url + '/campaigns', CAMPAIGN)).json().id; assert.equal((await ann.post(`${url}/campaigns/${c2}/submit`)).statusCode, 200)
+  assert.equal((await own.post(q + '/carrier', { campaignId: c2 })).statusCode, 200); const o2 = (await own.get(q)).json().orders.find((x: any) => x.item === c2)
+  assert.equal((await own.post(`/api/owner/carrier-orders/${o2.id}/tcr`, { tcr: 'CW1549' })).statusCode, 409, 'another order has it'); assert.equal((await own.post(`/api/owner/carrier-orders/${o2.id}/tcr`, { tcr: 'CW2000' })).statusCode, 200)
+  assert.equal((await own.post(q + '/status', { kind: 'campaign', campaignId: c2, status: 'rejected', reason: 'Samples lack the company name.' })).statusCode, 200); assert.equal((await ann.post(`${url}/campaigns/${c2}/submit`)).statusCode, 200)
+  carrier.campaigns.set('CW2000', true); await t.admin("update carrier_orders set created_at = created_at - interval '1 hour' where id = $1", [o2.id]); await app.carrierTick()
+  assert.equal((await ann.get(url)).json().campaigns.find((x: any) => x.id === c2).status, 'submitted', 'staff send it again'); assert.equal((await own.get(q)).json().orders.find((x: any) => x.id === o2.id).state, 'failed')
+  // A closed company: nothing more; without the API key, by hand.
   await t.admin("update tenants set closed_at = now(), delete_after = now() + interval '60 days' where id = $1", [co.id]); r = await own.post(q + '/carrier', { campaignId: c2 }); assert.equal(r.statusCode, 409); assert.match(r.json().message, /closed/); await t.admin('update tenants set closed_at = null, delete_after = null where id = $1', [co.id])
   const off = await carrierApp(null), totp = "user_totp where user_id = (select id from users where email = 'own@example.com')"; await t.admin('delete from ' + totp); const offOwn = await client(off.app, 'own@example.com')
   await t.admin("insert into user_totp (user_id, secret, confirmed) select id, 'x', true from users where email = 'own@example.com'"); r = await offOwn.post(q + '/carrier', { campaignId: c2 }); assert.equal(r.statusCode, 503); assert.equal(r.json().code, 'carrier-off'); await off.app.close(); await rm(off.dir, { recursive: true })
@@ -2608,8 +2614,9 @@ test('porting at BulkVS: numbers the carrier cannot take are refused on entry; s
   let s = await state(); assert.equal(s.status, 'sent'); assert.deepEqual([s.orders[0].state, s.orders[0].orderId, s.orders[0].attached], ['pending', r.json().orderId, true]); assert.equal(s.carrierOn, true)
   await until(() => mail.sent.length > mails, 'mail'); assert.match(mail.sent.at(-1)!.text, /sent the request to your current carrier/); assert.equal(mail.sent.at(-1)!.text.includes(r.json().orderId), false)
   assert.equal((await own.post(q + '/carrier', {})).statusCode, 409, 'once')
-  // The carrier's answers, every hour.
-  await app.carrierTick(); assert.equal((await state()).status, 'sent', 'submitted at the carrier: nothing new')
+  await t.admin("update port_requests set status = 'submitted' where id = $1", [id]); r = await ann.post(`/api/admin/porting/${id}/cancel`); assert.equal(r.statusCode, 409, 'not while BulkVS has it'); await t.admin("update port_requests set status = 'sent' where id = $1", [id])
+  // The carrier's answers, every hour; an order younger than five minutes is left to the staff action that placed it.
+  await t.admin("update carrier_orders set created_at = created_at - interval '1 hour'"); await app.carrierTick(); assert.equal((await state()).status, 'sent', 'submitted at the carrier: nothing new')
   p.lines = [{ e164: MOVED, status: 'FOC', due: '2030-01-07' }, { e164: TWO, status: 'FOC', due: '2030-01-07' }]; await app.carrierTick(); s = await state(); assert.deepEqual([s.status, s.focDate], ['scheduled', '2030-01-07']); await app.carrierTick(); assert.equal((await state()).events.filter((e: any) => e.status === 'scheduled').length, 1)
   p.lines[1] = { e164: TWO, status: 'EXCEPTION', reason: 'Address Mismatch' }; await app.carrierTick(); await app.carrierTick()
   const problems = await bulkvsJournal('port_carrier_problem'); assert.equal(problems.length, 1, 'once while it stays so'); assert.deepEqual(problems[0].numbers[1], { number: TWO, status: 'EXCEPTION', reason: 'Address Mismatch' }); assert.equal((await state()).status, 'scheduled')
@@ -2620,7 +2627,14 @@ test('porting at BulkVS: numbers the carrier cannot take are refused on entry; s
   assert.equal((await bulkvsJournal('port_carrier_update')).at(-1).notAdded[0].why, 'Belongs to another company. Not moved over.'); assert.deepEqual((await t.admin("select detail->>'by' b from audit_log where tenant_id = $1 and action = 'number_added'", [co.id])).map(x => x.b), ['bulkvs'])
   // Files that did not go are sent with the next check.
   const id2 = await add(['+13055550123']); carrier.fail.portAttach = 'unclear'; r = await own.post(`/api/owner/porting/${id2}/carrier`, {}); assert.equal(r.json().attached, false); assert.equal((await bulkvsJournal('port_attach_failed')).length, 1)
-  await app.carrierTick(); assert.equal(carrier.ports.get(r.json().orderId)!.files.length, 2); assert.equal((await own.get(`/api/owner/porting/${id2}`)).json().orders[0].attached, true)
+  await app.carrierTick(); assert.equal(carrier.ports.get(r.json().orderId)!.files.length, 0, 'not within five minutes'); await t.admin("update carrier_orders set created_at = created_at - interval '1 hour'"); await app.carrierTick(); assert.equal(carrier.ports.get(r.json().orderId)!.files.length, 2); assert.equal((await own.get(`/api/owner/porting/${id2}`)).json().orders[0].attached, true)
+  // Closed while the order was being placed: staff are told to stop it at BulkVS, nothing more is sent.
+  const id4 = await add(['+13055550125']); carrier.onPortIn = () => t.admin("update tenants set closed_at = now(), delete_after = now() + interval '60 days' where id = $1", [co.id])
+  r = await own.post(`/api/owner/porting/${id4}/carrier`, {}); carrier.onPortIn = undefined; await t.admin('update tenants set closed_at = null, delete_after = null where id = $1', [co.id])
+  assert.equal(r.statusCode, 409); assert.match((await bulkvsJournal('port_carrier_problem')).at(-1).error, /became closed.*Cancel the order at BulkVS/); assert.equal(carrier.calls('portAttach').filter(x => x === r.json().orderId).length, 0)
+  // Cancelled here by staff while BulkVS still has it: journaled once when the order is closed.
+  const before = (await bulkvsJournal('port_carrier_problem')).length; await t.admin("update port_requests set status = 'cancelled' where id = $1", [id2]); await t.admin("update carrier_orders set created_at = created_at - interval '1 hour'")
+  await app.carrierTick(); await app.carrierTick(); const after = await bulkvsJournal('port_carrier_problem'); assert.equal(after.length, before + 1); assert.match(after.at(-1).error, /cancelled here while BulkVS still has the order/)
   // No clear answer: may have been placed. Staff look, and say which order it is.
   const id3 = await add(['+13055550124']); carrier.fail.portIn = 'unclear'; r = await own.post(`/api/owner/porting/${id3}/carrier`, {}); assert.equal(r.statusCode, 502); assert.equal((await bulkvsJournal('port_carrier_unknown')).length, 1)
   const o3 = (await own.get(`/api/owner/porting/${id3}`)).json().orders[0]; assert.equal(o3.state, 'unknown'); assert.equal((await own.post(`/api/owner/carrier-orders/${o3.id}/checked`, { orderId: 'X 1' })).statusCode, 400)
@@ -2641,9 +2655,14 @@ test('releasing numbers: staff taking a BulkVS number away give it back at once,
   carrier.fail.releaseNumber = 'refused'; await app.carrierTick(); assert.equal((await bulkvsJournal('number_release_abandoned')).length, 1); await app.carrierTick(); assert.equal(carrier.released.includes('+13052000174'), false)
   // Taken away and given to a company again before the hour: kept.
   await num('+13052000175'); await t.admin("delete from numbers where e164 = '+13052000175'"); await num('+13052000175'); await app.carrierTick(); assert.equal(carrier.released.includes('+13052000175'), false); assert.equal((await t.admin("select outcome from carrier_releases where e164 = '+13052000175'"))[0].outcome, 'kept')
-  // A company deleted 60 days after closing.
+  // A closed company may be reopened: staff take none of its numbers away.
+  await num('+13052000177'); await t.admin("update tenants set closed_at = now(), delete_after = now() + interval '60 days' where id = $1", [other.id]); r = await drop('+13052000177'); await t.admin('update tenants set closed_at = null, delete_after = null where id = $1', [other.id])
+  assert.equal(r.statusCode, 409); assert.match(r.json().message, /closed/); assert.equal(carrier.released.includes('+13052000177'), false); assert.equal((await t.admin("select 1 from numbers where e164 = '+13052000177'")).length, 1)
+  // A company deleted 60 days after closing, with a move still open at BulkVS: its numbers go back, and the open order is left to staff in the journal.
   const h = await t.company('H', '+13052000176', ['hal']); await t.admin("update tenants set closed_at = now() - interval '61 days', delete_after = now() - interval '1 day' where id = $1", [h.id])
+  const pr = (await t.admin("insert into port_requests (tenant_id, numbers, status) values ($1, '{+13055550130}', 'sent') returning id", [h.id]))[0].id; await t.admin("insert into carrier_orders (company_id, kind, item_id, order_id, state) values ($1, 'port', $2, '777', 'pending')", [h.id, pr])
   assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir, carrier })).deleted, ['H']); assert.ok(carrier.released.includes('+13052000176')); assert.equal((await bulkvsJournal('number_released')).at(-1).company, 'H')
+  const left = (await bulkvsJournal('port_carrier_problem')).at(-1); assert.deepEqual([left.company, left.order, left.numbers], ['H', '777', ['+13055550130']]); assert.equal((await t.admin('select 1 from carrier_orders where company_id = $1', [h.id])).length, 0)
   await carrierDone(app, dir)
 })
 

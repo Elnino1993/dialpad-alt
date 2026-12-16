@@ -1,5 +1,5 @@
 -- BulkVS by its API: 911 addresses sent per number, 10DLC and porting orders sent by staff and checked by the server, numbers released at the carrier when they leave.
--- Numbered from 060: 046–059 belong to another branch. Nothing earlier is redefined except carrier_journal (not a desk function) and two lines of desk_journal, patched in place.
+-- Numbered from 060: 046–059 belong to another branch. Nothing earlier is redefined except carrier_journal (not a desk function), and two lines of desk_journal and the start of desk_drop_number, patched in place.
 
 -- 911. The carrier checks each address once (carrier_state) and keeps its own id for it; every number of ours that has an address is sent with that id.
 -- A changed address is checked again, and its numbers are sent again. The company sees only these states and fixed texts; the carrier's words go to the operator's journal.
@@ -19,6 +19,7 @@ create table carrier_orders (
   started_by uuid references users on delete set null, created_at timestamptz not null default now(), checked_at timestamptz);
 create unique index carrier_orders_open on carrier_orders (kind, item_id) where state in ('unknown', 'pending');
 create index carrier_orders_item on carrier_orders (kind, item_id, created_at desc);
+create unique index carrier_orders_tcr on carrier_orders (upper(tcr)) where tcr is not null and state <> 'failed'; -- one campaign id belongs to one order
 alter table carrier_orders enable row level security; -- no policy and no grant: the app reaches it only through the functions below
 
 -- Numbers that left us and are given back to the carrier: queued when a BulkVS number is deleted (staff took it away, or the company was deleted), tried until the carrier says done.
@@ -90,6 +91,7 @@ create function desk_carrier_checked(p_by uuid, p_order uuid, p_order_id text) r
 -- The campaign's id at The Campaign Registry, as BulkVS reports it once the campaign is filed (by mail or in its portal). The hourly check asks for its approval with it.
 create function desk_carrier_tcr(p_by uuid, p_order uuid, p_tcr text) returns boolean language plpgsql security definer set search_path = public, pg_temp as $$ declare k carrier_orders; begin
   perform desk_check_role(p_by, '{owner,support}');
+  if exists (select from carrier_orders x where upper(x.tcr) = upper(btrim(p_tcr)) and x.state <> 'failed' and x.id <> p_order) then return false; end if;
   update carrier_orders set tcr = upper(btrim(p_tcr)) where id = p_order and kind = 'tendlc' and state = 'pending' returning * into k;
   if not found then return false; end if;
   perform desk_log(p_by, k.company_id, 'tendlc_carrier_id_set', jsonb_build_object('campaign', k.item_id, 'tcr', k.tcr)); return true; end $$;
@@ -101,8 +103,36 @@ create function desk_carrier_orders(p_by uuid, p_tenant uuid) returns table (id 
   return query select k.id, k.kind, k.item_id, k.order_id, k.state, k.tcr, case when m then k.fee_cents end, k.carrier_status, k.attached, k.created_at, k.checked_at from carrier_orders k where k.company_id = p_tenant order by k.created_at desc limit 200; end $$;
 
 -- The server's own side, with no person of staff: the orders to follow, and what it saw.
-create function carrier_orders_due() returns table (id uuid, kind text, item_id uuid, company_id uuid, order_id text, tcr text, attached boolean, carrier_status text) language sql security definer set search_path = public, pg_temp as
-  $$ select k.id, k.kind, k.item_id, k.company_id, k.order_id, k.tcr, k.attached, k.carrier_status from carrier_orders k join tenants t on t.id = k.company_id and t.closed_at is null where k.state = 'pending' order by k.checked_at nulls first limit 200 $$;
+-- First it closes orders whose item staff finished by hand: a campaign answered, a move done; a move cancelled or rejected while BulkVS still has it is journaled once, to be stopped there.
+-- An order younger than five minutes is left to the staff action that placed it; a campaign without its id waits for staff.
+create function carrier_orders_due() returns table (id uuid, kind text, item_id uuid, company_id uuid, order_id text, tcr text, attached boolean, carrier_status text) language plpgsql security definer set search_path = public, pg_temp as $$ begin
+  update carrier_orders k set state = case when c.status = 'approved' then 'done' else 'failed' end, checked_at = now() from tendlc_campaigns c where c.id = k.item_id and k.kind = 'tendlc' and k.state = 'pending' and c.status <> 'submitted';
+  update carrier_orders k set state = 'failed', checked_at = now() where k.kind = 'tendlc' and k.state = 'pending' and not exists (select from tendlc_campaigns c where c.id = k.item_id);
+  with gone as (update carrier_orders k set state = case when r.status = 'done' then 'done' else 'failed' end, checked_at = now() from port_requests r
+      where r.id = k.item_id and k.kind = 'port' and k.state = 'pending' and r.status in ('done', 'rejected', 'cancelled') returning k.*, r.status, r.numbers)
+    insert into audit_log (tenant_id, action, detail) select null, 'port_carrier_problem', jsonb_build_object('by', 'bulkvs', 'id', g.company_id, 'company', (select t.name from tenants t where t.id = g.company_id), 'request', g.item_id, 'order', g.order_id, 'numbers', g.numbers,
+      'error', 'The move was ' || g.status || ' here while BulkVS still has the order. Cancel it at BulkVS, or release the numbers if they arrived.') from gone g where g.status <> 'done';
+  return query select k.id, k.kind, k.item_id, k.company_id, k.order_id, k.tcr, k.attached, k.carrier_status from carrier_orders k join tenants t on t.id = k.company_id and t.closed_at is null
+    where k.state = 'pending' and k.created_at < now() - interval '5 minutes' and (k.kind = 'port' or k.tcr is not null) order by k.checked_at nulls first limit 200; end $$;
+
+-- Is a carrier order open for this item? For the company's cancel, which must not cancel what BulkVS is working on. Yes or no only.
+create function carrier_order_open(p_kind text, p_item uuid) returns boolean language sql stable security definer set search_path = public, pg_temp as
+  $$ select exists (select from carrier_orders k where k.kind = p_kind and k.item_id = p_item and k.state in ('unknown', 'pending')) $$;
+
+-- A company deleted with a move still open at BulkVS (requests go only with their company): the journal keeps what staff must stop or release there.
+create function carrier_orders_gone() returns trigger language plpgsql security definer set search_path = public, pg_temp as $$ declare k carrier_orders; begin
+  for k in select * from carrier_orders where kind = 'port' and item_id = old.id and state in ('unknown', 'pending') loop
+    insert into audit_log (tenant_id, action, detail) values (null, 'port_carrier_problem', jsonb_build_object('by', 'bulkvs', 'id', old.tenant_id, 'company', (select t.name from tenants t where t.id = old.tenant_id), 'request', old.id, 'order', k.order_id,
+      'numbers', old.numbers, 'error', 'The company was deleted while BulkVS still had this order. Cancel it at BulkVS, or release the numbers if they arrived.'));
+  end loop; return old; end $$;
+create trigger carrier_orders_gone before delete on port_requests for each row execute function carrier_orders_gone();
+
+-- Staff no longer take numbers away from a closed company: it may be reopened within 60 days, and a number given back to BulkVS cannot be taken back. Patched in place, as 044 does.
+create or replace function pg_temp.patch(f regprocedure, old text, new text) returns void language plpgsql as $$ declare d text := pg_get_functiondef(f); begin
+  if position(old in d) = 0 then raise exception '% has changed: %', f, old; end if; execute replace(d, old, new); end $$;
+select pg_temp.patch('desk_drop_number(uuid,uuid,text)', $x$perform desk_check_role(p_by, '{owner,support}');$x$,
+  $x$perform desk_check_role(p_by, '{owner,support}'); if exists (select from tenants where tenants.id = p_tenant and closed_at is not null) then raise exception 'the company is closed' using errcode = '55000'; end if;$x$);
+drop function pg_temp.patch;
 create function carrier_order_seen(p_order uuid, p_status text, p_attached boolean) returns void language sql security definer set search_path = public, pg_temp as
   $$ update carrier_orders set carrier_status = coalesce(p_status, carrier_status), attached = attached or coalesce(p_attached, false), checked_at = now() where id = p_order $$;
 
@@ -110,8 +140,10 @@ create function carrier_order_seen(p_order uuid, p_status text, p_attached boole
 create function carrier_tendlc_approved(p_order uuid) returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$ declare k carrier_orders; c tendlc_campaigns; begin
   select * into k from carrier_orders where id = p_order and kind = 'tendlc' and state = 'pending' for update; if not found then return jsonb_build_object('outcome', 'missing'); end if;
   select * into c from tendlc_campaigns where tendlc_campaigns.id = k.item_id for update;
+  -- An approval belongs to what was sent with this order: a campaign sent again since (after a rejection) is a new registration, and staff send it again.
+  if c.id is null or c.status <> 'submitted' or k.created_at < (select max(e.at) from tendlc_events e where e.campaign_id = c.id and e.status = 'submitted') then
+    update carrier_orders set state = 'failed', checked_at = now() where id = p_order; return jsonb_build_object('outcome', 'missing'); end if;
   update carrier_orders set state = 'done', checked_at = now() where id = p_order;
-  if c.id is null or c.status <> 'submitted' then return jsonb_build_object('outcome', 'missing'); end if;
   if exists (select from tendlc_brands b where b.tenant_id = c.tenant_id and b.status = 'submitted') then
     update tendlc_brands set status = 'approved', reason = null where tenant_id = c.tenant_id;
     insert into tendlc_events (tenant_id, campaign_id, status, note, by_operator) values (c.tenant_id, null, 'approved', 'Approved with the campaign.', true);
@@ -127,7 +159,11 @@ create function carrier_port_moved(p_order uuid, p_status text, p_foc date, p_no
   if p_status not in ('scheduled', 'done') then raise exception 'not a status the carrier sets' using errcode = '22023'; end if;
   select * into k from carrier_orders where id = p_order and kind = 'port' and state = 'pending' for update; if not found then return jsonb_build_object('outcome', 'missing'); end if;
   select * into r from port_requests where id = k.item_id for update;
-  if r.status in ('done', 'rejected', 'cancelled') then update carrier_orders set state = 'done', checked_at = now() where id = p_order; return jsonb_build_object('outcome', 'final'); end if;
+  if r.status in ('done', 'rejected', 'cancelled') then
+    update carrier_orders set state = case when r.status = 'done' then 'done' else 'failed' end, checked_at = now() where id = p_order;
+    if r.status <> 'done' then insert into audit_log (tenant_id, action, detail) values (null, 'port_carrier_problem', jsonb_build_object('by', 'bulkvs', 'id', r.tenant_id, 'company', (select t.name from tenants t where t.id = r.tenant_id), 'request', r.id, 'order', k.order_id, 'numbers', r.numbers,
+      'error', 'BulkVS reports ' || p_status || ' for a move that was ' || r.status || ' here. Cancel it at BulkVS, or release the numbers if they arrived.')); end if;
+    return jsonb_build_object('outcome', 'final'); end if;
   if exists (select from tenants where tenants.id = r.tenant_id and closed_at is not null) then return jsonb_build_object('outcome', 'closed'); end if;
   if p_status = 'scheduled' and (p_foc is null or r.status = 'scheduled' and r.foc_date = p_foc) then return jsonb_build_object('outcome', 'same'); end if;
   update port_requests set status = p_status, foc_date = coalesce(p_foc, foc_date) where id = r.id;
@@ -166,8 +202,8 @@ create function release_result(p_id bigint, p_outcome text, p_error text) return
   end if; return 'failed'; end $$;
 
 -- The 911 work of all companies: those with a BulkVS number waiting, or refused more than a day ago (tried again).
-create function e911_due() returns setof uuid language sql security definer set search_path = public, pg_temp as
-  $$ select distinct n.tenant_id from numbers n join tenants t on t.id = n.tenant_id and t.closed_at is null where n.carrier = 'bulkvs' and (n.e911_state = 'waiting' or n.e911_state = 'failed' and n.e911_at < now() - interval '1 day') $$;
+create function e911_due(p_refused text) returns setof uuid language sql security definer set search_path = public, pg_temp as
+  $$ select distinct n.tenant_id from numbers n join tenants t on t.id = n.tenant_id and t.closed_at is null where n.carrier = 'bulkvs' and (n.e911_state = 'waiting' or n.e911_state = 'failed' and n.e911_reason = p_refused and n.e911_at < now() - interval '1 day') $$;
 
-revoke all on function numbers_released, desk_carrier_start, desk_carrier_result, desk_carrier_checked, desk_carrier_tcr, desk_carrier_orders, carrier_orders_due, carrier_order_seen, carrier_tendlc_approved, carrier_port_moved, carrier_port_number, releases_due, release_result, e911_due from public;
-grant execute on function desk_carrier_start, desk_carrier_result, desk_carrier_checked, desk_carrier_tcr, desk_carrier_orders, carrier_orders_due, carrier_order_seen, carrier_tendlc_approved, carrier_port_moved, carrier_port_number, releases_due, release_result, e911_due to switchyard_app;
+revoke all on function numbers_released, desk_carrier_start, desk_carrier_result, desk_carrier_checked, desk_carrier_tcr, desk_carrier_orders, carrier_orders_due, carrier_order_seen, carrier_tendlc_approved, carrier_port_moved, carrier_port_number, releases_due, release_result, e911_due, carrier_order_open, carrier_orders_gone from public;
+grant execute on function desk_carrier_start, desk_carrier_result, desk_carrier_checked, desk_carrier_tcr, desk_carrier_orders, carrier_orders_due, carrier_order_seen, carrier_tendlc_approved, carrier_port_moved, carrier_port_number, releases_due, release_result, e911_due, carrier_order_open to switchyard_app;

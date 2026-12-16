@@ -81,7 +81,8 @@ export function ownerRoutes(root: FastifyInstance, db: Db, mail: Mailer, origin:
       const n = normalize(req.body.number); if (!n || destination(n) !== 'ok') throw no('Enter a 10-digit US number.', 400); await db.tenant(req.params.id, q => requireCapacity(q, 'numbers')); await db.system('select desk_number($1,$2,$3,$4,$5)', [me(req), req.params.id, n, req.body.carrier, req.body.pool]).catch(taken); hooks.reload(req.params.id); return { ok: true }
     })
     app.delete<{ Params: { id: string; e164: string } }>('/api/owner/companies/:id/numbers/:e164', { ...companies, schema: { params: { type: 'object', properties: { id: uuid, e164: { type: 'string', pattern: '^\\+1[2-9][0-9]{9}$' } } } } }, async req => {
-      if (!(await db.system('select desk_drop_number($1,$2,$3) ok', [me(req), req.params.id, req.params.e164]))[0].ok) throw no('Number not found.', 404); hooks.reload(req.params.id)
+      const ok = await db.system('select desk_drop_number($1,$2,$3) ok', [me(req), req.params.id, req.params.e164]).catch(e => { if (e.code === '55000') throw no('This company is closed. Reopen it first: a number given back cannot be taken back.'); throw e })
+      if (!ok[0].ok) throw no('Number not found.', 404); hooks.reload(req.params.id)
       // A BulkVS number is given back to the carrier now; when that fails it stays queued and is tried every hour, and the journal says why. Others, and without the API, by hand.
       const r = (await releaseNumbers(db, hooks.carrier ?? null, req.params.e164))[0]?.outcome
       return { ok: true, released: r === 'released' || r === 'gone' ? 'yes' : r ? 'later' : 'by hand' }

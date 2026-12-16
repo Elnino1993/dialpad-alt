@@ -79,7 +79,8 @@ export async function releaseNumbers(db: Db, carrier: Carrier | null, only?: str
   const out: { e164: string; outcome: string }[] = []
   for (const r of await db.system('select * from releases_due($1)', [only ?? null])) {
     const [outcome, error] = await carrier.releaseNumber(r.e164).then(x => [x, null], e => ['failed', said(e)])
-    out.push({ e164: r.e164, outcome: (await db.system('select release_result($1,$2,$3) o', [r.id, outcome, error]))[0].o })
+    const o = await db.system('select release_result($1,$2,$3) o', [r.id, outcome, error]).then(x => x[0].o as string, e => { console.error('number release result:', r.e164, outcome, said(e)); return 'failed' })
+    out.push({ e164: r.e164, outcome: o })
     if (error) console.error('number release:', r.e164, error)
   }
   return out
@@ -172,12 +173,16 @@ async function moveDone(db: Db, k: Row, done: string[], f: Follow) {
 }
 
 /** Every hour: 911 records still waiting, the orders staff placed, and numbers to give back. Nothing without a carrier. */
+let ticking = false
 export async function carrierTick(db: Db, carrier: Carrier | null, f: Follow) {
-  if (!carrier) return { e911: 0, released: 0 }
-  let sent = 0
-  for (const { e911_due: t } of await db.system('select e911_due()')) sent += (await syncE911(db, carrier, t).catch(e => { console.error('911 sending:', t, said(e)); return { sent: 0 } })).sent
-  await followOrders(db, carrier, f)
-  const released = (await releaseNumbers(db, carrier)).filter(r => r.outcome === 'released' || r.outcome === 'gone').length
+  if (!carrier || ticking) return { e911: 0, released: 0 }
+  ticking = true; let sent = 0, released = 0
+  // Each part on its own: one failing does not stop the others.
+  try {
+    try { for (const { e911_due: t } of await db.system('select e911_due($1)', [E911_TEXT.refused])) sent += (await syncE911(db, carrier, t).catch(e => { console.error('911 sending:', t, said(e)); return { sent: 0 } })).sent } catch (e) { console.error('911 sending:', said(e)) }
+    await followOrders(db, carrier, f).catch(e => console.error('carrier orders:', said(e)))
+    released = (await releaseNumbers(db, carrier).catch(e => { console.error('number release:', said(e)); return [] })).filter(r => r.outcome === 'released' || r.outcome === 'gone').length
+  } finally { ticking = false }
   return { e911: sent, released }
 }
 

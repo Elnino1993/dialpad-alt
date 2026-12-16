@@ -145,7 +145,9 @@ export class FakeCarrier implements Carrier {
   async setE911(e164: string, name: string, id: string) { this.step('setE911', [e164, name, id]); this.e911.set(e164, { name, address: id }) }
   async removeE911(e164: string) { this.step('removeE911', e164); this.e911.delete(e164) }
   async portability(e164: string) { this.step('portability', e164); return { portable: !this.notPortable.has(e164) } }
-  async portIn(order: PortOrder) { this.step('portIn', order); const id = 'P' + ++this.n; this.ports.set(id, { order, lines: order.numbers.map(e164 => ({ e164, status: 'SUBMITTED' })), files: [] }); return { orderId: id } }
+  /** Runs while the carrier takes a port order, as when something changes meanwhile. */
+  onPortIn?: () => Promise<unknown>
+  async portIn(order: PortOrder) { this.step('portIn', order); await this.onPortIn?.(); const id = 'P' + ++this.n; this.ports.set(id, { order, lines: order.numbers.map(e164 => ({ e164, status: 'SUBMITTED' })), files: [] }); return { orderId: id } }
   async portAttach(orderId: string, _note: string, files: Attachment[]) { this.step('portAttach', orderId); this.ports.get(orderId)!.files.push(...files) }
   async portStatus(orderId: string) { this.step('portStatus', orderId); return this.ports.get(orderId)?.lines ?? [] }
   async registerCampaign(o: CampaignOrder) { this.step('registerCampaign', o); return { orderId: 'C' + ++this.n, status: 'PENDING', feeCents: 3600 } }

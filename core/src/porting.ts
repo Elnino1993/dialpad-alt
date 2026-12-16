@@ -59,7 +59,7 @@ export const portingMail = (db: Db, mail: Mailer, origin: string) => (tenantId: 
   for (const u of found.to) await mail.send(u.email, `Moving your numbers: ${STATUS[r.status].toLowerCase()}`, `Hi ${u.name},\n\n${what}${r.note ? `\n\nNote from us: ${r.note}` : ''}\n\nNumbers: ${(r.numbers as string[]).map(contactName).join(', ')}\n\nFollow the request:\n${origin}/app.html#/admin/porting\n\nYou get this mail because you are the owner of the company or sent this request.`).catch(e => console.error('porting mail:', e.message))
 })
 /** Whether the carrier takes a number over, asked once an hour at most per number. */
-const PORTABLE_MS = 3600_000
+const PORTABLE_MS = 3600_000, PORTABLE_PER_HOUR = 300
 /** Moving numbers to us, both sides: the company's admins fill and send a request; staff of the service (owner, support) work the queue. Leaving: the account number and the port-out PIN. */
 export function portingRoutes(root: FastifyInstance, db: Db, cfg: PortingConfig) {
   const me = (r: { user?: Person }) => r.user!, folder = path.resolve(cfg.recordingsDir)
@@ -72,11 +72,15 @@ export function portingRoutes(root: FastifyInstance, db: Db, cfg: PortingConfig)
     return reply.send(createReadStream(f))
   }
 
-  const tell = portingMail(db, cfg.mail, cfg.origin), portable = new Map<string, [boolean, number]>()
+  const tell = portingMail(db, cfg.mail, cfg.origin), portable = new Map<string, [boolean, number]>(), asked = new Map<string, number[]>()
   /** Numbers the carrier says cannot move to us are refused before they are saved; when it does not answer, they are taken and staff find out later. */
-  const movable = async (list?: string[]) => {
+  const movable = async (tenant: string, list?: string[]) => {
     const c = cfg.carrier; if (!c || !list?.length) return
-    const now = Date.now(), ask = [...new Set(list.map(n => normalize(n)).filter((n): n is string => !!n && destination(n) === 'ok'))].filter(n => (portable.get(n)?.[1] ?? 0) < now)
+    const now = Date.now(); for (const [n, [, until]] of portable) if (until < now) portable.delete(n)
+    // At most 300 numbers a company an hour are asked about: the API account is shared by every company. Beyond that a number is taken, as when the carrier does not answer.
+    const recent = (asked.get(tenant) ?? []).filter(t => t > now - 3600_000), room = Math.max(0, PORTABLE_PER_HOUR - recent.length)
+    const ask = [...new Set(list.map(n => normalize(n)).filter((n): n is string => !!n && destination(n) === 'ok'))].filter(n => !portable.has(n)).slice(0, room)
+    asked.set(tenant, [...recent, ...ask.map(() => now)])
     for (let i = 0; i < ask.length; i += 10) await Promise.all(ask.slice(i, i + 10).map(n => c.portability(n).then(r => { portable.set(n, [r.portable, now + PORTABLE_MS]) }, e => console.error('portability:', n, e.message))))
     const no = list.map(n => normalize(n)).filter((n): n is string => !!n && portable.get(n)?.[0] === false && (portable.get(n)?.[1] ?? 0) >= now)
     if (no.length) throw new Refused(`These numbers cannot be moved to us: ${[...new Set(no)].slice(0, 5).map(contactName).join(', ')}. Ask your current carrier about them, or leave them out.`, 400)
@@ -113,12 +117,12 @@ export function portingRoutes(root: FastifyInstance, db: Db, cfg: PortingConfig)
     app.get('/api/admin/porting', async req => (await db.tenant(me(req).tenantId, q => q(`select ${COLS} from port_requests order by created_at desc`))).map(shape))
     app.get<{ Params: { id: string } }>('/api/admin/porting/:id', { schema: { params: idParams } }, async req => db.tenant(me(req).tenantId, q => read(q, req.params.id)))
     app.post<{ Body: Form }>('/api/admin/porting', { schema: { body: form } }, async req => {
-      const u = me(req); await movable(req.body.numbers); return change(u, 'port_request_created', {}, async q => {
+      const u = me(req); await movable(u.tenantId, req.body.numbers); return change(u, 'port_request_created', {}, async q => {
         const r = (await q('insert into port_requests (tenant_id, created_by) values ($1,$2) returning *', [u.tenantId, u.id]))[0], id = r.id as string; await fill(q, r, req.body); await step(q, u, id, 'draft'); return { id }
       })
     })
     app.patch<{ Params: { id: string }; Body: Form }>('/api/admin/porting/:id', { schema: { params: idParams, body: { ...form, minProperties: 1 } } }, async req => {
-      const u = me(req); await movable(req.body.numbers); return change(u, 'port_request_changed', { request: req.params.id }, async q => { await fill(q, await draft(q, req.params.id), req.body); return { ok: true } })
+      const u = me(req); if (req.body.numbers) { await db.tenant(u.tenantId, q => draft(q, req.params.id)); await movable(u.tenantId, req.body.numbers) } return change(u, 'port_request_changed', { request: req.params.id }, async q => { await fill(q, await draft(q, req.params.id), req.body); return { ok: true } })
     })
     // The letter of authorisation: the authorised person's name typed again and a tick. The time and address it came from are kept.
     app.post<{ Params: { id: string }; Body: { name: string; agree: boolean } }>('/api/admin/porting/:id/sign', { schema: { params: idParams, body: body(['name', 'agree'], { name: str(120, 1), agree: { const: true } }) } }, async req => {
@@ -172,7 +176,8 @@ export function portingRoutes(root: FastifyInstance, db: Db, cfg: PortingConfig)
       const u = me(req), id = req.params.id
       await change(u, 'port_request_cancelled', { request: id }, async q => {
         const r = (await q('select status from port_requests where id = $1 for update', [id]))[0]; if (!r) throw new Refused('Request not found.', 404)
-        if (!['draft', 'submitted'].includes(r.status)) throw new Refused('This request is already with the carrier or finished. Ask support to stop it.')
+        // Locked first, so staff sending it to BulkVS at this moment either finish before (and this refuses) or wait.
+        if (!['draft', 'submitted'].includes(r.status) || (await q('select carrier_order_open($1,$2) o', ['port', id]))[0].o) throw new Refused('This request is already with the carrier or finished. Ask support to stop it.')
         await q("update port_requests set status = 'cancelled' where id = $1", [id]); await step(q, u, id, 'cancelled')
       })
       tell(u.tenantId, id); return { ok: true }
@@ -212,7 +217,9 @@ export function portingRoutes(root: FastifyInstance, db: Db, cfg: PortingConfig)
       return reply.code(502).send({ code: 'carrier', message: 'BulkVS did not answer clearly, so the order may have been placed. Look for it in BulkVS, then say here what you found.' })
     }
     await result('pending', placed.orderId)
-    await db.system('select desk_port_status($1,$2,$3,$4,$5,$6) o', [by, id, 'sent', null, null, 'Sent to our carrier. It asks your current carrier to release the numbers.'])
+    const moved = (await db.system('select desk_port_status($1,$2,$3,$4,$5,$6) o', [by, id, 'sent', null, null, 'Sent to our carrier. It asks your current carrier to release the numbers.']))[0].o
+    // Closed meanwhile: BulkVS has an order nobody wants. Staff stop it there; nothing more is sent.
+    if (moved.outcome !== 'ok') { await journal(db, s.tenant, 'port_carrier_problem', { request: id, order: placed.orderId, numbers: r.numbers, error: `The request became ${moved.outcome} here while it was being sent. Cancel the order at BulkVS.` }); throw new Refused('The request changed while it was being sent. The order at BulkVS must be cancelled there; the journal has it.', 409) }
     let attached = true
     try { await c.portAttach(placed.orderId, 'Letter of authorization and the latest bill.', files); await db.system('select carrier_order_seen($1,null,true)', [s.order]) } catch (e) { attached = false; await journal(db, s.tenant, 'port_attach_failed', { request: id, order: placed.orderId, error: (e as Error).message }); await db.system('select carrier_order_seen($1,$2,null)', [s.order, 'files not sent']) }
     cfg.reload(s.tenant); tell(s.tenant, id); return { ok: true, orderId: placed.orderId, attached }
