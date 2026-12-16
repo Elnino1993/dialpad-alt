@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline'
 import type { FastifyInstance } from 'fastify'
 import type { Db } from './db.ts'
 import type { Esl, Headers } from './esl.ts'
-import { operatorOnly } from './owner.ts'
+import { operatorIs } from './owner.ts'
 import { normalize } from './rules.ts'
 
 /** Never 'browser': messages there carry the sign-in of people's app sessions. */
@@ -121,7 +121,7 @@ const no = (message: string, statusCode = 409) => Object.assign(new Error(messag
 /** The operator's desk: start, stop and list captures, and download what a call kept. Companies never reach any of it. */
 export function captureRoutes(root: FastifyInstance, db: Db, capture: Capture) {
   root.register(async app => {
-    app.addHook('preHandler', operatorOnly)
+    app.addHook('preHandler', operatorIs('owner', 'support'))
     const me = (r: { user?: { id: string } }) => r.user!.id, id = { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } }
     app.get('/api/owner/sip', async req => ({
       limits: CAPTURE, profiles: PROFILES,

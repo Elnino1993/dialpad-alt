@@ -4,7 +4,7 @@ import { normalize } from './rules.ts'
 import { withQuality } from './quality.ts'
 import { maySeeTask, taskRows } from './tasks.ts'
 
-export interface Person { id: string; tenantId: string; name: string; email: string; role: string; /** Runs the whole service, not only this company. */ operator?: boolean; /** A supervisor of some departments: the people they may see. */ team?: string[] | null }
+export interface Person { id: string; tenantId: string; name: string; email: string; role: string; /** Runs the whole service, not only this company. */ operator?: boolean; /** What part of the service: owner, support or billing. */ operatorRole?: string | null; /** A supervisor of some departments: the people they may see. */ team?: string[] | null }
 /** Whose calls, reviews and tasks this person may see. null means everyone's. What belongs to nobody is open to all. */
 export const sees = (u: { id: string; role: string; team?: string[] | null }): string[] | null => u.role === 'agent' ? [u.id] : u.role === 'supervisor' && u.team ? u.team : null
 /** The same in SQL: $n is the result of sees(). */

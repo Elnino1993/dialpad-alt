@@ -66,10 +66,16 @@ async function resetSecondStep([email]: string[]) {
   await c.query('delete from sessions where user_id = $1', [r.rows[0].id]); await c.query("insert into audit_log (tenant_id, action, detail) values ($1,'second_step_reset',$2)", [r.rows[0].tenant_id, JSON.stringify({ id: r.rows[0].id, by: 'operator' })])
   console.log('Second step removed. The password stays the same.')
 }
-/** Opens the page "Companies": all companies of this service, their ceilings and numbers. Give it to as few people as possible. */
-async function operator([email, on = 'on']: string[]) {
-  const r = await c.query('update users set operator = $2 where lower(email) = lower($1) and active returning id', [email ?? '', on === 'on']); if (!r.rowCount) die('No such person')
-  await c.query('delete from sessions where user_id = $1', [r.rows[0].id]); console.log(on === 'on' ? 'Done. They sign in again and must set up the second step first.' : 'Done. This person no longer sees other companies.')
+/** Opens the page "Companies" with the part of it a role allows: owner everything, support companies and SIP capture, billing plans and money. Give it to as few people as possible.
+ * Here, not on the page, the first owner is made; "off" takes the desk away. */
+async function operator([email, given = 'owner']: string[]) {
+  const role = given === 'on' ? 'owner' : given // 'on' is how it was written before roles
+  if (!email || !['owner', 'support', 'billing', 'off'].includes(role)) die('operator email [owner|support|billing|off]')
+  const r = await c.query('update users set operator_role = $2 where lower(email) = lower($1) and active returning id, operator_role', [email, role === 'off' ? null : role]); if (!r.rowCount) die('No such person')
+  await c.query('delete from sessions where user_id = $1', [r.rows[0].id])
+  await c.query("insert into audit_log (tenant_id, action, detail) values (null, $1, $2)", [role === 'off' ? 'staff_removed' : 'staff_added', JSON.stringify({ email, role: r.rows[0].operator_role, by: 'service operator', operator: 'cli' })])
+  console.log(role === 'off' ? 'Done. This person no longer sees other companies.' : `Done, as ${role}. They sign in again and must set up the second step first.`)
+  if (!(await c.query("select 1 from users where operator_role = 'owner' and active")).rowCount) console.log('Nobody is an owner now. Make someone one: operator email owner')
 }
 /** One run of the hourly billing clock, with the Stripe and mail settings of the service (STRIPE_*, MAIL_URL). */
 async function clock() {

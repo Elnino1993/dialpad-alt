@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify'
 import type { Person } from '../crm.ts'
 import type { Db, Query } from '../db.ts'
 import type { Mailer } from '../mail.ts'
-import { operatorOnly } from '../owner.ts'
+import { operatorIs } from '../owner.ts'
 import { billableMinutes } from './minutes.ts'
 import { DROP_TO_FREE, refusedByStripe, type Payments, type PlanRow } from './payments.ts'
 
@@ -82,7 +82,7 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
 
   // The operator. Discounts and refunds carry an id from the page, so a second click or a retry does nothing twice.
   root.register(async app => {
-    app.addHook('preHandler', operatorOnly)
+    app.addHook('preHandler', operatorIs('owner', 'billing'))
     const me = (r: { user?: Person }) => r.user!.id
     const company = async (by: string, id: string) => (await db.system('select * from desk_billing($1,$2)', [by, id]))[0] as { plan_id: string | null; name: string; subscription: string | null; live: boolean; owner_email: string | null } | undefined
     const missing = { code: 'request', message: 'Company not found.' }, noPlan = { code: 'plan', message: 'This company is not on a plan.' }

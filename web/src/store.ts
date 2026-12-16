@@ -25,7 +25,7 @@ const initial = {
   /** Name and logo of the signed-in company, live mode only. */
   company: null as null | { name: string; logo: string | null },
   /** Rights of the signed-in person beyond the role, live mode only. team: the people a supervisor of some departments may see. */
-  rights: { team: null as string[] | null, operator: false },
+  rights: { team: null as string[] | null, operator: false, /** owner, support or billing: the part of the operator's desk this person sees. */ operatorRole: null as string | null },
   /** Grows when an admin changed something in the company. */
   reloads: 0,
   link: null as null | { server: boolean; phone: boolean; error?: string; elsewhere?: boolean; weak?: boolean },
@@ -77,7 +77,7 @@ let loading = 0, meanwhile: Live[] = []
 export const applyPatch = (p: Live) => { if (loading && !p.reload) meanwhile.push(p); if (p.reload) { set(s => ({ reloads: s.reloads + 1 })); void loadLive().catch(() => {}); return } set(s => ({ contacts: merge(s.contacts, p.contacts?.map(c => unsaved.has(c.id) ? { ...c, ...unsaved.get(c.id)!.p } : c)), activities: p.activities?.length ? merge(s.activities, p.activities).sort((a, b) => b.at - a.at) : s.activities, /* a search can bring calls older than those on screen */ callbacks: merge(s.callbacks, p.callbacks), lists: merge(s.lists, p.lists), users: merge(s.users, p.users), queue: p.queue ?? s.queue, parked: p.parked ?? s.parked, tasks: merge(s.tasks, p.tasks).filter(t => !t.gone) })); announce(p.tasks) }
 export async function loadLive() {
   loading++
-  try { const { me, ...data } = await api<Live & { me: { id: string; team?: string[] | null; operator?: boolean } }>('/state'), later = meanwhile; setMe(me.id); set({ ...data, rights: { team: me.team ?? null, operator: !!me.operator } }); loading--; later.forEach(applyPatch); loading++ } finally { if (!--loading) meanwhile = [] }
+  try { const { me, ...data } = await api<Live & { me: { id: string; team?: string[] | null; operator?: boolean; operatorRole?: string | null } }>('/state'), later = meanwhile; setMe(me.id); set({ ...data, rights: { team: me.team ?? null, operator: !!me.operator, operatorRole: me.operatorRole ?? null } }); loading--; later.forEach(applyPatch); loading++ } finally { if (!--loading) meanwhile = [] }
 }
 
 const unsaved = new Map<string, { p: Partial<Contact>; timer: number }>()

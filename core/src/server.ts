@@ -116,7 +116,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
     const t = req.cookies[COOKIE], u = t && (await db.system('select * from session_lookup($1)', [sha256(t)]))[0]
     if (!u) return reply.code(401).send({ code: 'signin', message: 'Sign in again.' })
     req.session = t; req.totp = u.totp; req.mustEnroll = u.must_enroll
-    req.user = { id: u.user_id, tenantId: u.tenant_id, name: u.name, email: u.email, role: u.role, operator: u.operator, team: u.team }
+    req.user = { id: u.user_id, tenantId: u.tenant_id, name: u.name, email: u.email, role: u.role, operator: u.operator, operatorRole: u.operator_role, team: u.team }
     if (u.must_enroll && !ENROLL.has(req.routeOptions.url ?? '')) return reply.code(403).send({ code: 'enroll', message: 'Your company requires a second sign-in step. Reload the page to set it up.' })
     if (u.billing_suspended && !mayPay(req.routeOptions.url)) return reply.code(403).send({ code: 'billing', message: 'Your company’s payment is overdue. Open Billing to pay.' })
   })
