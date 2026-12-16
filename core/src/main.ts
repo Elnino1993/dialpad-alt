@@ -25,12 +25,12 @@ import { MODELS, suggester } from './insight.ts'
 import { roomMaxOf } from './rooms.ts'
 
 const env = (k: string): string => { const v = process.env[k]; if (!v) { console.error(`Missing ${k} in the environment`); process.exit(1) } return v }
-const domain = env('DOMAIN'), recordingsDir = env('RECORDINGS_DIR')
+const domain = env('DOMAIN'), recordingsDir = env('RECORDINGS_DIR'), directorySecret = env('DIRECTORY_SECRET')
 const db = connect(env('DATABASE_URL')), esl = new EslClient('127.0.0.1', 8021, env('ESL_PASSWORD')), logins = new SipLogins(domain)
 const speak = withSounds(db, env('VOICES_DIR'), speaker(env('VOICES_DIR')))
 for (const text of Object.values(DEFAULT_TEXT)) await speak(text) // ready before the first call, and proof that speech works
 const roomMax = (() => { try { return roomMaxOf(process.env.ROOMS_MAX_MEMBERS) } catch (e) { console.error((e as Error).message); process.exit(1) } })()
-const calls = new Calls(db, esl, { sipDomain: domain, soundsDir: env('SOUNDS_DIR'), recordingsDir, maxCallSeconds: 7200, speak, roomMax })
+const calls = new Calls(db, esl, { sipDomain: domain, soundsDir: env('SOUNDS_DIR'), recordingsDir, maxCallSeconds: 7200, speak, roomMax, blfSecret: directorySecret })
 // Live text: the audio comes in here, phrases go to whisper-server on this machine, lines to the agent and listening supervisors.
 const liveCfg = (() => { try { return liveConfig() } catch (e) { console.error((e as Error).message); process.exit(1) } })(), engine = `http://127.0.0.1:${liveCfg.enginePort}`
 const live = new LiveAudio(liveCfg), hearing = new Hearing(whisperServer(engine), { workers: liveCfg.workers, up: () => engineUp(engine) }); wireLive(db, calls, live, hearing); if (live.enabled) await live.listen(); calls.setLiveAudio(live)
@@ -51,7 +51,7 @@ calls.on('leg closed', (leg, e) => void capture.closed(leg, e))
 const carrier = carrierFromEnv()
 const web = build(db, calls, logins, { capture, origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, carrier, mail, operatorMail: process.env.OPERATOR_MAIL || undefined, livePaused: id => hearing.pausedOf(id), liveRecent: id => hearing.recent(id), suggest })
 calls.on('ended', missedNotices(db, mail, 'https://' + domain))
-const dir = buildDirectory(logins, env('DIRECTORY_SECRET'), status, (tenantId, callId) => calls.emit('saved', tenantId, callId), (tenantId, contactId) => calls.emit('contact', tenantId, contactId), (user, asked) => deskDirectory(db, vault, domain, user, asked))
+const dir = buildDirectory(logins, directorySecret, status, (tenantId, callId) => calls.emit('saved', tenantId, callId), (tenantId, contactId) => calls.emit('contact', tenantId, contactId), (user, asked) => deskDirectory(db, vault, domain, user, asked))
 const inbound = inboundServer(c => void calls.incoming(c).catch(e => console.error('incoming call:', e.message)))
 await dir.listen({ host: '127.0.0.1', port: 8081 })
 await web.listen({ host: '127.0.0.1', port: 8080 })

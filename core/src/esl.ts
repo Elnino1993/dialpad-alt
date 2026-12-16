@@ -26,8 +26,8 @@ export function parseHeaders(text: string): Headers {
   for (const line of text.split('\n')) { const i = line.indexOf(':'); if (i > 0) { const v = line.slice(i + 1).trim(); try { h[line.slice(0, i)] = decodeURIComponent(v) } catch { h[line.slice(0, i)] = v } } }
   return h
 }
-export interface Esl extends EventEmitter { readonly ready: boolean; api(cmd: string): Promise<string>; bgapi(cmd: string): Promise<string> }
-const EVENTS = 'CHANNEL_ANSWER CHANNEL_HANGUP_COMPLETE CHANNEL_BRIDGE CHANNEL_PARK PLAYBACK_STOP DTMF BACKGROUND_JOB CUSTOM sofia::register sofia::unregister sofia::expire sofia::register_failure conference::maintenance'
+export interface Esl extends EventEmitter { readonly ready: boolean; api(cmd: string): Promise<string>; bgapi(cmd: string): Promise<string>; /** Fires an event inside FreeSWITCH, such as PRESENCE_IN for the lamps of desk phones. */ sendEvent(name: string, headers: Headers): Promise<string> }
+const EVENTS = 'CHANNEL_ANSWER CHANNEL_HANGUP_COMPLETE CHANNEL_BRIDGE CHANNEL_PARK PLAYBACK_STOP DTMF BACKGROUND_JOB CUSTOM sofia::register sofia::unregister sofia::expire sofia::register_failure conference::maintenance PRESENCE_PROBE'
 
 export class EslClient extends EventEmitter implements Esl {
   ready = false
@@ -71,6 +71,11 @@ export class EslClient extends EventEmitter implements Esl {
   private send(cmd: string): Promise<string> {
     if (/[\r\n]/.test(cmd)) return Promise.reject(new Error('line break in command'))
     return new Promise((ok, fail) => { if (!this.sock?.writable) return fail(new Error('FreeSWITCH is not connected')); this.waiting.push({ ok, fail }); this.sock.write(cmd + '\n\n') })
+  }
+  sendEvent(name: string, headers: Headers): Promise<string> {
+    const lines = Object.entries(headers).map(([k, v]) => `${k}: ${v}`)
+    if (!/^[A-Z_]+$/.test(name) || lines.some(l => /[\r\n%]/.test(l))) return Promise.reject(new Error('bad event'))
+    return new Promise((ok, fail) => { if (!this.ready || !this.sock?.writable) return fail(new Error('FreeSWITCH is not connected')); this.waiting.push({ ok, fail }); this.sock.write(`sendevent ${name}\n${lines.join('\n')}\n\n`) })
   }
   async api(cmd: string) { if (!this.ready) throw new Error('FreeSWITCH is not connected'); return (await this.send('api ' + cmd)).trim() }
   bgapi(cmd: string): Promise<string> {

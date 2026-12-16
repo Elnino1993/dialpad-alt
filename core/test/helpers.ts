@@ -5,7 +5,7 @@ import { WebSocket } from 'ws'
 import { readdir, readFile } from 'node:fs/promises'
 import { PGlite } from '@electric-sql/pglite'
 import type { Db, Row } from '../src/db.ts'
-import type { Esl } from '../src/esl.ts'
+import type { Esl, Headers } from '../src/esl.ts'
 import { hashPassword } from '../src/auth.ts'
 import { DEFAULT_TEXT, type Speak } from '../src/voice.ts'
 import { stripePayments, type Payments, type PlanRow, type StripeEvent, type SubscriptionNow } from '../src/billing/payments.ts'
@@ -57,6 +57,9 @@ export class FakeEsl extends EventEmitter implements Esl {
   startGate?: Promise<unknown>
   /** FreeSWITCH without mod_audio_stream loaded. */
   noStream = false
+  /** Events fired inside FreeSWITCH with sendevent, such as the lamps' PRESENCE_IN. */
+  events: { name: string; headers: Headers }[] = []
+  async sendEvent(name: string, headers: Headers) { this.events.push({ name, headers }); return '+OK' }
   fire(name: string, uuid: string, extra: Record<string, string> = {}) { this.emit('event', { 'Event-Name': name, 'Unique-ID': uuid, ...(name === 'CHANNEL_HANGUP_COMPLETE' ? this.vars.get(uuid) : {}), ...extra }) }
   async api(cmd: string): Promise<string> {
     this.sent.push(cmd); const [name, uuid, a, b] = cmd.split(' ')
