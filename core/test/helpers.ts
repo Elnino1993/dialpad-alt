@@ -63,8 +63,8 @@ export class FakeEsl extends EventEmitter implements Esl {
     if (name === 'uuid_exists') return String(this.up.has(uuid))
     if (name === 'sched_hangup') return '+OK'
     if (name === 'sofia' || name === 'sched_api' || name === 'sched_del') return '+OK'
-    // Group calls: who sits in which room, as FreeSWITCH lists it.
-    if (name === 'conference') { if (a !== 'json_list') return '+OK Member muted'; const members = [...this.apps].filter(([u, app]) => app === `conference:${uuid}@sy` && this.up.has(u)).map(([u], i) => ({ id: i + 1, uuid: u })); return JSON.stringify([{ conference_name: uuid, members }]) }
+    // Group calls and conference rooms: who sits in which room, as FreeSWITCH lists it.
+    if (name === 'conference') { if (a !== 'json_list') return '+OK Member muted'; const members = [...this.apps].filter(([u, app]) => (app === `conference:${uuid}@sy` || app.startsWith(`conference:${uuid}@rooms`)) && this.up.has(u)).map(([u], i) => ({ id: i + 1, uuid: u })); return JSON.stringify([{ conference_name: uuid, members }]) }
     if (name === 'uuid_kill') { this.streams.delete(uuid); const p = this.pending.get(uuid); if (p) { this.pending.delete(uuid); p.ok('-ERR ' + a) } if (this.up.delete(uuid)) setImmediate(() => this.fire('CHANNEL_HANGUP_COMPLETE', uuid, { 'Hangup-Cause': a })); return '+OK' }
     if (!this.up.has(uuid)) return '-ERR No such channel!'
     if (name === 'uuid_audio_stream' && this.noStream) return '-ERR Command not found!'

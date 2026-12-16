@@ -5,6 +5,7 @@ import { phone, type LiveCall, type PhoneClient } from './phone/PhoneClient'
 import { callBlock, toE164 } from './lib'
 import { api, ApiError } from './live/api'
 import { ME, mode, setMe } from './mode'
+import type { RoomView } from './stand/ApiPhone'
 
 /** Screens touch data only through the hooks and actions below. In demo mode they change memory, in live mode they call the server. */
 const KEY = mode.live ? 'switchyard.live.v1' : 'switchyard.settings.v1'
@@ -19,6 +20,8 @@ const initial = {
   monitor: null as null | { id: string; agentId: string; callId: string; mode: 'listen' | 'whisper' | 'join'; ready: boolean },
   /** Live text of the calls this person is on or listens to, by call. Only in memory. */
   live: {} as Record<string, LiveText>,
+  /** Conference rooms in use that this person is in, owns or administers, by room. Only in memory. */
+  rooms: {} as Record<string, RoomView>,
   /** Alarm words said on calls of this person's team, newest last. */
   alarms: [] as Alarm[],
   /** Callers waiting in line right now. */
@@ -132,6 +135,8 @@ export function onLive(event: string, data: unknown) {
     return { live }
   })
 }
+/** A room with nobody left in it is over; one this person left and does not run is no longer theirs to see. */
+export const onRoom = (r: RoomView) => set(s => { const rooms = { ...s.rooms }; if (r.members.length && (r.you || r.control)) rooms[r.roomId] = r; else delete rooms[r.roomId]; return { rooms } })
 export const dismissAlarm = (key: string) => set(s => ({ alarms: s.alarms.filter(a => a.key !== key) }))
 /** An alarm goes after 5 minutes, or once its call is over: the agent's presence has changed since the alarm came, when they were on that call. */
 export const expireAlarms = () => {

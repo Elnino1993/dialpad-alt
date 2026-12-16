@@ -12,6 +12,7 @@ import type { LiveLine } from '../src/live/hear.ts'
 import { mailer } from '../src/mail.ts'
 import { withSounds } from '../src/sounds.ts'
 import { Vault } from '../src/totp.ts'
+import { hashPin } from '../src/rooms.ts'
 import { FakeEsl, FakePayments, testDb, until, wait } from './helpers.ts'
 
 const t = await testDb(), dir = await mkdtemp(path.join(tmpdir(), 'switchyard-')), esl = new FakeEsl(), co = await t.company('Demo', '+19545550140', ['ann', 'bob'])
@@ -29,6 +30,8 @@ for (const [i, u] of co.users.entries()) {
   await t.admin("update transcripts set status = 'done', done_at = now(), lines = $2, body = $3 where call_id = $1", [id, JSON.stringify(lines), lines.map(l => l.text).join('\n').repeat(2)])
   await t.admin("update insights set status = 'done', done_at = now(), claimed_at = now(), summary = 'Wants to move a piano and about 40 boxes to Atlanta in March. The pickup is on the second floor without an elevator.', next_step = 'Send a written quote by Friday.', mood = $2, card_name = 'Sales call', checks = $3, score = 67, cost = 0.012 where call_id = $1", [id, i ? 'unhappy' : 'neutral', JSON.stringify([{ item: 'Asked about stairs and large items', result: 'yes', at: 9.8 }, { item: 'Gave a price', result: 'no' }, { item: 'Agreed the next step', result: 'yes' }])])
 } await t.admin('update tenants set can_add_numbers = true')
+// A conference room ann owns; it records, so the page also shows its recordings once a meeting has ended.
+await t.admin("insert into conference_rooms (tenant_id, name, owner_id, code, guest_pin_hash, record) values ($1,'Weekly planning',$2,'418207',$3,true)", [co.id, co.users[0], await hashPin('2468')])
 const calls = new Calls(t.db, esl, { sipDomain: 'localhost', soundsDir: '/s', recordingsDir: dir, maxCallSeconds: 7200, speak }), logins = new SipLogins('localhost')
 // Billing on a pretend Stripe: two plans for sale, the demo company on one of them with a card, mail printed to the console.
 const [plan] = await t.admin("insert into plans (name, public, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, numbers_included, trial_days, stripe_product, stripe_seat_price, stripe_number_price) values ('Team', true, 2500, 1000, 2, 500, 1, 14, 'prod_t', 'price_ts', 'price_tn') returning id")

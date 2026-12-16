@@ -21,6 +21,15 @@ export const DEFAULT_TEXT = {
   drop: 'Hello, we are calling about your request. Please call us back on this number when it suits you. Thank you.',
   survey: 'How did we do today? Please press a number from 1 to 5. 5 means very good, and 1 means bad.',
   thanks: 'Thank you. Goodbye.',
+  roomCode: 'Please enter your room number, then press pound.',
+  roomPin: 'Please enter the PIN, then press pound.',
+  roomWrong: 'That did not work. Please try again.',
+  roomBye: 'Sorry, we could not let you in. Goodbye.',
+  roomWait: 'The meeting starts when the host joins. Please hold.',
+  roomFull: 'This room is full.',
+  roomClosed: 'This room is closed.',
+  roomsBusy: 'All rooms are busy right now. Please try again later.',
+  roomTimeUp: 'This meeting has reached its time limit. Goodbye.',
 } as const
 export const MAX_TEXT = 600
 

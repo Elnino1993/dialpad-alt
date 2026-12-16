@@ -45,6 +45,7 @@ import { grade as soundGrade, parseLeg, QUALITY, verdict } from '../src/quality.
 import { measure, Warning, type Sample } from '../../web/src/stand/linkStats.ts'
 import { purgeClosed } from '../src/leaving.ts'
 import { E911_TEXT } from '../src/carrierWork.ts'
+import { checkPin, hashPin, roomMaxOf } from '../src/rooms.ts'
 import { DEFAULT_TEXT, speechFile } from '../src/voice.ts'
 import { crc32, inflateRawSync } from 'node:zlib'
 
@@ -2052,6 +2053,7 @@ test('leaving: the owner alone gets contacts, calls, tasks and notes as CSV in a
   await t.admin("insert into contact_notes (tenant_id, contact_id, user_id, body) values ($1,$2,$3,'Call back after lunch')", [co.id, k, co.users[0]]); await t.admin("insert into tasks (tenant_id, title, contact_id, owner_id, due_at) values ($1,'Send the quote',$2,$3, now())", [co.id, k, co.users[0]])
   const c = (await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, user_id, started_at, answered_at, ended_at, status, outcome, note) values ($1,'out','+13055550411',$2,'bulkvs',$3, now() - interval '3 days', now() - interval '3 days' + interval '5 seconds', now() - interval '3 days' + interval '65 seconds', 'answered', 'Booked', 'Moving on Friday') returning id", [co.id, LINE, co.users[0]]))[0].id
   await t.admin("insert into recordings (call_id, tenant_id, kind, path) values ($1,$2,'call',$3)", [c, co.id, `${co.id}/${c}.wav`]); await mkdir(path.join(dir, co.id), { recursive: true }); await writeFile(path.join(dir, co.id, `${c}.wav`), wav(Buffer.alloc(1600)))
+  const room = (await t.admin("insert into conference_rooms (tenant_id, name, owner_id, code, guest_pin_hash) values ($1,'Planning',$2,'123456','x') returning id", [co.id, co.users[1]]))[0].id, meet = (await t.admin("insert into room_recordings (tenant_id, room_id, path, started_at) values ($1,$2,$3, now() - interval '1 hour') returning id", [co.id, room, `${co.id}/room-x.wav`]))[0].id; await writeFile(path.join(dir, co.id, 'room-x.wav'), wav(Buffer.alloc(800)))
   await t.admin(`insert into port_requests (tenant_id, numbers, carrier, pin_encrypted, service_address) values ($1, '{+13055550420}', 'Old Phone Co', 'SEALED-PIN', '{"street":"1 Pier St","unit":"","city":"Miami","state":"FL","zip":"33101"}')`, [co.id])
   await t.admin("insert into e911_addresses (tenant_id, label, line1, city, state, zip) values ($1,'Main','2 Dock Rd','Miami','FL','33101')", [co.id]); await t.admin("insert into tendlc_brands (tenant_id, legal_name, ein) values ($1,'A Movers LLC','12-3456789')", [co.id]); await t.admin("insert into tendlc_campaigns (tenant_id, use_case, description) values ($1,'customer_care','Quotes and moving days')", [co.id])
   assert.equal((await bob.post('/api/admin/export')).statusCode, 403, 'an admin who is not the owner'); assert.equal((await bob.get('/api/admin/export')).json().mayExport, false); await role('bob', 'agent'); assert.equal((await bob.get('/api/admin/export')).statusCode, 403, 'an agent')
@@ -2060,7 +2062,7 @@ test('leaving: the owner alone gets contacts, calls, tasks and notes as CSV in a
   const m = mail.sent.at(-1)!; assert.equal(m.to, 'ann@example.com'); const link = new RegExp(`${ORIGIN}(/api/exports/[A-Za-z0-9_-]+)\\s`).exec(m.text)![1]
   assert.ok(!JSON.stringify(await t.admin('select * from data_exports')).includes(link.split('/').at(-1)!), 'the token is kept only as a hash')
   const z = await app.inject({ url: link }); assert.equal(z.statusCode, 200); assert.equal(z.headers['content-type'], 'application/zip'); const files = unzip(z.rawPayload)
-  assert.deepEqual(Object.keys(files), ['contacts.csv', 'calls.csv', 'tasks.csv', 'notes.csv', 'recordings.csv', 'porting.csv', 'e911-addresses.csv', 'text-brand.csv', 'text-campaigns.csv'])
+  assert.deepEqual(Object.keys(files), ['contacts.csv', 'calls.csv', 'tasks.csv', 'notes.csv', 'recordings.csv', 'room-recordings.csv', 'porting.csv', 'e911-addresses.csv', 'text-brand.csv', 'text-campaigns.csv'])
   assert.match(files['porting.csv'], /"draft","\+13055550420","Old Phone Co",.*"1 Pier St, Miami, FL 33101"/); assert.ok(!Object.values(files).some(f => f.includes('SEALED-PIN')), 'never the PIN')
   assert.match(files['e911-addresses.csv'], /"Main","2 Dock Rd","","Miami","FL","33101"/); assert.match(files['text-brand.csv'], /"A Movers LLC","12-3456789"/); assert.match(files['text-campaigns.csv'], /"customer_care","Quotes and moving days"/)
   assert.ok(files['contacts.csv'].includes(`"'=HYPERLINK(""x"")","+13055550411","pat@example.com"`), 'a formula is defused, quotes are doubled, the phone stays as it is'); assert.ok(files['contacts.csv'].includes('"Wants ""two"" trucks"'))
@@ -2070,6 +2072,10 @@ test('leaving: the owner alone gets contacts, calls, tasks and notes as CSV in a
   assert.equal((await app.inject({ url: link.slice(0, -4) + 'AAAA' })).statusCode, 404, 'a wrong token'); assert.equal((await app.inject({ url: `${link}/recordings/${randomUUID()}` })).statusCode, 404)
   const log = await t.admin("select action, detail from audit_log where tenant_id = $1 and action in ('data_export_requested', 'data_export_downloaded', 'recording_opened') order by id", [co.id])
   assert.deepEqual(log.map(x => x.action).slice(-3), ['data_export_requested', 'data_export_downloaded', 'recording_opened']); assert.equal(log.at(-1)!.detail.call, c)
+  // A room meeting's recording: listed with its room and a link of its own, on the same terms.
+  assert.match(files['room-recordings.csv'], /"Planning",/); const meeting = new RegExp(`${ORIGIN}(/api/exports/[^"]+/room-recordings/${meet})"`).exec(files['room-recordings.csv'])![1], mr = await app.inject({ url: meeting }); assert.equal(mr.statusCode, 200); assert.equal(mr.rawPayload.length, 844)
+  assert.equal((await app.inject({ url: `${link}/room-recordings/${randomUUID()}` })).statusCode, 404); assert.equal((await app.inject({ url: `${link.slice(0, -4)}AAAA/room-recordings/${meet}` })).statusCode, 404, 'a wrong token')
+  assert.deepEqual((await t.admin("select detail from audit_log where tenant_id = $1 and action = 'recording_opened' order by id desc limit 1", [co.id]))[0].detail.room, meet); await t.admin('delete from conference_rooms where id = $1', [room])
   // Other companies see nothing of it.
   assert.deepEqual(await t.db.tenant(other.id, q => q('select id from data_exports')), [])
   // A link is for the owner who asked: it stops when they are no longer the owner.
@@ -3105,4 +3111,410 @@ test('BulkVS adapter, the rest of the API against the pretend BulkVS: 911 addres
   const wrong = bulkvs({ url: api, user: 'u', key: 'other-secret' }); for (const f of [() => wrong.validateAddress(place), () => wrong.releaseNumber('+13052000100'), () => wrong.registerCampaign(camp)]) await assert.rejects(f(), (e: unknown) => e instanceof CarrierRefused && !/secret/.test((e as Error).message) && /API key/.test((e as Error).message))
   await post('/_test/next', { path: 'PUT /campaigns', status: 500, body: 'oops' }); await assert.rejects(c.registerCampaign(camp), (e: unknown) => !(e instanceof CarrierRefused) && !/secret|dTpzZWNyZXQ/.test((e as Error).message))
   await new Promise(ok => srv.close(ok))
+})
+
+// ---------- conference rooms
+test('rooms: PINs are kept as salted scrypt hashes and checked in constant time', async () => {
+  const a = await hashPin('1234'), b = await hashPin('1234'); assert.notEqual(a, b, 'a salt of its own'); assert.ok(!a.includes('1234'))
+  assert.equal(await checkPin(a, '1234'), true); assert.equal(await checkPin(a, '12345'), false); assert.equal(await checkPin(a, ''), false)
+  assert.equal(await checkPin(null, '1234'), false, 'a room without a host PIN has no host by PIN'); assert.equal(await checkPin('rubbish', '1234'), false)
+})
+test('rooms: admins add, change and delete rooms; owners change their own; everyone sees the list without PINs; another company sees nothing', async ctx => {
+  const app = web(); ctx.after(async () => { await app.close(); await t.admin('delete from conference_rooms'); await role('ann', 'agent'); await role('eve', 'agent') })
+  await role('ann', 'admin'); await role('eve', 'admin'); const [annId, bobId] = co.users
+  const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com'), eve = await client(app, 'eve@example.com')
+  const room = { name: 'Weekly planning', ownerId: bobId, guestPin: '4321', hostPin: '98765' }
+  assert.equal((await bob.post('/api/rooms', room)).statusCode, 403, 'only admins add rooms')
+  for (const bad of [{ ...room, guestPin: '123' }, { ...room, guestPin: '123456789' }, { ...room, guestPin: '12a4' }, { ...room, hostPin: '4321' }, { ...room, size: 1 }, { ...room, size: 26 }, { ...room, name: ' ' }, { ...room, guestPin: undefined }])
+    assert.equal((await ann.post('/api/rooms', bad)).statusCode, 400, JSON.stringify(bad))
+  assert.equal((await ann.post('/api/rooms', { ...room, ownerId: other.users[0] })).statusCode, 404, 'an owner from another company')
+  await t.admin('update users set active = false where id = $1', [bobId]); assert.equal((await ann.post('/api/rooms', room)).statusCode, 404, 'an owner who left'); await role('bob', 'agent')
+  const made = await ann.post('/api/rooms', room); assert.equal(made.statusCode, 200, made.body); const { id, code } = made.json(); assert.match(code, /^[1-9][0-9]{5}$/)
+  const stored = (await t.admin('select * from conference_rooms where id = $1', [id]))[0]; assert.match(stored.guest_pin_hash, /^scrypt\$/); assert.equal(await checkPin(stored.guest_pin_hash, '4321'), true); assert.equal(await checkPin(stored.host_pin_hash, '98765'), true)
+  assert.deepEqual([stored.size, stored.wait_for_host, stored.record, stored.locked_until], [10, false, false, null], 'defaults')
+  assert.deepEqual((await t.admin("select detail from audit_log where tenant_id = $1 and action = 'room_added' order by id desc limit 1", [co.id]))[0].detail, { id, name: 'Weekly planning' })
+  // Everyone in the company sees the rooms; no PIN and no hash ever leaves the server.
+  const seen = (await bob.get('/api/rooms')).json(), r = seen.rooms.find((x: any) => x.id === id); assert.equal(r.code, code); assert.equal(r.hasHostPin, true); assert.equal(r.mayEdit, true); assert.equal(seen.admin, false)
+  for (const x of [made.body, JSON.stringify(seen), JSON.stringify((await ann.get('/api/rooms')).json()), JSON.stringify((await t.admin("select detail from audit_log where tenant_id = $1 and action like 'room%'", [co.id])))]) assert.ok(!/"(?:4321|98765)"|:(?:4321|98765)[,}]|scrypt|pin_?hash/i.test(x), x.slice(0, 200))
+  assert.deepEqual((await eve.get('/api/rooms')).json().rooms, [], 'another company sees no room')
+  for (const r of [await eve.patch('/api/rooms/' + id, { name: 'x' }), await eve.del('/api/rooms/' + id), await eve.post(`/api/rooms/${id}/code`), await eve.put(`/api/rooms/${id}/pins`, { guestPin: '1111' })]) assert.equal(r.statusCode, 404)
+  // The owner changes their room, not its owner, and cannot delete it. Someone else who is not an admin changes nothing.
+  assert.equal((await bob.patch('/api/rooms/' + id, { name: 'Planning', size: 25, waitForHost: true, record: true })).statusCode, 200)
+  assert.equal((await bob.patch('/api/rooms/' + id, { ownerId: annId })).statusCode, 403); assert.equal((await bob.del('/api/rooms/' + id)).statusCode, 403)
+  assert.deepEqual(Object.values((await t.admin('select name, size, wait_for_host, record, owner_id from conference_rooms where id = $1', [id]))[0]), ['Planning', 25, true, true, bobId])
+  await role('bob', 'supervisor'); const other2 = await ann.post('/api/rooms', { ...room, name: 'Ann’s room', ownerId: annId }); assert.equal(other2.statusCode, 200)
+  assert.equal((await bob.patch('/api/rooms/' + other2.json().id, { name: 'x' })).statusCode, 403, 'a supervisor does not change somebody else’s room'); assert.equal((await bob.post(`/api/rooms/${other2.json().id}/code`)).statusCode, 403); assert.equal((await bob.put(`/api/rooms/${other2.json().id}/pins`, { guestPin: '1111' })).statusCode, 403)
+  assert.equal((await bob.get('/api/rooms')).json().rooms.find((x: any) => x.id === other2.json().id).mayEdit, false); await role('bob', 'agent')
+  // Admins hand a room to someone else, only to an active person of the company.
+  assert.equal((await ann.patch('/api/rooms/' + id, { ownerId: other.users[0] })).statusCode, 404); assert.equal((await ann.patch('/api/rooms/' + id, { ownerId: annId })).statusCode, 200)
+  assert.equal((await bob.patch('/api/rooms/' + id, { name: 'y' })).statusCode, 403, 'no longer the owner')
+  await ann.patch('/api/rooms/' + id, { ownerId: bobId }); await t.admin('update users set active = false where id = $1', [bobId]); assert.equal((await ann.patch('/api/rooms/' + id, { ownerId: bobId, size: 12 })).statusCode, 200, 'the form still saves a room whose owner left'); assert.equal((await ann.patch('/api/rooms/' + id, { ownerId: annId })).statusCode, 200); await role('bob', 'agent')
+  assert.equal((await ann.del('/api/rooms/' + id)).statusCode, 200); assert.equal((await ann.del('/api/rooms/' + id)).statusCode, 404); assert.equal((await t.admin("select count(*)::int n from audit_log where tenant_id = $1 and action = 'room_deleted'", [co.id]))[0].n, 1)
+})
+test('rooms: codes are six digits and unique in the company; a new code replaces the old one; new PINs replace the old ones', async ctx => {
+  const app = web(); ctx.after(async () => { await app.close(); await t.admin('delete from conference_rooms'); await role('ann', 'agent'); await role('eve', 'agent') })
+  await role('ann', 'admin'); await role('eve', 'admin'); const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com'), eve = await client(app, 'eve@example.com')
+  const add = async (c: typeof ann, ownerId: string, n = 'Room') => { const r = await c.post('/api/rooms', { name: n, ownerId, guestPin: '2468' }); assert.equal(r.statusCode, 200, r.body); return r.json() as { id: string; code: string } }
+  const a = await add(ann, co.users[1]), b = await add(ann, co.users[0]), x = await add(eve, other.users[0]); assert.notEqual(a.code, b.code)
+  await assert.rejects(t.admin('update conference_rooms set code = $1 where id = $2', [a.code, b.id]), 'the database keeps codes unique in a company'); await t.admin('update conference_rooms set code = $1 where id = $2', [a.code, x.id]) // another company may have the same code
+  const fresh = await bob.post(`/api/rooms/${a.id}/code`); assert.equal(fresh.statusCode, 200, 'the owner makes a new code'); assert.match(fresh.json().code, /^[0-9]{6}$/); assert.notEqual(fresh.json().code, a.code)
+  assert.equal((await t.admin('select code from conference_rooms where id = $1', [a.id]))[0].code, fresh.json().code); assert.equal((await t.admin("select count(*)::int n from audit_log where tenant_id = $1 and action = 'room_code_changed'", [co.id]))[0].n, 1)
+  // New PINs: the guest PIN, the host PIN, or the host PIN taken away. Never equal to each other, even when only one is sent.
+  await t.admin("update conference_rooms set locked_until = now() + interval '1 hour' where id = $1", [a.id])
+  assert.equal((await bob.put(`/api/rooms/${a.id}/pins`, { hostPin: '2468' })).statusCode, 400, 'the same as the stored guest PIN'); assert.equal((await bob.put(`/api/rooms/${a.id}/pins`, { guestPin: '1357', hostPin: '1357' })).statusCode, 400)
+  assert.equal((await bob.put(`/api/rooms/${a.id}/pins`, {})).statusCode, 400); assert.equal((await bob.put(`/api/rooms/${a.id}/pins`, { guestPin: '12' })).statusCode, 400)
+  const set = await bob.put(`/api/rooms/${a.id}/pins`, { hostPin: '86420' }); assert.equal(set.statusCode, 200); assert.ok(!/86420|scrypt/.test(set.body))
+  let s = (await t.admin('select * from conference_rooms where id = $1', [a.id]))[0]; assert.equal(await checkPin(s.host_pin_hash, '86420'), true); assert.equal(await checkPin(s.guest_pin_hash, '2468'), true); assert.ok(s.locked_until, 'a new host PIN leaves the dial-in lock')
+  assert.equal((await bob.put(`/api/rooms/${a.id}/pins`, { guestPin: '86420' })).statusCode, 400, 'the same as the stored host PIN')
+  assert.equal((await ann.put(`/api/rooms/${a.id}/pins`, { guestPin: '97531', hostPin: null })).statusCode, 200); s = (await t.admin('select * from conference_rooms where id = $1', [a.id]))[0]
+  assert.equal(await checkPin(s.guest_pin_hash, '97531'), true); assert.equal(s.host_pin_hash, null); assert.equal(s.locked_until, null, 'a new guest PIN opens dial-in again'); assert.equal((await ann.get('/api/rooms')).json().rooms.find((r: any) => r.id === a.id).hasHostPin, false)
+  assert.deepEqual((await t.admin("select detail from audit_log where tenant_id = $1 and action = 'room_pins_changed' order by id", [co.id])).map(r => r.detail), [{ id: a.id, name: 'Room', host: 'set' }, { id: a.id, name: 'Room', guest: 'set', host: 'removed' }])
+})
+test('rooms: a number becomes the rooms line only without a department, a person or the pool; choosing one of those ends the rooms line', async ctx => {
+  const app = web(), n = '+19545550177'; ctx.after(async () => { await app.close(); await t.admin('delete from numbers where e164 = $1', [n]); await role('ann', 'agent') })
+  await role('ann', 'admin'); const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com')
+  await t.admin("insert into numbers (e164, tenant_id, carrier, department_id) values ($1,$2,'bulkvs',$3)", [n, co.id, co.dept])
+  const rooms = async () => (await t.admin('select rooms, department_id, user_id, local_pool from numbers where e164 = $1', [n]))[0]
+  assert.equal((await bob.patch('/api/admin/numbers/' + n, { rooms: true })).statusCode, 403)
+  for (const bad of [{ rooms: true, deptId: co.dept }, { rooms: true, userId: co.users[0] }, { rooms: true, pool: true }]) assert.equal((await ann.patch('/api/admin/numbers/' + n, bad)).statusCode, 400, JSON.stringify(bad))
+  assert.equal((await ann.patch('/api/admin/numbers/' + n, { rooms: true })).statusCode, 200); assert.deepEqual(await rooms(), { rooms: true, department_id: null, user_id: null, local_pool: false }, 'its department is taken off')
+  assert.equal((await ann.get('/api/admin')).json().numbers.find((x: any) => x.e164 === n).rooms, true)
+  assert.ok(!(await ann.get('/api/me')).json().numbers.some((x: any) => x.e164 === n), 'not offered as the number to call from')
+  assert.equal((await ann.patch('/api/admin/numbers/' + n, { rooms: true, deptId: null, userId: null, pool: false, active: true, skill: '' })).statusCode, 200, 'what the form sends')
+  await assert.rejects(t.admin('update numbers set department_id = $2 where e164 = $1', [n, co.dept]), 'the database refuses a rooms line with a department')
+  assert.equal((await ann.patch('/api/admin/numbers/' + n, { deptId: co.dept })).statusCode, 200); assert.deepEqual(await rooms(), { rooms: false, department_id: co.dept, user_id: null, local_pool: false })
+  await ann.patch('/api/admin/numbers/' + n, { rooms: true }); assert.equal((await ann.patch('/api/admin/numbers/' + n, { userId: co.users[1] })).statusCode, 200); assert.deepEqual(await rooms(), { rooms: false, department_id: null, user_id: co.users[1], local_pool: false })
+  await ann.patch('/api/admin/numbers/' + n, { rooms: true }); assert.equal((await ann.patch('/api/admin/numbers/' + n, { rooms: false })).statusCode, 200); assert.equal((await rooms()).rooms, false)
+  const eve = await client(app, 'eve@example.com'); await role('eve', 'admin'); assert.equal((await eve.patch('/api/admin/numbers/' + n, { rooms: true })).statusCode, 404); await role('eve', 'agent')
+})
+
+// ---------- dialing into conference rooms (FreeSWITCH as FakeEsl)
+const ROOMS_LINE = '+19545550179'
+const roomsLine = async (ctx: { after(fn: () => unknown): void }) => {
+  await t.admin("insert into numbers (e164, tenant_id, carrier, rooms) values ($1,$2,'bulkvs',true)", [ROOMS_LINE, co.id]); await t.admin('delete from room_caller_failures'); cfg({ roomWait: 400 })
+  ctx.after(async () => { await closeAll(); await t.admin('delete from room_caller_failures'); await t.admin('delete from numbers where e164 = $1', [ROOMS_LINE]); await t.admin('delete from conference_rooms'); await t.admin("update tenants set suspended_at = null, closed_at = null, delete_after = null"); await role('ann', 'agent') })
+}
+const addRoom = async (p: { tenant?: string; owner?: string; guest?: string; host?: string; wait?: boolean; record?: boolean; size?: number } = {}) => (await t.admin('insert into conference_rooms (tenant_id, name, owner_id, code, guest_pin_hash, host_pin_hash, wait_for_host, record, size) values ($1,$2,$3,$4,$5,$6,$7,$8,$9) returning id, code',
+  [p.tenant ?? co.id, 'Room', p.owner ?? co.users[1], String(100000 + Math.floor(Math.random() * 900000)), await hashPin(p.guest ?? '2468'), p.host ? await hashPin(p.host) : null, p.wait ?? false, p.record ?? false, p.size ?? 10]))[0] as { id: string; code: string }
+const dialIn = (from = CUSTOMER) => { const uuid = randomUUID(); esl.up.add(uuid); return { uuid, done: calls.incoming({ uuid, to: ROOMS_LINE.slice(1), from }) } }
+const asked = (uuid: string, what: string) => heard(uuid).filter(x => x === what).length
+/** Types the room code and the PIN at the n-th try, each ended with pound. Empty: the caller presses nothing. */
+const enter = async (uuid: string, code: string, pin: string, n = 1) => {
+  await until(() => asked(uuid, 'roomCode') >= n, 'room code asked'); for (const d of code ? code + '#' : '') dtmf(uuid, d)
+  await until(() => asked(uuid, 'roomPin') >= n, 'PIN asked'); for (const d of pin ? pin + '#' : '') dtmf(uuid, d)
+}
+const roomOf = (id: string) => 'rm' + id.replace(/-/g, '')
+const inRoom = (uuid: string, id: string) => esl.apps.get(uuid)?.startsWith(`conference:${roomOf(id)}@rooms`)
+test('rooms dial-in: a wrong room code and a wrong PIN sound the same; the third try with the guest PIN gets in; nobody is rung', async ctx => {
+  await roomsLine(ctx); const r = await addRoom(), caller = '+13055550271', x = dialIn(caller)
+  await enter(x.uuid, '000000', '2468'); await until(() => asked(x.uuid, 'roomWrong') === 1)
+  await enter(x.uuid, r.code, '1357', 2); await until(() => asked(x.uuid, 'roomWrong') === 2)
+  await enter(x.uuid, r.code, '2468', 3); await x.done
+  assert.deepEqual(heard(x.uuid), ['roomCode', 'roomPin', 'roomWrong', 'roomCode', 'roomPin', 'roomWrong', 'roomCode', 'roomPin'], 'the same words for a wrong code and a wrong PIN, no recording notice')
+  assert.ok(inRoom(x.uuid, r.id)); assert.ok(esl.sent.includes(`uuid_transfer ${x.uuid} conference:${roomOf(r.id)}@rooms inline`), 'a guest has no moderator flag'); assert.ok(esl.sent.includes(`uuid_setvar ${x.uuid} socket_resume false`))
+  assert.equal(esl.pending.size, 0, 'no department and no person rings'); assert.ok(!esl.sent.some(x => x.startsWith('originate') || x.startsWith('uuid_record')), 'nothing forwarded, the leg not recorded on its own')
+  const k = await lastIn(); assert.equal(k.room_id, r.id); assert.ok(k.answered_at); assert.equal(k.department_id, null)
+  await until(async () => (await t.admin('select count(*)::int n from room_caller_failures where caller = $1', [caller]))[0].n === 2, 'both failed tries count against the number')
+  assert.equal((await t.admin('select count(*)::int n from room_pin_failures where room_id = $1', [r.id]))[0].n, 1, 'only the wrong PIN for a real room counts against it')
+  esl.drop(x.uuid); await until(async () => (await lastIn()).ended_at); assert.equal((await lastIn()).status, 'answered')
+  assert.equal((await t.admin('select count(*)::int n from callbacks b join contacts c on c.id = b.contact_id where c.phone = $1', [caller]))[0].n, 0, 'a guest is nobody to call back')
+  const y = dialIn(caller); await until(() => asked(y.uuid, 'roomCode') === 1); esl.drop(y.uuid); await y.done; await until(async () => (await lastIn()).ended_at); assert.equal((await lastIn()).status, 'abandoned')
+  assert.equal((await t.admin('select count(*)::int n from callbacks b join contacts c on c.id = b.contact_id where c.phone = $1', [caller]))[0].n, 0, 'not even one who hung up')
+})
+test('rooms dial-in: three wrong tries in all end the call politely; another company’s room code does not open anything here', async ctx => {
+  await roomsLine(ctx); const r = await addRoom(), theirs = await addRoom({ tenant: other.id, owner: other.users[0], guest: '5555' }), x = dialIn()
+  await enter(x.uuid, theirs.code, '5555'); await until(() => asked(x.uuid, 'roomWrong') === 1)
+  await enter(x.uuid, '', '', 2); await until(() => asked(x.uuid, 'roomWrong') === 2, 'saying nothing is a try too')
+  await enter(x.uuid, r.code, '99999999', 3); await x.done
+  assert.equal(heard(x.uuid).at(-1), 'roomBye'); assert.ok(esl.sent.includes(`uuid_kill ${x.uuid} NORMAL_CLEARING`)); assert.ok(!esl.apps.get(x.uuid)?.startsWith('conference'))
+  await until(async () => (await lastIn()).ended_at); const k = await lastIn(); assert.deepEqual([k.status, k.hangup_cause, k.room_id], ['failed', 'ROOM_REFUSED', null])
+  assert.equal((await t.admin('select count(*)::int n from room_pin_failures where room_id = $1', [theirs.id]))[0].n, 0, 'the other company’s room learns nothing')
+})
+test('rooms dial-in: ten wrong PINs in an hour lock dial-in for an hour, tell the owner and admins, and the locked room sounds like a wrong PIN', async ctx => {
+  await roomsLine(ctx); await role('ann', 'admin'); const r = await addRoom({ owner: co.users[1] }), told: unknown[][] = []; calls.on('live-to', (...a: unknown[]) => told.push(a))
+  await t.admin("insert into room_pin_failures (tenant_id, room_id, at) select $1, $2, now() - interval '1 minute' from generate_series(1, 8)", [co.id, r.id])
+  await t.admin("insert into room_pin_failures (tenant_id, room_id, at) values ($1, $2, now() - interval '2 hours')", [co.id, r.id]) // too old to count
+  const x = dialIn(); await enter(x.uuid, r.code, '1111'); await until(() => asked(x.uuid, 'roomWrong') === 1)
+  assert.equal((await t.admin('select locked_until from conference_rooms where id = $1', [r.id]))[0].locked_until, null, 'nine in the last hour: not yet')
+  await enter(x.uuid, r.code, '2222', 2); await until(() => asked(x.uuid, 'roomWrong') === 2); await until(async () => (await t.admin('select locked_until from conference_rooms where id = $1', [r.id]))[0].locked_until, 'locked')
+  const lock = (await t.admin("select locked_until - now() > interval '59 minutes' and locked_until - now() <= interval '1 hour' ok from conference_rooms where id = $1", [r.id]))[0]; assert.equal(lock.ok, true, 'locked for an hour')
+  assert.deepEqual((await t.admin("select detail from audit_log where tenant_id = $1 and action = 'room_locked'", [co.id])).map(a => a.detail), [{ id: r.id, name: 'Room' }])
+  assert.equal(told.length, 1); const [tid, ids, ev, data] = told[0]; assert.equal(tid, co.id); assert.ok(co.users.every(u => (ids as string[]).includes(u)), 'ann as admin, bob as the owner'); assert.ok(!(ids as string[]).includes(other.users[0])); assert.equal(ev, 'room-locked'); assert.deepEqual(data, { roomId: r.id, name: 'Room' })
+  // Now even the right PIN does not open it, and the caller cannot tell.
+  await enter(x.uuid, r.code, '2468', 3); await x.done; assert.equal(heard(x.uuid).at(-1), 'roomBye'); assert.ok(!esl.apps.get(x.uuid)?.startsWith('conference'))
+  const y = dialIn(); await enter(y.uuid, r.code, '2468'); await until(() => asked(y.uuid, 'roomWrong') === 1); assert.ok(!inRoom(y.uuid, r.id)); assert.equal(told.length, 1, 'told once')
+  assert.equal((await t.admin('select count(*)::int n from room_pin_failures where room_id = $1', [r.id]))[0].n, 0, 'guesses at a locked room are not even counted')
+  // The lock ends with its hour; then the guest PIN works again.
+  await t.admin("update conference_rooms set locked_until = now() - interval '1 second' where id = $1", [r.id]); await enter(y.uuid, r.code, '2468', 2); await y.done; assert.ok(inRoom(y.uuid, r.id))
+  for (const a of [JSON.stringify(told), JSON.stringify(await t.admin("select detail from audit_log where action = 'room_locked'"))]) assert.ok(!/"2468"|"1111"|"2222"|scrypt/.test(a))
+})
+test('rooms dial-in: the host PIN makes a host; guests hear music until the first host is in and stay when the host leaves', async ctx => {
+  await roomsLine(ctx); const r = await addRoom({ host: '97531', wait: true }), g = dialIn('+13055550192')
+  await until(() => asked(g.uuid, 'roomCode') === 1); const limit = esl.sent.indexOf(`sched_hangup +7200 ${g.uuid} ALLOTTED_TIMEOUT`); assert.ok(limit >= 0 && limit < esl.sent.indexOf(`uuid_broadcast ${g.uuid} /s/roomCode.wav aleg`), 'the time limit runs from the answer, also while waiting for the host')
+  await enter(g.uuid, r.code, '2468'); await until(() => heard(g.uuid).includes('hold'), 'guest on hold music'); assert.ok(heard(g.uuid).includes('roomWait')); await wait(30); assert.ok(!inRoom(g.uuid, r.id), 'no host yet')
+  // The host types everything at once, without waiting for the second question.
+  const h = dialIn('+13055550193'); await until(() => asked(h.uuid, 'roomCode') === 1); for (const d of r.code + '#97531#') dtmf(h.uuid, d); await h.done; assert.ok(!heard(h.uuid).includes('roomPin'), 'typed ahead: no need to ask')
+  assert.ok(esl.sent.includes(`uuid_transfer ${h.uuid} conference:${roomOf(r.id)}@rooms+flags{moderator} inline`), 'the host joins as moderator'); assert.ok(!heard(h.uuid).includes('roomWait'))
+  await g.done; assert.ok(inRoom(g.uuid, r.id), 'the guest is let in once the host is there'); assert.ok(esl.sent.includes(`uuid_break ${g.uuid} all`), 'music stops')
+  esl.drop(h.uuid); await wait(30); assert.ok(esl.up.has(g.uuid), 'the meeting goes on without the host')
+  const late = dialIn('+13055550194'); await enter(late.uuid, r.code, '2468'); await late.done; assert.ok(inRoom(late.uuid, r.id)); assert.ok(!heard(late.uuid).includes('roomWait'), 'once a host came, guests go straight in')
+  // A new meeting waits for its host again.
+  esl.drop(g.uuid); esl.drop(late.uuid); await until(async () => !(await t.admin('select 1 from calls where ended_at is null')).length)
+  const next = dialIn('+13055550195'); await enter(next.uuid, r.code, '2468'); await until(() => heard(next.uuid).includes('roomWait')); assert.ok(!inRoom(next.uuid, r.id))
+})
+test('rooms dial-in: a full room, a closed room and a fourth room of the company refuse with one short sentence', async ctx => {
+  assert.equal(roomMaxOf(undefined), 25); assert.equal(roomMaxOf(''), 25); assert.equal(roomMaxOf('12'), 12); for (const bad of ['1', '26', '2.5', 'ten', '-3']) assert.throws(() => roomMaxOf(bad), /ROOMS_MAX_MEMBERS/, bad)
+  await roomsLine(ctx); const a = await addRoom({ size: 2 }), b = await addRoom(), c = await addRoom(), d = await addRoom()
+  const join = async (room: { code: string }) => { const x = dialIn(); await enter(x.uuid, room.code, '2468'); await x.done; return x.uuid }
+  const a1 = await join(a), a2 = await join(a); assert.ok(inRoom(a1, a.id) && inRoom(a2, a.id))
+  const a3 = await join(a); assert.equal(heard(a3).at(-1), 'roomFull'); assert.ok(!inRoom(a3, a.id)); await until(async () => (await lastIn()).ended_at); assert.deepEqual([(await lastIn()).status, (await lastIn()).hangup_cause], ['failed', 'ROOM_FULL'])
+  assert.ok(inRoom(await join(b), b.id)); assert.ok(inRoom(await join(c), c.id))
+  const d1 = await join(d); assert.equal(heard(d1).at(-1), 'roomsBusy', 'three rooms in use already'); assert.ok(!inRoom(d1, d.id))
+  assert.ok(inRoom(await join(b), b.id), 'a room already in use takes more people')
+  assert.equal(calls.lockRoom(other.id, b.id, true), false, 'not by another company'); assert.equal(calls.lockRoom(co.id, b.id, true), true)
+  const b3 = await join(b); assert.equal(heard(b3).at(-1), 'roomClosed'); assert.ok(!inRoom(b3, b.id))
+  esl.drop(a1); esl.drop(a2); await until(async () => (await t.admin('select count(*)::int n from calls where ended_at is null'))[0].n === 3)
+  assert.ok(inRoom(await join(d), d.id), 'a room came free')
+  cfg({ roomMax: 2 }); const d3 = await join(d); assert.ok(inRoom(d3, d.id)); const d4 = await join(d); assert.equal(heard(d4).at(-1), 'roomFull', 'ROOMS_MAX_MEMBERS caps every room')
+})
+test('rooms dial-in: a recording room plays the notice to everyone before they join and records the meeting once, from the first in to the last out', async ctx => {
+  await roomsLine(ctx); const r = await addRoom({ record: true }), plain = await addRoom()
+  const x = dialIn(); await enter(x.uuid, r.code, '2468'); await x.done
+  const sent = () => esl.sent.join('\n'), noticeAt = esl.sent.indexOf(`uuid_broadcast ${x.uuid} /s/notice.wav aleg`), inAt = esl.sent.findIndex(s => s.startsWith(`uuid_transfer ${x.uuid} conference:`))
+  assert.ok(noticeAt >= 0 && noticeAt < inAt, 'the notice comes first')
+  await until(() => esl.sent.some(s => s.startsWith(`conference ${roomOf(r.id)} record `)), 'recording started'); const file = esl.sent.find(s => s.startsWith(`conference ${roomOf(r.id)} record `))!.split(' ')[3]
+  assert.match(file, new RegExp(`^/r/${co.id}/room-[0-9a-f-]{36}\\.wav$`))
+  const y = dialIn(); await enter(y.uuid, r.code, '2468'); await y.done; assert.ok(heard(y.uuid).includes('notice'), 'who comes late hears it too'); assert.equal(sent().split('\n').filter(s => s.startsWith(`conference ${roomOf(r.id)} record`)).length, 1, 'one file for the meeting')
+  esl.drop(x.uuid); await wait(30); assert.ok(!sent().includes('norecord'), 'someone is still in')
+  assert.deepEqual((await t.admin('select ended_at from room_recordings where room_id = $1', [r.id])).map(x => x.ended_at), [null], 'listed from its start, still open'); esl.drop(y.uuid)
+  await until(async () => (await t.admin('select 1 from room_recordings where room_id = $1 and ended_at is not null', [r.id])).length, 'meeting recording closed'); assert.ok(esl.sent.includes(`conference ${roomOf(r.id)} norecord ${file}`))
+  const rec = (await t.admin('select * from room_recordings where room_id = $1', [r.id]))[0]; assert.equal(rec.tenant_id, co.id); assert.equal('/r/' + rec.path, file); assert.ok(rec.started_at <= rec.ended_at)
+  assert.equal((await t.admin('select count(*)::int n from recordings r join calls k on k.id = r.call_id where k.room_id = $1', [r.id]))[0].n, 0, 'not a call recording of a guest')
+  const z = dialIn(); await enter(z.uuid, plain.code, '2468'); await z.done; assert.ok(inRoom(z.uuid, plain.id)); assert.ok(!heard(z.uuid).includes('notice')); esl.drop(z.uuid); await wait(30)
+  assert.ok(!sent().includes(`conference ${roomOf(plain.id)} record`)); assert.equal((await t.admin('select count(*)::int n from room_recordings where room_id = $1', [plain.id]))[0].n, 0, 'a room that does not record has no file')
+  // FreeSWITCH refuses to record: no row for a file that does not exist.
+  const api = esl.api.bind(esl); esl.api = async (cmd: string) => / record /.test(cmd) ? (esl.sent.push(cmd), '-ERR Conference not found') : api(cmd)
+  const w = dialIn(); await enter(w.uuid, r.code, '2468'); await w.done; await until(() => esl.sent.filter(s => s.startsWith(`conference ${roomOf(r.id)} record `)).length === 2); esl.drop(w.uuid); await wait(50)
+  assert.equal((await t.admin('select count(*)::int n from room_recordings where room_id = $1', [r.id]))[0].n, 1, 'still only the first meeting')
+  // No hold music inside a room: it would be in the recording. Waiting guests get music from the core instead.
+  const profile = /<profile name="rooms">[\s\S]*?<\/profile>/.exec(await readFile(new URL('../../deploy/freeswitch/autoload_configs/conference.conf.xml', import.meta.url), 'utf8'))![0]
+  assert.ok(!/moh-sound|enter-sound|exit-sound|alone-sound/.test(profile)); assert.match(profile, /"caller-controls" value="none"/); assert.match(profile, /"rate" value="16000"/); assert.match(profile, /"max-members" value="25"/)
+})
+test('rooms dial-in: one calling number gets six failed tries an hour across all rooms; past that it gets in nowhere and no room counts it', async ctx => {
+  await roomsLine(ctx); const a = await addRoom(), b = await addRoom(), caller = '+13055550272', fails = async (who = caller) => (await t.admin('select count(*)::int n from room_caller_failures where caller = $1', [who]))[0].n
+  await t.admin("insert into room_caller_failures (tenant_id, caller, at) values ($1,$2, now() - interval '61 minutes')", [co.id, caller]) // too old to count
+  const x = dialIn(caller); for (let i = 1; i <= 3; i++) { await enter(x.uuid, String(200000 + i), '2468', i); await until(async () => await fails() === i, 'guessing room codes counts') } await x.done
+  const y = dialIn(caller); await enter(y.uuid, a.code, '1111'); await until(async () => await fails() === 4); await enter(y.uuid, b.code, '1111', 2); await until(async () => await fails() === 5); await enter(y.uuid, '300000', '2468', 3); await y.done; await until(async () => await fails() === 6)
+  const z = dialIn(caller); await enter(z.uuid, a.code, '2468'); await until(() => asked(z.uuid, 'roomWrong') === 1); assert.ok(!inRoom(z.uuid, a.id), 'even the right PIN sounds wrong now')
+  await enter(z.uuid, b.code, '1111', 2); await until(() => asked(z.uuid, 'roomWrong') === 2); await wait(50); assert.equal(await fails(), 6, 'not counted further')
+  assert.deepEqual((await t.admin('select room_id, count(*)::int n from room_pin_failures group by room_id order by room_id')).map(r => r.n), [1, 1], 'the rooms keep only the tries before the limit')
+  const other2 = dialIn('+13055550273'); await enter(other2.uuid, a.code, '2468'); await other2.done; assert.ok(inRoom(other2.uuid, a.id), 'another number is not affected')
+  // Callers who hide their number share one count.
+  await t.admin("insert into room_caller_failures (tenant_id, caller) select $1, 'anonymous' from generate_series(1, 6)", [co.id]); const anon = dialIn('anonymous'); await enter(anon.uuid, a.code, '2468'); await until(() => asked(anon.uuid, 'roomWrong') === 1); assert.ok(!inRoom(anon.uuid, a.id))
+  assert.equal((await t.db.tenant(other.id, q => q('select count(*)::int n from room_caller_failures')))[0].n, 0, 'counted per company')
+})
+test('rooms dial-in: a meeting ends by itself at the call time limit; everyone hears why', async ctx => {
+  await roomsLine(ctx); const r = await addRoom(); cfg({ maxCallSeconds: 0.6 })
+  const x = dialIn(), y = dialIn('+13055550274'); await enter(x.uuid, r.code, '2468'); await enter(y.uuid, r.code, '2468'); await x.done; await y.done; assert.ok(inRoom(x.uuid, r.id) && inRoom(y.uuid, r.id))
+  await until(() => !esl.up.has(x.uuid) && !esl.up.has(y.uuid), 'the meeting ended'); for (const u of [x.uuid, y.uuid]) assert.equal(heard(u).at(-1), 'roomTimeUp')
+  await until(async () => (await t.admin('select count(*)::int n from calls where room_id = $1 and ended_at is not null', [r.id]))[0].n === 2)
+  assert.deepEqual((await t.admin('select distinct status, hangup_cause from calls where room_id = $1', [r.id])).map(k => [k.status, k.hangup_cause]), [['answered', 'ROOM_TIME_LIMIT']])
+  cfg({ maxCallSeconds: 7200 }); const n = dialIn(); await enter(n.uuid, r.code, '2468'); await n.done; assert.ok(inRoom(n.uuid, r.id), 'the next meeting starts afresh')
+})
+test('rooms dial-in: a paused or closed company’s rooms line refuses the call; closing a company ends its rooms', async ctx => {
+  await roomsLine(ctx); const r = await addRoom(), x = dialIn(); await enter(x.uuid, r.code, '2468'); await x.done; assert.ok(inRoom(x.uuid, r.id))
+  await calls.endCompany(co.id); await until(() => !esl.up.has(x.uuid), 'the meeting ends')
+  const n = (await t.admin('select count(*)::int n from calls'))[0].n
+  await t.admin('update tenants set suspended_at = now() where id = $1', [co.id]); const p = dialIn(); await p.done; assert.ok(esl.sent.includes(`uuid_kill ${p.uuid} CALL_REJECTED`)); assert.ok(!esl.sent.includes(`uuid_answer ${p.uuid}`))
+  await t.admin("update tenants set closed_at = now(), delete_after = now() + interval '60 days' where id = $1", [co.id]); const q = dialIn(); await q.done; assert.ok(esl.sent.includes(`uuid_kill ${q.uuid} UNALLOCATED_NUMBER`))
+  assert.equal((await t.admin('select count(*)::int n from calls'))[0].n, n, 'refused calls are not stored'); await t.admin('update tenants set suspended_at = null, closed_at = null, delete_after = null where id = $1', [co.id])
+  const ok = dialIn(); await enter(ok.uuid, r.code, '2468'); await ok.done; assert.ok(inRoom(ok.uuid, r.id), 'open again')
+})
+test('rooms: deleting a room keeps its calls and recordings; room columns change only where the service writes', async ctx => {
+  await roomsLine(ctx); const r = await addRoom(), x = dialIn(); await enter(x.uuid, r.code, '2468'); await x.done; const id = (await lastIn()).id; esl.drop(x.uuid); await until(async () => (await lastIn()).ended_at)
+  await t.db.tenant(co.id, q => q("insert into room_recordings (tenant_id, room_id, path, started_at) values ($1,$2,'x.wav',now())", [co.id, r.id]))
+  await assert.rejects(t.db.tenant(co.id, q => q('update conference_rooms set tenant_id = $2 where id = $1', [r.id, other.id])), /permission/); await assert.rejects(t.db.tenant(co.id, q => q('update conference_rooms set created_at = now() where id = $1', [r.id])), /permission/)
+  await t.db.tenant(co.id, q => q("update conference_rooms set locked_until = now() where id = $1", [r.id]))
+  await t.db.tenant(co.id, q => q('delete from conference_rooms where id = $1', [r.id])); assert.equal((await row(id)).room_id, null); assert.equal((await t.admin("select room_id from room_recordings where path = 'x.wav'"))[0].room_id, null)
+  assert.deepEqual(await t.db.tenant(other.id, q => q('select * from room_recordings')), [], 'another company sees none')
+})
+
+// ---------- conference rooms from the app and host controls (FreeSWITCH as FakeEsl)
+/** cy is an admin, dee an agent; bob owns the test rooms, ann is an agent. */
+const roomPeople = async (ctx: { after: (fn: () => unknown) => void }) => {
+  const hash = (await t.admin("select password_hash from users where email = 'ann@example.com'"))[0].password_hash
+  const person = async (name: string, r: string) => (await t.admin("insert into users (tenant_id, email, name, password_hash, role) values ($1,$2,$3,$4,$5) on conflict (lower(email)) do update set active = true, role = $5, name = $3 returning id", [co.id, name + '@example.com', name, hash, r]))[0].id as string
+  const ids = { cy: await person('cy', 'admin'), dee: await person('dee', 'agent') }; ctx.after(() => t.admin('update users set active = false where id = any($1)', [[ids.cy, ids.dee]])); return ids
+}
+const appRoom = async (ctx: { after: (fn: () => unknown) => void }, more: Partial<WebConfig> = {}) => {
+  const app = web(more), [ann, bob, cy, dee, eve] = [await client(app, 'ann@example.com'), await client(app, 'bob@example.com'), await client(app, 'cy@example.com'), await client(app, 'dee@example.com'), await client(app, 'eve@example.com')]
+  const open: { close(): void }[] = []; ctx.after(() => { for (const x of open) x.close(); return app.close() }) // event streams first, or closing waits for them
+  return { app, ann, bob, cy, dee, eve, open }
+}
+const roomNow = async (c: { get(u: string): Promise<{ json(): any }> }, id: string) => (await c.get('/api/rooms')).json().rooms?.find((r: any) => r.id === id)?.live ?? null
+/** Joins from the app and answers the browser leg, as the web phone does by itself. */
+const joinApp = async (c: { post(u: string, b?: object): Promise<{ statusCode: number; json(): any }> }, roomId: string, userId: string) => { const r = await c.post(`/api/rooms/${roomId}/join`); assert.equal(r.statusCode, 200, JSON.stringify(r.json())); const leg = await esl.answer(sipUser(userId)); await until(() => inRoom(leg, roomId), 'in the room'); return { leg, host: r.json().host as boolean } }
+test('rooms app: the owner and admins join as hosts and others as guests through their browser phone, with no calls row; a full or closed room refuses with the same sentence', async ctx => {
+  await roomsLine(ctx); const { cy, dee } = await roomPeople(ctx), p = await appRoom(ctx), r = await addRoom({ owner: co.users[1], size: 3 }), rows = async () => (await t.admin('select count(*)::int n from calls'))[0].n, before = await rows()
+  const b = await joinApp(p.bob, r.id, co.users[1]); assert.equal(b.host, true, 'the owner is a host'); assert.ok(esl.sent.some(s => s.startsWith('originate') && s.includes(`sofia/browser/${sipUser(co.users[1])}`) && s.includes('X-Switchyard-Answer=auto')), 'the browser answers by itself')
+  assert.ok(esl.sent.includes(`uuid_transfer ${b.leg} conference:${roomOf(r.id)}@rooms+flags{moderator} inline`)); assert.ok(calls.busy(co.users[1]), 'gets no calls meanwhile')
+  const a = await joinApp(p.ann, r.id, co.users[0]); assert.equal(a.host, false); assert.ok(esl.sent.includes(`uuid_transfer ${a.leg} conference:${roomOf(r.id)}@rooms inline`), 'a guest has no moderator flag')
+  assert.equal((await p.ann.post(`/api/rooms/${r.id}/join`)).statusCode, 409, 'already in'); assert.equal((await p.eve.post(`/api/rooms/${r.id}/join`)).statusCode, 404, 'another company')
+  const c = await joinApp(p.cy, r.id, cy); assert.equal(c.host, true, 'an admin is a host')
+  const full = await p.dee.post(`/api/rooms/${r.id}/join`); assert.equal(full.statusCode, 409); assert.equal(full.json().message, 'This room is full.')
+  esl.drop(c.leg); await until(async () => (await roomNow(p.bob, r.id)).members.length === 2); calls.lockRoom(co.id, r.id, true)
+  const shut = await p.dee.post(`/api/rooms/${r.id}/join`); assert.equal(shut.json().message, 'This room is closed.'); assert.ok(!calls.busy(dee))
+  assert.equal(await rows(), before, 'joining from the app is nobody’s call: no row, no minutes, not in reports')
+  assert.deepEqual((await t.admin("select detail from audit_log where action = 'room_joined' and tenant_id = $1 order by at", [co.id])).map(x => x.detail.host), [true, false, true])
+  assert.equal((await p.ann.post(`/api/rooms/${r.id}/leave`)).statusCode, 200); await until(() => !esl.up.has(a.leg)); assert.equal((await p.ann.post(`/api/rooms/${r.id}/leave`)).statusCode, 409, 'not in it any more')
+  await t.admin('update tenants set suspended_at = now() where id = $1', [co.id]); assert.ok([401, 403].includes((await p.dee.post(`/api/rooms/${r.id}/join`)).statusCode), 'a paused company cannot join'); await t.admin('update tenants set suspended_at = null where id = $1', [co.id])
+})
+test('rooms app: hosts mute, unmute, mute the others, remove, lock and end; guests cannot; another company does not find the room', async ctx => {
+  await roomsLine(ctx); const { cy } = await roomPeople(ctx), p = await appRoom(ctx), r = await addRoom({ owner: co.users[1] }), act = (c: typeof p.ann, action: string, key?: string) => c.post(`/api/rooms/${r.id}/control`, { action, ...(key ? { key } : {}) })
+  const x = dialIn('+13055550281'); await enter(x.uuid, r.code, '2468'); await x.done; const g = await joinApp(p.ann, r.id, co.users[0])
+  const view = await roomNow(p.bob, r.id), key = view.members.find((m: any) => m.name === '…0281').key, annKey = view.members.find((m: any) => m.name === 'ann').key
+  assert.equal(view.control, true, 'the owner sees the controls without being in the room'); assert.equal((await roomNow(p.ann, r.id)).control, false); assert.equal(await roomNow(p.dee, r.id), null, 'not in it, not its owner, not an admin')
+  for (const a of ['mute', 'unmute', 'remove']) assert.equal((await act(p.ann, a, key)).statusCode, 403, 'a guest: ' + a); for (const a of ['mute-others', 'lock', 'unlock', 'end']) assert.equal((await act(p.ann, a)).statusCode, 403, 'a guest: ' + a)
+  for (const a of ['mute', 'lock', 'end']) assert.equal((await act(p.eve, a, key)).statusCode, 404, 'another company: ' + a)
+  const id = async (uuid: string) => JSON.parse(await esl.api(`conference ${roomOf(r.id)} json_list`))[0].members.find((m: any) => m.uuid === uuid).id
+  assert.equal((await act(p.bob, 'mute', key)).statusCode, 200); assert.ok(esl.sent.includes(`conference ${roomOf(r.id)} mute ${await id(x.uuid)}`)); assert.equal((await roomNow(p.bob, r.id)).members.find((m: any) => m.key === key).muted, true)
+  assert.equal((await act(p.bob, 'unmute', key)).statusCode, 200); assert.ok(esl.sent.includes(`conference ${roomOf(r.id)} unmute ${await id(x.uuid)}`)); assert.equal((await roomNow(p.bob, r.id)).members.find((m: any) => m.key === key).muted, false)
+  // An admin who joined as host and is no longer admin keeps the controls of this meeting; the others are muted, not the host.
+  const c = await joinApp(p.cy, r.id, cy); await role('cy', 'agent'); const was = esl.sent.length; assert.equal((await act(p.cy, 'mute-others')).statusCode, 200)
+  const muted = esl.sent.slice(was).filter(s => / mute \d+$/.test(s)); assert.deepEqual(muted.sort(), [`conference ${roomOf(r.id)} mute ${await id(x.uuid)}`, `conference ${roomOf(r.id)} mute ${await id(g.leg)}`].sort()); assert.ok(!muted.includes(`conference ${roomOf(r.id)} mute ${await id(c.leg)}`))
+  assert.deepEqual((await roomNow(p.cy, r.id)).members.map((m: any) => [m.name, m.muted, m.host]).sort(), [['ann', true, false], ['cy', false, true], ['…0281', true, false]])
+  assert.equal((await act(p.cy, 'remove', annKey)).statusCode, 200); await until(() => !esl.up.has(g.leg), 'ann is out'); assert.ok(!calls.busy(co.users[0]))
+  assert.equal((await act(p.cy, 'lock')).statusCode, 200); assert.equal((await roomNow(p.bob, r.id)).locked, true)
+  const y = dialIn('+13055550282'); await enter(y.uuid, r.code, '2468'); await y.done; assert.equal(heard(y.uuid).at(-1), 'roomClosed'); assert.equal((await p.ann.post(`/api/rooms/${r.id}/join`)).json().message, 'This room is closed.')
+  assert.equal((await act(p.cy, 'unlock')).statusCode, 200); assert.equal((await roomNow(p.bob, r.id)).locked, false)
+  assert.equal((await act(p.bob, 'remove', 'deadbeef')).statusCode, 409, 'nobody with that key'); assert.equal((await act(p.bob, 'mute')).statusCode, 400, 'whom?')
+  assert.equal((await act(p.bob, 'end')).statusCode, 200); assert.ok(esl.sent.includes(`conference ${roomOf(r.id)} hup all`)); await until(() => !esl.up.has(x.uuid) && !esl.up.has(c.leg), 'everyone is out')
+  await until(async () => (await t.admin("select hangup_cause from calls where customer = '+13055550281'"))[0].hangup_cause === 'ROOM_ENDED'); assert.equal(await roomNow(p.bob, r.id), null, 'the meeting is over'); assert.equal((await act(p.bob, 'lock')).statusCode, 409, 'nothing to lock')
+  assert.deepEqual((await t.admin("select detail->>'action' a from audit_log where action = 'room_controlled' and tenant_id = $1 order by at", [co.id])).map(x => x.a), ['mute', 'unmute', 'mute-others', 'remove', 'lock', 'unlock', 'end'])
+})
+test('rooms app: live room state reaches only the room’s people, with callers’ numbers masked, and shows who talks', async ctx => {
+  await roomsLine(ctx); const { cy } = await roomPeople(ctx), p = await appRoom(ctx); await p.app.listen({ port: 0, host: '127.0.0.1' }); const base = `http://127.0.0.1:${(p.app.server.address() as net.AddressInfo).port}`
+  const s = { ann: await eventStream(base, p.ann.cookie), bob: await eventStream(base, p.bob.cookie), cy: await eventStream(base, p.cy.cookie), dee: await eventStream(base, p.dee.cookie), eve: await eventStream(base, p.eve.cookie) }; p.open.push(...Object.values(s))
+  const r = await addRoom({ owner: co.users[1] }), x = dialIn('+13055550287'); await enter(x.uuid, r.code, '2468'); await x.done; const a = await joinApp(p.ann, r.id, co.users[0])
+  await until(() => s.ann.of('room').at(-1)?.members.length === 2 && s.cy.of('room').at(-1)?.members.length === 2, 'told')
+  const last = (who: keyof typeof s) => s[who].of('room').at(-1)
+  assert.equal(last('ann').you, last('ann').members.find((m: any) => m.name === 'ann').key); assert.equal(last('ann').control, false); assert.equal(last('bob').control, true, 'the owner'); assert.equal(last('cy').control, true, 'an admin'); assert.equal(last('bob').you, null)
+  assert.deepEqual(last('bob').members.map((m: any) => m.name).sort(), ['ann', '…0287']); assert.equal(last('bob').hostIn, false)
+  assert.equal(s.dee.of('room').length, 0, 'a colleague who is not in it'); assert.equal(s.eve.of('room').length, 0, 'another company')
+  assert.ok(!JSON.stringify([...s.ann.got, ...s.bob.got, ...s.cy.got]).includes('5550287'), 'never the whole number')
+  esl.fire('CUSTOM', x.uuid, { 'Event-Subclass': 'conference::maintenance', Action: 'start-talking', 'Conference-Name': roomOf(r.id) }); await until(() => last('ann').members.find((m: any) => m.name === '…0287').talking, 'talking')
+  esl.fire('CUSTOM', x.uuid, { 'Event-Subclass': 'conference::maintenance', Action: 'stop-talking', 'Conference-Name': roomOf(r.id) }); await until(() => !last('ann').members.find((m: any) => m.name === '…0287').talking, 'quiet')
+  esl.fire('CUSTOM', x.uuid, { 'Event-Subclass': 'conference::maintenance', Action: 'start-talking', 'Conference-Name': 'rmsomeoneelse' }); await wait(20); assert.equal(last('ann').members.find((m: any) => m.name === '…0287').talking, false)
+  const presence = async () => (await p.bob.state()).users.find((u: any) => u.id === co.users[0]).presence; assert.equal(await presence(), 'on-call')
+  await p.ann.post(`/api/rooms/${r.id}/leave`); await until(() => last('ann').you === null && last('ann').members.length === 1, 'ann learns she is out'); const n = s.ann.of('room').length
+  esl.drop(x.uuid); await until(() => last('bob').members.length === 0, 'the meeting is over'); await wait(20); assert.equal(s.ann.of('room').length, n, 'no longer told'); assert.notEqual(await presence(), 'on-call'); void a; void cy
+})
+test('rooms app: someone joining a recording room hears the notice first; the last one out closes the meeting’s file, which the owner and admins can play', async ctx => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'rooms-')); ctx.after(() => rm(dir, { recursive: true, force: true }))
+  await roomsLine(ctx); await roomPeople(ctx); const p = await appRoom(ctx, { recordingsDir: dir }), r = await addRoom({ owner: co.users[1], record: true })
+  const a = await joinApp(p.ann, r.id, co.users[0]); const notice = esl.sent.indexOf(`uuid_broadcast ${a.leg} /s/notice.wav aleg`); assert.ok(notice >= 0 && notice < esl.sent.indexOf(`uuid_transfer ${a.leg} conference:${roomOf(r.id)}@rooms inline`), 'the notice before joining')
+  await until(() => esl.sent.some(s => s.startsWith(`conference ${roomOf(r.id)} record `)), 'the meeting records')
+  const x = dialIn('+13055550288'); await enter(x.uuid, r.code, '2468'); await x.done; esl.drop(x.uuid); await wait(30); assert.ok(!esl.sent.some(s => s.includes('norecord')), 'ann is still in')
+  await p.ann.post(`/api/rooms/${r.id}/leave`); await until(async () => (await t.admin('select 1 from room_recordings where room_id = $1 and ended_at is not null', [r.id])).length, 'the file is kept'); assert.ok(esl.sent.some(s => s.startsWith(`conference ${roomOf(r.id)} norecord `)))
+  assert.equal(await roomNow(p.bob, r.id), null, 'the last leave ends the meeting')
+  const list = (await p.bob.get(`/api/rooms/${r.id}/recordings`)).json().recordings; assert.equal(list.length, 1, 'the owner'); assert.equal((await p.cy.get(`/api/rooms/${r.id}/recordings`)).json().recordings.length, 1, 'an admin')
+  assert.equal((await p.ann.get(`/api/rooms/${r.id}/recordings`)).statusCode, 403, 'a guest of the meeting'); assert.equal((await p.eve.get(`/api/rooms/${r.id}/recordings`)).statusCode, 404)
+  const rec = (await t.admin('select id, path from room_recordings where room_id = $1', [r.id]))[0]; await mkdir(path.join(dir, co.id), { recursive: true }); await writeFile(path.join(dir, rec.path), Buffer.alloc(100, 1))
+  const play = await p.bob.get(`/api/rooms/${r.id}/recordings/${rec.id}`); assert.equal(play.statusCode, 200); assert.equal(play.headers['content-type'], 'audio/wav'); assert.equal(play.rawPayload.length, 100)
+  assert.equal((await p.ann.get(`/api/rooms/${r.id}/recordings/${rec.id}`)).statusCode, 404); assert.equal((await p.eve.get(`/api/rooms/${r.id}/recordings/${rec.id}`)).statusCode, 404)
+  assert.deepEqual((await t.admin("select detail from audit_log where action = 'recording_opened' and detail ? 'recording'"))[0].detail, { room: r.id, recording: rec.id })
+  const plain = await addRoom({ owner: co.users[1] }), b = await joinApp(p.ann, plain.id, co.users[0]); assert.ok(!heard(b.leg).includes('notice')); await p.ann.post(`/api/rooms/${plain.id}/leave`); await wait(30)
+  assert.ok(!esl.sent.some(s => s.startsWith(`conference ${roomOf(plain.id)} record`))); assert.equal((await t.admin('select count(*)::int n from room_recordings where room_id = $1', [plain.id]))[0].n, 0)
+  const profile = /<profile name="rooms">[\s\S]*?<\/profile>/.exec(await readFile(new URL('../../deploy/freeswitch/autoload_configs/conference.conf.xml', import.meta.url), 'utf8'))![0]; assert.match(profile, /"energy-level" value="100"/, 'talking is told apart from a quiet line')
+})
+test('rooms app: once a meeting reached its time limit, a host cannot open it again', async ctx => {
+  await roomsLine(ctx); await roomPeople(ctx); const p = await appRoom(ctx), r = await addRoom({ owner: co.users[1] }); cfg({ maxCallSeconds: 0.5 }); ctx.after(() => { cfg({ maxCallSeconds: 7200 }); esl.holdNotice = false })
+  const b = await joinApp(p.bob, r.id, co.users[1]); esl.holdNotice = true // everyone is still hearing the goodbye
+  await until(() => heard(b.leg).includes('roomTimeUp'), 'time is up'); assert.equal(calls.lockRoom(co.id, r.id, false), false); assert.equal((await p.bob.post(`/api/rooms/${r.id}/control`, { action: 'unlock' })).statusCode, 409)
+  assert.equal((await p.ann.post(`/api/rooms/${r.id}/join`)).json().message, 'This room is closed.'); esl.holdNotice = false; esl.drop(b.leg); await until(() => !calls.busy(co.users[1]))
+})
+
+// ---------- rooms: the final fixes
+test('rooms line: callers are no customers: no contact, no webhook or CRM news, and a meeting never blocks an outgoing call or the spend check', async ctx => {
+  await roomsLine(ctx); const r = await addRoom(), callers = ['+13055550311', '+13055550312', '+13055550313'], hook = randomUUID()
+  await t.admin("insert into webhooks (id, tenant_id, url, secret, events) values ($1,$2,'https://hook.example/rooms','s','{call.started,call.finished,call.updated}')", [hook, co.id]); await t.admin("insert into crm (tenant_id, provider, token, accounts, web) values ($1,'zoho','t','https://a.example','https://w.example') on conflict do nothing", [co.id])
+  ctx.after(async () => { await t.admin('delete from outbox'); await t.admin('delete from webhooks where id = $1', [hook]); await t.admin('delete from crm where tenant_id = $1', [co.id]) })
+  await t.admin('update tenants set max_calls = 2 where id = $1', [co.id])
+  const a = dialIn(callers[0]), b = dialIn(callers[1]); await enter(a.uuid, r.code, '2468'); await enter(b.uuid, r.code, '2468'); await a.done; await b.done; assert.ok(inRoom(a.uuid, r.id) && inRoom(b.uuid, r.id))
+  const c = dialIn(callers[2]); await until(() => asked(c.uuid, 'roomCode') === 1, 'still at the prompts')
+  assert.deepEqual((await t.admin('select room_line from calls where ended_at is null and customer = any($1)', [callers])).map(x => x.room_line), [true, true, true], 'marked from the first moment')
+  // A meeting of two plus one at the prompts, max_calls 2, and a day of room minutes above the spend limit: the agent still calls out.
+  await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, room_line, cost_estimate, started_at, ended_at, status) values ($1,'in',$2,$3,'bulkvs',true,50, now() - interval '1 hour', now(),'answered')", [co.id, callers[0], ROOMS_LINE])
+  const out = await calls.dial(me(), CUSTOMER, why); assert.equal(out.state, 'connecting'); await esl.reject('browser', 'NO_ANSWER'); await until(async () => (await row(out.id)).ended_at)
+  esl.drop(c.uuid); await until(async () => (await t.admin("select status from calls where customer = $1 and ended_at is not null and status = 'abandoned'", [callers[2]])).length, 'a hang-up at the prompts is an abandoned incoming row')
+  esl.drop(a.uuid); esl.drop(b.uuid); await until(async () => !(await t.admin('select 1 from calls where ended_at is null')).length)
+  assert.equal((await t.admin('select count(*)::int n from contacts where phone = any($1)', [callers]))[0].n, 0, 'no contact')
+  assert.equal((await t.admin('select count(*)::int n from outbox o join calls k on k.id = o.call_id where k.room_line'))[0].n, 0, 'no webhook and no CRM news')
+  await t.admin("update calls set outcome = 'sale' where room_line and customer = $1", [callers[0]]); assert.equal((await t.admin('select count(*)::int n from outbox o join calls k on k.id = o.call_id where k.room_line'))[0].n, 0, 'not even on a change')
+  assert.ok((await t.admin("select count(*)::int n from outbox where call_id = $1 and event = 'call.finished'", [out.id]))[0].n >= 1, 'a customer call still makes news')
+  await t.admin('delete from calls where room_line and cost_estimate = 50')
+})
+test('rooms: deleting a room in a meeting ends the meeting; its recording row is closed and kept without the room', async ctx => {
+  await roomsLine(ctx); const app = web(), ann = await client(app, 'ann@example.com'); ctx.after(() => app.close()); await role('ann', 'admin')
+  const r = await addRoom({ record: true }), x = dialIn('+13055550321'); await enter(x.uuid, r.code, '2468'); await x.done
+  await until(async () => (await t.admin('select 1 from room_recordings where room_id = $1 and ended_at is null', [r.id])).length, 'listed while it records')
+  assert.equal((await ann.get(`/api/rooms/${r.id}/recordings`)).json().recordings.length, 0, 'shown once the meeting is over')
+  assert.equal((await ann.del(`/api/rooms/${r.id}`)).statusCode, 200); await until(() => !esl.up.has(x.uuid), 'the caller is out')
+  await until(async () => (await t.admin("select 1 from calls where customer = '+13055550321' and hangup_cause = 'ROOM_DELETED'")).length)
+  assert.equal((await t.admin("select room_id from calls where customer = '+13055550321'"))[0].room_id, null)
+  await until(async () => (await t.admin('select 1 from room_recordings where room_id is null and ended_at is not null')).length, 'the row is closed by its id'); assert.ok(esl.sent.some(s => s.startsWith(`conference ${roomOf(r.id)} norecord `)))
+  await t.admin('delete from room_recordings')
+})
+test('rooms housekeeping: rows a restart left open are closed and later expire; room files without a row go after three hours; failed tries go after an hour', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'sy-rooms-')), folder = path.join(dir, co.id); await mkdir(folder, { recursive: true }); await t.admin('delete from room_recordings'); await t.admin('update tenants set keep_recordings_days = 30 where id = $1', [co.id])
+  const file = async (name: string, hoursAgo: number) => { const f = path.join(folder, name); await writeFile(f, Buffer.alloc(100)); const at = new Date(Date.now() - hoursAgo * 3600_000); await utimes(f, at, at); return f }
+  const has = (f: string) => stat(f).then(() => true, () => false), rowOf = async (p: string) => (await t.admin('select * from room_recordings where path = $1', [p]))[0]
+  const lost = `room-${randomUUID()}.wav`, open = `room-${randomUUID()}.wav`, expired = `room-${randomUUID()}.wav`, orphan = `room-${randomUUID()}.wav`, young = `room-${randomUUID()}.wav`, call = `${randomUUID()}.wav`
+  for (const [n, h] of [[lost, 3.5], [open, 0.5], [expired, 31 * 24], [orphan, 4], [young, 1], [call, 5]] as const) await file(n, h)
+  await t.admin("insert into room_recordings (tenant_id, path, started_at, ended_at) values ($1,$2, now() - interval '5 hours', null), ($1,$3, now() - interval '1 hour', null)", [co.id, `${co.id}/${lost}`, `${co.id}/${open}`])
+  await t.admin("insert into room_recordings (tenant_id, path, started_at, ended_at, created_at) values ($1,$2, now() - interval '31 days', now() - interval '31 days', now() - interval '31 days')", [co.id, `${co.id}/${expired}`])
+  const r = await addRoom()
+  await t.admin("insert into room_caller_failures (tenant_id, caller, at) values ($1,'+13055550331', now() - interval '61 minutes'), ($1,'+13055550332', now())", [co.id])
+  await t.admin("insert into room_pin_failures (tenant_id, room_id, at) values ($1,$2, now() - interval '61 minutes'), ($1,$2, now())", [co.id, r.id])
+  await housekeeping(t.db, dir)
+  const closed = await rowOf(`${co.id}/${lost}`); assert.ok(closed.ended_at, 'closed'); assert.ok(Math.abs(+closed.ended_at - (Date.now() - 3.5 * 3600_000)) < 60_000, 'at the last write of its file'); assert.ok(await has(path.join(folder, lost)))
+  assert.equal((await rowOf(`${co.id}/${open}`)).ended_at, null, 'a meeting that may still be going stays open')
+  assert.equal(await rowOf(`${co.id}/${expired}`), undefined); assert.ok(!await has(path.join(folder, expired)), 'retention removes room recordings too')
+  assert.ok((await t.admin("select 1 from audit_log where tenant_id = $1 and action = 'recordings_expired' and detail->>'rooms' = 'true'", [co.id])).length)
+  assert.ok(!await has(path.join(folder, orphan)), 'an old room file nobody knows'); assert.ok(await has(path.join(folder, young)), 'a young one may belong to a meeting'); assert.ok(await has(path.join(folder, call)), 'only room files')
+  assert.deepEqual((await t.admin('select caller from room_caller_failures')).map(x => x.caller), ['+13055550332']); assert.equal((await t.admin('select count(*)::int n from room_pin_failures'))[0].n, 1)
+  // The cut-off meeting ages like any other and goes with retention.
+  await t.admin("update room_recordings set created_at = now() - interval '31 days' where path = $1", [`${co.id}/${lost}`]); await housekeeping(t.db, dir)
+  assert.equal(await rowOf(`${co.id}/${lost}`), undefined); assert.ok(!await has(path.join(folder, lost)))
+  await t.admin('update tenants set keep_recordings_days = 365'); await t.admin('delete from room_recordings'); await t.admin('delete from room_caller_failures'); await t.admin('delete from conference_rooms'); await rm(dir, { recursive: true })
+})
+test('rooms: a new guest PIN forgets the wrong PINs counted so far; a new host PIN alone does not', async ctx => {
+  await roomsLine(ctx); const app = web(), bob = await client(app, 'bob@example.com'); ctx.after(() => app.close()); const r = await addRoom({ owner: co.users[1] }), n = async () => (await t.admin('select count(*)::int n from room_pin_failures where room_id = $1', [r.id]))[0].n
+  await t.admin('insert into room_pin_failures (tenant_id, room_id) select $1, $2 from generate_series(1, 4)', [co.id, r.id])
+  assert.equal((await bob.put(`/api/rooms/${r.id}/pins`, { hostPin: '86420' })).statusCode, 200); assert.equal(await n(), 4)
+  assert.equal((await bob.put(`/api/rooms/${r.id}/pins`, { guestPin: '1357' })).statusCode, 200); assert.equal(await n(), 0)
+})
+test('rooms dial-in: an entry ends after three waits however many keys come, and keys past the buffer do not keep it open', async ctx => {
+  await roomsLine(ctx); await addRoom(); const press = async (uuid: string, every: number, max: number) => { const from = Date.now(); while (!asked(uuid, 'roomPin') && Date.now() - from < max) { dtmf(uuid, '1'); await wait(every) } return Date.now() - from }
+  const x = dialIn('+13055550341'); await until(() => asked(x.uuid, 'roomCode') === 1); const took = await press(x.uuid, 150, 4000); assert.ok(asked(x.uuid, 'roomPin'), 'a key every 150 ms cannot hold the prompt'); assert.ok(took < 3000, String(took))
+  cfg({ roomWait: 1000 }); const y = dialIn('+13055550342'); await until(() => asked(y.uuid, 'roomCode') === 1); for (let i = 0; i < 40; i++) dtmf(y.uuid, '2')
+  const full = await press(y.uuid, 150, 4000); assert.ok(asked(y.uuid, 'roomPin')); assert.ok(full < 2500, `ends a wait after the last kept key, not at the 3 s limit: ${full}`)
+})
+test('rooms app: a person removed from the company leaves the room at once, also as a host', async ctx => {
+  await roomsLine(ctx); const { cy, dee } = await roomPeople(ctx), p = await appRoom(ctx), r = await addRoom({ owner: co.users[1] }); await role('ann', 'admin')
+  const ann = await client(p.app, 'ann@example.com'), x = dialIn('+13055550351'); await enter(x.uuid, r.code, '2468'); await x.done
+  const h = await joinApp(p.cy, r.id, cy), g = await joinApp(p.dee, r.id, dee); assert.equal(h.host, true); assert.ok(calls.roomHost(co.id, r.id, cy))
+  for (const id of [cy, dee]) assert.equal((await ann.patch(`/api/admin/people/${id}`, { active: false })).statusCode, 200)
+  await until(() => !esl.up.has(h.leg) && !esl.up.has(g.leg), 'both are out'); assert.ok(!calls.busy(cy) && !calls.busy(dee)); assert.equal(calls.roomHost(co.id, r.id, cy), false)
+  assert.ok(esl.up.has(x.uuid), 'the meeting goes on for the others'); assert.deepEqual((await roomNow(p.bob, r.id)).members.map((m: any) => m.name), ['…0351'])
+})
+test('rooms: deleting a closed company removes its rooms, meeting recordings, tries and files', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'sy-purge-rooms-')), h = await t.company('Room Movers', '+12125550188', ['rita', 'rory']), rel = `${h.id}/room-${randomUUID()}.wav`
+  const r = await addRoom({ tenant: h.id, owner: h.users[0], record: true }); await mkdir(path.join(dir, h.id), { recursive: true }); await writeFile(path.join(dir, rel), Buffer.alloc(100))
+  await t.admin("insert into room_recordings (tenant_id, room_id, path, started_at, ended_at) values ($1,$2,$3, now(), now())", [h.id, r.id, rel]); await t.admin('insert into room_pin_failures (tenant_id, room_id) values ($1,$2)', [h.id, r.id]); await t.admin("insert into room_caller_failures (tenant_id, caller) values ($1,'+13055550361')", [h.id])
+  await t.admin("insert into calls (tenant_id, direction, customer, line, carrier, room_line, room_id, status, ended_at) values ($1,'in','+13055550361','+12125550188','bulkvs',true,$2,'answered',now())", [h.id, r.id])
+  await t.admin("update tenants set closed_at = now() - interval '61 days', delete_after = now() - interval '1 minute' where id = $1", [h.id])
+  assert.deepEqual((await purgeClosed(t.db, { recordingsDir: dir })).deleted, ['Room Movers'], 'the room’s owner does not hold the company back')
+  for (const tb of ['conference_rooms', 'room_recordings', 'room_pin_failures', 'room_caller_failures', 'calls', 'users']) assert.equal((await t.admin(`select count(*)::int n from ${tb} where tenant_id = $1`, [h.id]))[0].n, 0, tb)
+  assert.ok(!await stat(path.join(dir, h.id)).then(() => true, () => false), 'the meeting files are gone'); await rm(dir, { recursive: true })
 })

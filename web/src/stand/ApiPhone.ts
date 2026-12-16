@@ -8,10 +8,12 @@ import type { DialRequest, LiveCall, PhoneClient, TransferTarget } from '../phon
 type SessionEvent = Parameters<UA['newRTCSession']>[1]
 
 interface ServerCall { id: string; dir: 'in' | 'out'; customer: string; line: string; state: 'connecting' | 'ringing' | 'notice' | 'active' | 'voicemail' | 'ended'; startedAt: number; answeredAt?: number; recording: boolean; unrecorded?: boolean; status?: string; mine: boolean; onMobile?: boolean; onDesk?: boolean; third?: LiveCall['third']; guest?: boolean; by?: string; news?: string; offer?: boolean; need?: string; intercom?: boolean; room?: LiveCall['room'] }
+/** As the server sends it: you is this person's own key in the room, control whether they may change it. */
+export interface RoomView { roomId: string; members: { key: string; name: string; host: boolean; muted: boolean; talking: boolean; waiting?: true }[]; locked: boolean; hostIn: boolean; you: string | null; control: boolean }
 export interface Link { server: boolean; phone: boolean; error?: string; /** Another tab or computer of this person has the phone. */ elsewhere?: boolean; /** The connection of this person is failing during a call. */ weak?: boolean }
 interface Login { uri: string; password: string; server: string; ice: RTCIceServer[] }
 
-export interface PhoneOptions { onPatch?: (p: unknown) => void; onReconnect?: () => void; onMonitor?: (m: { id: string; agentId: string; callId: string; mode: 'listen' | 'whisper' | 'join'; ready: boolean } | null) => void; /** Live text, hints and alarms of calls. */ onLive?: (event: string, data: unknown) => void; microphone?: () => string; /** 0 to 1. */ ringVolume?: () => number; describe?: (c: { customer: string; by?: string; intercom?: boolean; offer?: boolean }) => { title: string; body: string } }
+export interface PhoneOptions { onPatch?: (p: unknown) => void; onReconnect?: () => void; onMonitor?: (m: { id: string; agentId: string; callId: string; mode: 'listen' | 'whisper' | 'join'; ready: boolean } | null) => void; /** A conference room this person is in, owns or administers changed. */ onRoom?: (r: RoomView) => void; /** Live text, hints and alarms of calls. */ onLive?: (event: string, data: unknown) => void; microphone?: () => string; /** 0 to 1. */ ringVolume?: () => number; describe?: (c: { customer: string; by?: string; intercom?: boolean; offer?: boolean }) => { title: string; body: string } }
 
 /** The real phone: the server owns the call, JsSIP only carries this person's audio. */
 export class ApiPhone implements PhoneClient {
@@ -33,6 +35,8 @@ export class ApiPhone implements PhoneClient {
   private renew = false
   private relisten = 0
   private monitorId = ''
+  /** A room joined from the app: its leg is answered by itself. true while the join is being asked for. */
+  private roomLeg: string | true | '' = ''
   private onError: (m: string) => void
   private opts: PhoneOptions
   constructor(onError: (m: string) => void, opts: PhoneOptions = {}) { this.onError = onError; this.opts = opts; this.audio.autoplay = true }
@@ -40,7 +44,7 @@ export class ApiPhone implements PhoneClient {
   subscribe(fn: (c: LiveCall | null) => void) { this.subs.add(fn); return () => { this.subs.delete(fn) } }
   private emit() { this.subs.forEach(f => f(this.call)) }
   private setLink(p: Partial<Link>) { this.link = { ...this.link, ...p }; this.emit() }
-  get busy() { return this.placing || !!this.monitorId || (!!this.call && this.call.state !== 'ended') }
+  get busy() { return this.placing || !!this.monitorId || !!this.roomLeg || (!!this.call && this.call.state !== 'ended') }
 
   /** No microphone: everything on screen stays up to date, but calls are not sent here. */
   watch(error: string) { this.watching = true; this.link = { server: false, phone: false, error }; this.listen() }
@@ -77,6 +81,7 @@ export class ApiPhone implements PhoneClient {
       if (es.readyState === EventSource.CLOSED) { clearTimeout(this.relisten); this.relisten = window.setTimeout(() => this.listen(), 3000) }
     }
     es.addEventListener('phone', e => this.onPhone(JSON.parse((e as MessageEvent).data)))
+    es.addEventListener('room', e => { const r = JSON.parse((e as MessageEvent).data) as RoomView; if (!r.you && this.roomLeg && this.roomLeg !== true && this.roomRoom === r.roomId) { this.roomLeg = ''; this.emit() } this.opts.onRoom?.(r) })
     es.addEventListener('monitor', e => { const m = JSON.parse((e as MessageEvent).data); this.monitorId = m?.id ?? ''; this.opts.onMonitor?.(m) })
     // Another tab of the same person has finished with this call.
     es.addEventListener('done', () => { if (this.call?.state === 'ended') { this.call = null; this.emit() } })
@@ -114,13 +119,13 @@ export class ApiPhone implements PhoneClient {
     const attach = (pc: RTCPeerConnection) => pc.addEventListener('track', t => { this.audio.srcObject = t.streams[0] ?? new MediaStream([t.track]); this.audio.play().catch(() => this.onError('The browser blocked sound. Click anywhere on the page.')) })
     let pc: RTCPeerConnection | undefined
     s.on('peerconnection', (p: { peerconnection: RTCPeerConnection }) => { pc = p.peerconnection; attach(pc) })
-    const monitor = this.monitorId === id // a supervisor listening in is warned too, but the call is not theirs to report
+    const monitor = this.monitorId === id || (!!this.roomLeg && (this.roomLeg === true || this.roomLeg === id)) // a supervisor listening in, or someone in a room, is warned too, but the call is not theirs to report
     s.on('confirmed', () => { if (pc) this.measuring(pc, String(id), s, !monitor) })
-    s.on('getusermediafailed', () => { this.onError('No access to the microphone. Allow it in the address bar.'); if (this.call) void api(`/calls/${this.call.id}/hangup`, {}).catch(() => {}) })
+    s.on('getusermediafailed', () => { this.onError('No access to the microphone. Allow it in the address bar.'); if (this.call) void api(`/calls/${this.call.id}/hangup`, {}).catch(() => {}); if (this.roomLeg) void this.leaveRoom(this.roomRoom).catch(() => {}) })
     const gone = () => { if (this.session !== s) return; this.session = undefined; if (this.renew) this.reconnect() }
     s.on('ended', gone); s.on('failed', gone)
     // A call this person has just placed is answered at once; a customer's call waits for a click.
-    if (e.request.getHeader('X-Switchyard-Answer') === 'auto' && (this.placing || this.call?.id === id || this.monitorId === id)) this.openSound()
+    if (e.request.getHeader('X-Switchyard-Answer') === 'auto' && (this.placing || this.call?.id === id || this.monitorId === id || this.roomLeg === true || this.roomLeg === id)) this.openSound()
   }
   /** Looks at what the browser receives every 2 seconds while the call lasts, warns when it is bad, and reports it once at the end. */
   private measuring(pc: RTCPeerConnection, id: string, s: RTCSession, report: boolean) {
@@ -182,6 +187,15 @@ export class ApiPhone implements PhoneClient {
     if (this.busy) return; this.placing = true; this.call = null; this.emit()
     try { this.onServer(await api<ServerCall>('/colleague', { userId })) } finally { this.placing = false; this.emit() }
   }
+  private roomRoom = ''
+  /** Joins a conference room: the server rings this browser, which answers by itself. */
+  async joinRoom(roomId: string) {
+    if (this.busy) throw new Error('Finish the current call first.')
+    if (!this.link.phone) throw new Error('Your phone is not connected here.')
+    this.roomLeg = true; this.roomRoom = roomId; this.emit()
+    try { this.roomLeg = (await api<{ id: string }>(`/rooms/${roomId}/join`, {})).id } catch (e) { this.roomLeg = ''; throw e } finally { this.emit() }
+  }
+  async leaveRoom(roomId: string) { await api(`/rooms/${roomId}/leave`, {}); if (this.roomRoom === roomId) { this.roomLeg = ''; this.emit() } }
   answer() { this.openSound() }
   hangup() { this.post('/hangup') }
   setMuted(v: boolean) { if (!this.call || !this.session) return; if (v) this.session.mute({ audio: true }); else this.session.unmute({ audio: true }); this.call = { ...this.call, muted: v }; this.emit() }
