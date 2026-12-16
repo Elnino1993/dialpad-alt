@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { CallError, Calls, sipUser, type CallView } from '../src/calls.ts'
+import { callPatch } from '../src/crm.ts'
 import { EslClient, Frames, inboundServer } from '../src/esl.ts'
 import { cost, destination, isEmergency, isOpen, normalize, refuse, withinHours, type Guard } from '../src/rules.ts'
 import { NOT_FOUND, SipLogins } from '../src/auth.ts'
@@ -870,6 +871,12 @@ test('connection quality: the call view carries the verdict, the report counts t
   await t.admin('update users set team_only = true where id = $1', [b]); const own = (await bob.get(url)).json(); assert.equal(own.total.judged, 2); assert.deepEqual(own.people.map((p: any) => p.id), [b]); assert.deepEqual(own.worst.map((w: any) => w.id), [both, noisy]); assert.ok(!(await acts(bob)).has(mine))
   await role('bob', 'agent'); const refused = await bob.get(url); assert.equal(refused.statusCode, 403)
   await t.admin('update users set team_only = false'); await t.admin('insert into department_members values ($1,$2,$3) on conflict do nothing', [co.id, co.dept, b]); await t.admin('delete from call_quality'); await role('ann', 'agent'); await app.close()
+})
+test('connection quality: the finished call is sent again once its legs are measured, both legs in one patch', async () => {
+  await t.admin('delete from call_quality'); const x = await talking(), seen: { id: string; n: number }[] = []
+  const on = (tenant: string, id: string) => { if (id === x.id) void t.db.tenant(tenant, async q => (await q('select count(*)::int n from call_quality where call_id = $1', [id]))[0].n).then(n => seen.push({ id, n })) }; calls.on('saved', on)
+  await t.admin("update calls set answered_at = now() - interval '1 minute' where id = $1", [x.id]); esl.vars.set(x.cust, rtp('4.21')); esl.vars.set(x.agent, rtp('3.1')); esl.drop(x.cust); await until(async () => (await sound(x.id)).length === 2, 'two rows'); await until(() => seen.some(s => s.n === 2), 'a patch after both legs'); calls.off('saved', on)
+  const p = await t.db.tenant(co.id, q => callPatch(q, x.id)); assert.equal(p.activities![0].quality.grade, 'poor'); assert.equal(p.activities![0].quality.fault, 'agent'); await until(() => !esl.up.size)
 })
 test('desk phones: added by MAC, each maker gets its own file, only through the company key, never another company’s phone', async () => {
   const app = web(); await role('ann', 'admin'); await role('eve', 'admin'); const ann = await client(app, 'ann@example.com'), eve = await client(app, 'eve@example.com'), get = (u: string) => app.inject({ url: u })

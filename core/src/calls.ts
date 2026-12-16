@@ -554,9 +554,14 @@ export class Calls extends EventEmitter {
     try {
       const uuid = e['Unique-ID'], g = this.gone.get(uuid), ref = this.whose(uuid) ?? g?.ref
       if (g) { clearTimeout(g.timer); this.gone.delete(uuid) }
-      const q = ref && parseLeg(e); if (ref && q) void saveLeg(this.db, ref, q)
+      const q = ref && parseLeg(e); if (ref && q) void saveLeg(this.db, ref, q).then(() => this.resend(ref.tenantId, ref.callId))
     } catch (err) { console.error('call quality:', (err as Error).message) }
   }
+  /** The legs close after the call is saved; one more patch (for both legs together) brings the verdict to the screens. */
+  private resend(tenantId: string, callId: string) {
+    clearTimeout(this.resaving.get(callId)); this.resaving.set(callId, setTimeout(() => { this.resaving.delete(callId); this.emit('saved', tenantId, callId) }, 1000).unref())
+  }
+  private resaving = new Map<string, NodeJS.Timeout>()
   private onHangup(uuid: string, why: string) {
     const id = this.byLeg.get(uuid), c = id ? this.live.get(id) : undefined
     if (!c) return
