@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events'
+import { WebSocket } from 'ws'
 import { readdir, readFile } from 'node:fs/promises'
 import { PGlite } from '@electric-sql/pglite'
 import type { Db, Row } from '../src/db.ts'
@@ -48,6 +49,8 @@ export class FakeEsl extends EventEmitter implements Esl {
   apps = new Map<string, string>()
   /** What each leg's hangup event carries besides the cause, such as its sound measurements. */
   vars = new Map<string, Record<string, string>>()
+  /** Live audio streams (mod_audio_stream) by leg: where they go and whether they are paused. */
+  streams = new Map<string, { url: string; paused: boolean }>()
   fire(name: string, uuid: string, extra: Record<string, string> = {}) { this.emit('event', { 'Event-Name': name, 'Unique-ID': uuid, ...(name === 'CHANNEL_HANGUP_COMPLETE' ? this.vars.get(uuid) : {}), ...extra }) }
   async api(cmd: string): Promise<string> {
     this.sent.push(cmd); const [name, uuid, a, b] = cmd.split(' ')
@@ -56,8 +59,9 @@ export class FakeEsl extends EventEmitter implements Esl {
     if (name === 'sofia' || name === 'sched_api' || name === 'sched_del') return '+OK'
     // Group calls: who sits in which room, as FreeSWITCH lists it.
     if (name === 'conference') { if (a !== 'json_list') return '+OK Member muted'; const members = [...this.apps].filter(([u, app]) => app === `conference:${uuid}@sy` && this.up.has(u)).map(([u], i) => ({ id: i + 1, uuid: u })); return JSON.stringify([{ conference_name: uuid, members }]) }
-    if (name === 'uuid_kill') { const p = this.pending.get(uuid); if (p) { this.pending.delete(uuid); p.ok('-ERR ' + a) } if (this.up.delete(uuid)) setImmediate(() => this.fire('CHANNEL_HANGUP_COMPLETE', uuid, { 'Hangup-Cause': a })); return '+OK' }
+    if (name === 'uuid_kill') { this.streams.delete(uuid); const p = this.pending.get(uuid); if (p) { this.pending.delete(uuid); p.ok('-ERR ' + a) } if (this.up.delete(uuid)) setImmediate(() => this.fire('CHANNEL_HANGUP_COMPLETE', uuid, { 'Hangup-Cause': a })); return '+OK' }
     if (!this.up.has(uuid)) return '-ERR No such channel!'
+    if (name === 'uuid_audio_stream') { const s = this.streams.get(uuid); if (a === 'start') { if (s) return '-ERR'; this.streams.set(uuid, { url: b, paused: false }) } else if (!s) return '-ERR'; else if (a === 'stop') this.streams.delete(uuid); else s.paused = a === 'pause'; return '+OK Success' }
     if (name === 'uuid_bridge' && this.up.has(a) && !this.failBridge) this.pairs.set(uuid, a)
     if (name === 'uuid_park') { const other = this.pairs.get(uuid); this.pairs.delete(uuid); if (other && this.up.delete(other)) this.fire('CHANNEL_HANGUP_COMPLETE', other, { 'Hangup-Cause': 'NORMAL_CLEARING' }) } // at once, like the real thing
     if (name === 'uuid_transfer') { const other = this.pairs.get(uuid) ?? [...this.pairs].find(x => x[1] === uuid)?.[0]; this.pairs.delete(uuid); if (other) this.pairs.delete(other); this.apps.set(uuid, cmd.split(' ').at(-2)!); if (a === '-both' && other) { this.apps.delete(other); this.apps.set(other, b) } }
@@ -75,7 +79,7 @@ export class FakeEsl extends EventEmitter implements Esl {
   leg(match: string) { for (const [uuid, p] of this.pending) if (p.dest.includes(match)) return uuid; return undefined }
   async answer(match: string) { await until(() => this.leg(match), 'leg ' + match); const u = this.leg(match)!, p = this.pending.get(u)!; this.pending.delete(u); this.up.add(u); p.ok('+OK ' + u); return u }
   async reject(match: string, cause: string) { await until(() => this.leg(match), 'leg ' + match); const u = this.leg(match)!, p = this.pending.get(u)!; this.pending.delete(u); this.fire('CHANNEL_HANGUP_COMPLETE', u, { 'Hangup-Cause': cause }); await wait(); p.ok('-ERR ' + cause); return u }
-  drop(uuid: string, cause = 'NORMAL_CLEARING') { this.up.delete(uuid); this.fire('CHANNEL_HANGUP_COMPLETE', uuid, { 'Hangup-Cause': cause }) }
+  drop(uuid: string, cause = 'NORMAL_CLEARING') { this.up.delete(uuid); this.streams.delete(uuid); this.fire('CHANNEL_HANGUP_COMPLETE', uuid, { 'Hangup-Cause': cause }) }
 }
 
 /** Names files after their text, so tests can see what the caller heard. */
@@ -135,3 +139,26 @@ export class FakeCarrier implements Carrier {
     await this.onBuy?.(e164); this.bought.push(e164); this.stock = this.stock.filter(n => n.e164 !== e164); return { ok: true as const }
   }
 }
+
+/** 16 kHz mono audio from parts of [seconds, speech?]: speech is a wavering tone, quiet is faint noise. */
+export function speechPcm(parts: [number, boolean][]) {
+  const n = parts.reduce((a, [s]) => a + Math.round(s * 16000), 0), pcm = new Int16Array(n); let i = 0
+  for (const [s, loud] of parts) for (let k = 0; k < Math.round(s * 16000); k++, i++) pcm[i] = loud ? Math.round(6000 * (0.6 + 0.4 * Math.sin(2 * Math.PI * 4 * k / 16000)) * Math.sin(2 * Math.PI * 220 * k / 16000)) : Math.round((Math.random() - 0.5) * 100)
+  return pcm
+}
+/** A 16 kHz stereo WAV file: left is the customer, right the agent, as mod_audio_stream sends them. */
+export function stereoWav(left: Int16Array, right: Int16Array) {
+  const n = Math.max(left.length, right.length), data = Buffer.alloc(n * 4), h = Buffer.alloc(44)
+  for (let i = 0; i < n; i++) { data.writeInt16LE(left[i] ?? 0, i * 4); data.writeInt16LE(right[i] ?? 0, i * 4 + 2) }
+  h.write('RIFF'); h.writeUInt32LE(36 + data.length, 4); h.write('WAVEfmt ', 8); h.writeUInt32LE(16, 16); h.writeUInt16LE(1, 20); h.writeUInt16LE(2, 22); h.writeUInt32LE(16000, 24); h.writeUInt32LE(64000, 28); h.writeUInt16LE(4, 32); h.writeUInt16LE(16, 34); h.write('data', 36); h.writeUInt32LE(data.length, 40)
+  return Buffer.concat([h, data])
+}
+/** Stands in for mod_audio_stream: connects to the address and sends the WAV's samples in 20 ms binary frames. Resolves with the socket, or null if the connection was refused. */
+export async function fakeAudioSender(url: string, file?: Buffer, frame = 1280) {
+  const ws = new WebSocket(url)
+  const ok = await new Promise<boolean>(r => { ws.once('open', () => r(true)); ws.once('error', () => r(false)); ws.once('close', () => r(false)) })
+  if (!ok) return null
+  if (file) { const data = file.subarray(44); for (let i = 0; i < data.length; i += frame) ws.send(data.subarray(i, i + frame)); await new Promise<void>(r => ws.send(Buffer.alloc(0), () => r())) }
+  return ws
+}
+export const closed = (ws: WebSocket) => ws.readyState === WebSocket.CLOSED ? Promise.resolve() : new Promise<void>(r => ws.once('close', () => r()))

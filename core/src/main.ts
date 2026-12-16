@@ -18,6 +18,7 @@ import { lateTasks } from './tasks.ts'
 import { purgeClosed } from './leaving.ts'
 import { Vault } from './totp.ts'
 import { DEFAULT_TEXT, speaker } from './voice.ts'
+import { LiveAudio, liveConfig } from './live/audio.ts'
 
 const env = (k: string): string => { const v = process.env[k]; if (!v) { console.error(`Missing ${k} in the environment`); process.exit(1) } return v }
 const domain = env('DOMAIN'), recordingsDir = env('RECORDINGS_DIR')
@@ -25,6 +26,8 @@ const db = connect(env('DATABASE_URL')), esl = new EslClient('127.0.0.1', 8021, 
 const speak = withSounds(db, env('VOICES_DIR'), speaker(env('VOICES_DIR')))
 for (const text of Object.values(DEFAULT_TEXT)) await speak(text) // ready before the first call, and proof that speech works
 const calls = new Calls(db, esl, { sipDomain: domain, soundsDir: env('SOUNDS_DIR'), recordingsDir, maxCallSeconds: 7200, speak })
+// Live text: the audio comes in here. Nothing is streamed until the company switch and the speech engine are wired to it.
+const live = new LiveAudio(liveConfig()); if (live.enabled) await live.listen(); calls.setLiveAudio(live)
 const stale = (await db.system('select close_stale_calls() n'))[0].n
 if (stale) console.log(`${stale} unfinished calls closed after a restart`)
 const vault = new Vault(env('APP_SECRET'))
@@ -63,7 +66,7 @@ setInterval(late, 60_000).unref()
 const stop = () => {
   inbound.close(); esl.stop()
   setTimeout(() => process.exit(0), 4000).unref()
-  void Promise.allSettled([web.close(), dir.close(), db.close()]).then(() => process.exit(0))
+  void Promise.allSettled([web.close(), dir.close(), live.close(), db.close()]).then(() => process.exit(0))
 }
 process.on('SIGTERM', stop)
 process.on('SIGINT', stop)

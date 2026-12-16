@@ -6,6 +6,9 @@ trap 'echo "Stopped at line $LINENO. Nothing after it was done. Fix the cause an
 FS_REV=4bd5e8085484b876ef69813d75bc73bbebf660cb      # FreeSWITCH v1.11.5
 SOFIA_REV=32d723dd1877f00ac8fa119b2544a97c460593e2   # sofia-sip v1.13.20
 SPANDSP_REV=51c5f417b1a9b9375a1b9c53ad7b78180de37611 # spandsp 3.1.1
+# mod_audio_stream: the last MIT-licensed commit (later ones are AGPL), with the libwsc commit it pins as a submodule.
+AUDIO_STREAM_REV=d219ede2740cb2820ce5ecb828dda69fd520290a
+LIBWSC_REV=88ca0406e2c1a4428f9f868e66e0b35938611f7a
 NODE_VERSION=v24.13.0
 NODE_SHA=e798599612f4bb71333a3397ab0d095fd62214e115aea45aa858a145fc72d67e
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
@@ -43,7 +46,7 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -yq ca-certificates curl git xz-utils build-essential cmake autoconf automake libtool libtool-bin pkg-config yasm nasm bison zlib1g-dev uuid-dev \
   libssl-dev libcurl4-openssl-dev libpcre2-dev libedit-dev libsqlite3-dev libspeex-dev libspeexdsp-dev libldns-dev libsndfile1-dev libopus-dev libsrtp2-dev \
-  libtiff-dev libjpeg62-turbo-dev libminiupnpc-dev libnatpmp-dev libncurses-dev libpq-dev unixodbc-dev libexpat1-dev libgdbm-dev libdb-dev \
+  libtiff-dev libjpeg62-turbo-dev libminiupnpc-dev libnatpmp-dev libncurses-dev libpq-dev unixodbc-dev libexpat1-dev libgdbm-dev libdb-dev libevent-dev \
   postgresql caddy coturn nftables espeak-ng sox restic unattended-upgrades
 
 say "Accounts and folders"
@@ -75,6 +78,14 @@ if ! built fs "$FS_MARK"; then
   printf '%s\n' applications/mod_commands applications/mod_dptools codecs/mod_opus dialplans/mod_dialplan_xml endpoints/mod_sofia event_handlers/mod_event_socket \
     formats/mod_sndfile formats/mod_tone_stream loggers/mod_console loggers/mod_logfile xml_int/mod_xml_curl applications/mod_conference > modules.conf
   ./bootstrap.sh -j; ./configure --quiet --prefix=/opt/freeswitch; make -j"$JOBS" -s; make -s install; echo "$FS_MARK" > /opt/freeswitch/.built-fs
+fi
+# Live text: sends each recorded call's audio to the call service on this machine. Built against the FreeSWITCH above, as its README says.
+if ! built audio_stream "$AUDIO_STREAM_REV $FS_MARK"; then
+  say "Building mod_audio_stream"; fetch mod_audio_stream https://github.com/amigniter/mod_audio_stream.git "$AUDIO_STREAM_REV"
+  git submodule update -q --init libs/libwsc; [ "$(git -C libs/libwsc rev-parse HEAD)" = "$LIBWSC_REV" ] || die "Unexpected source for libwsc"
+  rm -rf build; mkdir build; cd build; PKG_CONFIG_PATH=/opt/freeswitch/lib/pkgconfig cmake -DCMAKE_BUILD_TYPE=Release .. >/dev/null; make -j"$JOBS" -s; make -s install
+  [ -f /opt/freeswitch/mod/mod_audio_stream.so ] || die "mod_audio_stream was not installed into /opt/freeswitch/mod"
+  echo "$AUDIO_STREAM_REV $FS_MARK" > /opt/freeswitch/.built-audio_stream
 fi
 
 say "Node.js $NODE_VERSION"
