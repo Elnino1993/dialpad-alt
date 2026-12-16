@@ -16,7 +16,7 @@ const newest = (q: Query): Promise<Row[]> => q(NEWEST, [REQUIRED])
 /** Texts anybody may read, because the sign-up page shows them before there is an account. The list has no bodies. */
 export function publicDocumentRoutes(app: FastifyInstance, db: Db) {
   app.get('/api/documents', async () => (await newest(db.system)).map(({ body: _, ...d }) => d))
-  app.get<{ Params: { kind: string; version: string } }>('/api/documents/:kind/:version', { schema: { params: { type: 'object', properties: { kind: { enum: [...REQUIRED, 'e911'] }, version: { type: 'string', pattern: '^[0-9]{1,6}$' } } } } }, async req => {
+  app.get<{ Params: { kind: string; version: string } }>('/api/documents/:kind/:version', { schema: { params: { type: 'object', properties: { kind: { enum: REQUIRED }, version: { type: 'string', pattern: '^[0-9]{1,6}$' } } } } }, async req => {
     const d = (await db.system('select kind, version, title, body, published_at "publishedAt" from documents where kind = $1 and version = $2', [req.params.kind, +req.params.version]))[0]
     if (!d) throw new Refused('Document not found.', 404); return d
   })
@@ -48,8 +48,8 @@ export function termsRoutes(root: FastifyInstance, db: Db, reload: (tenantId: st
         if (!await isOwner(q, u)) throw new Refused('Only the owner of the company can accept these texts.', 403)
         const cur = (await q('select max(version) v from documents where kind = $1', [b.kind]))[0].v
         if (!cur || cur !== b.version) throw new Refused('This text has changed. Reload the page and read it again.')
-        const had = (await q('select at from acceptances where kind = $1 and version = $2', [b.kind, b.version]))[0]; if (had) return { ok: true, at: had.at } // the first record stays
-        await q('insert into acceptances (tenant_id, kind, version, user_id, ip) values ($1,$2,$3,$4,$5)', [u.tenantId, b.kind, b.version, u.id, req.ip])
+        // the first record stays; a double click inserts nothing and gets the same answer
+        if (!(await q('insert into acceptances (tenant_id, kind, version, user_id, ip) values ($1,$2,$3,$4,$5) on conflict do nothing returning 1 x', [u.tenantId, b.kind, b.version, u.id, req.ip])).length) return { ok: true }
         await q('insert into audit_log (tenant_id, user_id, action, detail) values ($1,$2,$3,$4)', [u.tenantId, u.id, 'terms_accepted', JSON.stringify({ kind: b.kind, version: b.version, ip: req.ip })]); return { ok: true }
       })
       reload(u.tenantId); return r

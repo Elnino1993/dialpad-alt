@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Btn, Dialog } from '../components/ui'
 import { api } from './api'
 
-export const KIND: Record<string, string> = { terms: 'Terms of use', dpa: 'Data processing agreement', recording: 'Call recording notice', e911: '911 notice' }
+export const KIND: Record<string, string> = { terms: 'Terms of use', dpa: 'Data processing agreement', recording: 'Call recording notice' }
 const Err = ({ children }: { children: string }) => children ? <p role="alert" style={{ color: 'var(--bad)' }}>{children}</p> : null
 
 /** The text of one version, for reading. Works without a session, so the sign-up page uses it too. */

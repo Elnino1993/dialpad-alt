@@ -1,6 +1,6 @@
 -- Terms the service publishes, in versions, and the company owner's acceptance of each. The text of a version never changes: a new text is a new version.
 -- Only the desk function below adds one, and only for an owner of the service; the app's role can read them (sign-up shows them before anyone has an account) and nothing else.
-create table documents (id uuid primary key default gen_random_uuid(), kind text not null check (kind in ('terms', 'dpa', 'recording', 'e911')), version int not null check (version > 0),
+create table documents (id uuid primary key default gen_random_uuid(), kind text not null check (kind in ('terms', 'dpa', 'recording')), version int not null check (version > 0),
   title text not null check (length(title) between 1 and 120), body text not null check (length(body) between 1 and 200000), published_at timestamptz not null default now(), published_by uuid references users on delete set null, unique (kind, version));
 grant select on documents to switchyard_app;
 
@@ -24,7 +24,7 @@ create function desk_documents(p_by uuid) returns table (id uuid, kind text, ver
 -- For each company and each kind that has a published text: the newest version accepted, by whom, when and from where. Nothing for a kind nobody published.
 create function desk_terms(p_by uuid, p_tenant uuid default null) returns table (tenant_id uuid, kind text, current_version int, accepted_version int, at timestamptz, by_name text, ip text) language plpgsql security definer set search_path = public, pg_temp as $$ begin
   perform desk_check_role(p_by, '{owner,support}'); return query
-  select t.id, d.kind, d.v, a.version, a.at, u.name, a.ip from tenants t cross join (select x.kind, max(x.version) v from documents x where x.kind <> 'e911' group by x.kind) d
+  select t.id, d.kind, d.v, a.version, a.at, u.name, a.ip from tenants t cross join (select x.kind, max(x.version) v from documents x group by x.kind) d
     left join lateral (select * from acceptances c where c.tenant_id = t.id and c.kind = d.kind order by c.version desc limit 1) a on true left join users u on u.id = a.user_id
   where p_tenant is null or t.id = p_tenant order by t.id, d.kind; end $$;
 revoke all on function desk_publish_document, desk_documents, desk_terms from public;
