@@ -21,6 +21,7 @@ import { TermsPage } from './Terms'
 import { LeavingPage, PortingPage } from './Porting'
 import { TextRegistrationPage } from './TextRegistration'
 import { ExportPage } from './Export'
+import { BuyNumber } from './BuyNumber'
 import { DeptEditor, emptyDept, hoursText, type Dept } from './DeptEditor'
 
 interface Person { id: string; name: string; email: string; role: string; active: boolean; deptIds: string[]; totp?: boolean; officeId: string | null; extension: string; skills: string[]; teamOnly: boolean; owner: boolean }
@@ -103,7 +104,7 @@ function Message({ d, run }: Props) {
   return <Page title="Voicemail message" intro="When an answering machine picks up, one click leaves this message and the agent moves on to the next customer."><section className="panel pad stack"><VoiceText label="Message" rows={5} hint="Say who is calling and which number to call back." placeholder={d.texts.drop} value={v} onChange={setV} onError={setErr} /><ErrorText>{err}</ErrorText><div className="row"><Btn kind="primary" disabled={v.trim() === d.company.dropText} onClick={() => void run(() => api('/admin/voicemail-drop', { text: v }, 'PATCH'), 'Message saved.')}>Save message</Btn></div></section></Page>
 }
 function Numbers({ d, run }: Props) {
-  const [edit, setEdit] = useState<Num>(), [num, setNum] = useState(''), [err, setErr] = useState(''), use = (n: Num) => n.pool ? 'pool' : n.userId ? 'u:' + n.userId : n.deptId ?? ''
+  const [edit, setEdit] = useState<Num>(), [num, setNum] = useState(''), [err, setErr] = useState(''), [shop, setShop] = useState(false), use = (n: Num) => n.pool ? 'pool' : n.userId ? 'u:' + n.userId : n.deptId ?? ''
   const setUse = (n: Num, v: string): Num => v === 'pool' ? { ...n, pool: true, userId: null } : v.startsWith('u:') ? { ...n, pool: false, deptId: null, userId: v.slice(2) } : { ...n, pool: false, userId: null, deptId: v || null }
   const save = async () => {
     if (!edit) return
@@ -111,8 +112,9 @@ function Numbers({ d, run }: Props) {
     if (!edit.id && !toE164(num)) return setErr('Enter a 10-digit US number.')
     try { if (edit.id) await api('/admin/numbers/' + edit.id, { ...body, active: edit.active, skill: edit.skill ?? '' }, 'PATCH'); else await api('/admin/numbers', { ...body, number: num, carrier: edit.carrier }); setEdit(undefined); await run(async () => {}, 'Number saved.') } catch (e) { setErr((e as Error).message) }
   }
-  return <Page title="Phone numbers" intro="A department number takes calls for that department. A person’s own number rings only them. Local pool numbers are shown to customers with the same area code." actions={d.company.canAddNumbers ? <Btn kind="primary" icon={Plus} onClick={() => { setErr(''); setNum(''); setEdit({ id: '', e164: '', carrier: 'bulkvs', deptId: d.departments[0]?.id ?? null, userId: null, pool: false, active: true, skill: null }) }}>Add number</Btn> : undefined}>
+  return <Page title="Phone numbers" intro="A department number takes calls for that department. A person’s own number rings only them. Local pool numbers are shown to customers with the same area code." actions={d.company.canAddNumbers ? <><Btn onClick={() => setShop(true)}>Get a new number</Btn><Btn kind="primary" icon={Plus} onClick={() => { setErr(''); setNum(''); setEdit({ id: '', e164: '', carrier: 'bulkvs', deptId: d.departments[0]?.id ?? null, userId: null, pool: false, active: true, skill: null }) }}>Add number</Btn></> : undefined}>
     {!d.company.canAddNumbers && <p className="dim">New numbers are added by the system operator.</p>}
+    {shop && <BuyNumber base="/admin/numbers" onDone={() => run(async () => {}, 'Number bought.')} onClose={() => setShop(false)} />}
     <Table rows={d.numbers} empty="No numbers yet" onRow={n => { setErr(''); setEdit(n) }} cols={[{ key: 'e', label: 'Number', sort: n => n.e164, render: n => fmtPhone(n.e164) }, { key: 'u', label: 'Used for', render: n => !n.active ? <Tag>Switched off</Tag> : n.pool ? 'Local pool' : n.userId ? `${d.people.find(p => p.id === n.userId)?.name}, own number` : d.departments.find(x => x.id === n.deptId)?.name ?? <Tag tone="warn">Not assigned, callers get voicemail</Tag> }, { key: 'r', label: 'Calls back go to', render: n => n.pool ? d.departments.find(x => x.id === n.deptId)?.name ?? <Tag tone="warn">Voicemail only</Tag> : '' }, { key: 'c', label: 'Carrier', sort: n => n.carrier, render: n => CARRIER[n.carrier] }]} />
     {edit && <Dialog title={edit.id ? fmtPhone(edit.e164) : 'Add number'} onClose={() => setEdit(undefined)} foot={<Btn kind="primary" onClick={() => void save()}>Save</Btn>}>{!edit.id && <><Field label="Number" hint="Only numbers your company owns at the carrier. This does not buy a number."><input autoFocus inputMode="tel" value={num} onChange={e => setNum(e.target.value)} /></Field><Field label="Carrier that owns it"><select value={edit.carrier} onChange={e => setEdit({ ...edit, carrier: e.target.value })}>{Object.entries(CARRIER).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></Field></>}
       <Field label="Used for"><select value={use(edit)} onChange={e => setEdit(setUse(edit, e.target.value))}><option value="">Not assigned</option><option value="pool">Local pool for outgoing calls</option><optgroup label="Departments">{d.departments.map(x => <option key={x.id} value={x.id}>{x.name}</option>)}</optgroup><optgroup label="A person’s own number">{d.people.filter(p => p.active || p.id === edit.userId).map(p => <option key={p.id} value={'u:' + p.id}>{p.name}</option>)}</optgroup></select></Field>

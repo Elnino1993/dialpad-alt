@@ -31,7 +31,9 @@ import { mailer, MemoryMailer } from '../src/mail.ts'
 import { missedNotices } from '../src/notices.ts'
 import { sendReports } from '../src/reports.ts'
 import { billableMinutes } from '../src/billing/minutes.ts'
-import { FakeEsl, FakePayments, fakeSpeak, testDb, until, wait } from './helpers.ts'
+import { FakeCarrier, FakeEsl, FakePayments, fakeSpeak, testDb, until, wait } from './helpers.ts'
+import { bulkvs, CarrierRefused, carrierFromEnv } from '../src/carrier.ts'
+import { SEARCHES_PER_HOUR } from '../src/numbers.ts'
 import { refusedByStripe, stripePayments } from '../src/billing/payments.ts'
 import { createFromCheckout, ipKey } from '../src/billing/signup.ts'
 import { billingClock } from '../src/billing/clock.ts'
@@ -2322,4 +2324,85 @@ test('10DLC queue: owner and support answer, billing and company admins are refu
   const j = (await own.get('/api/owner/journal')).json().filter((x: any) => x.action === 'tendlc_status_changed'); assert.equal(j.length, 3); assert.ok(j.every((x: any) => x.company === 'A' && x.operator === 'eve@example.com'))
   assert.deepEqual((await t.admin("select detail->>'status' s from audit_log where tenant_id = $1 and action = 'tendlc_status_changed' order by id", [co.id])).map(a => a.s), ['rejected', 'approved', 'approved'], 'the company journal too')
   await tendlcDone(app, dir)
+})
+
+const shopApp = (carrier: FakeCarrier | null) => build(t.db, calls, new SipLogins('phone.test'), { origin: ORIGIN, sipDomain: 'phone.test', turnHost: 'phone.test', turnSecret: 's', recordingsDir: '/r', speak: fakeSpeak, vault: new Vault('k'), carrier })
+const shopDone = async (app: ReturnType<typeof build>) => {
+  await t.admin("delete from numbers where e164 like '+1305555019%'"); await t.admin("delete from audit_log where action in ('number_bought', 'number_added', 'number_purchase_unknown', 'number_paid_not_added')")
+  await t.admin('delete from user_totp'); await t.admin("delete from users where email in ('own@example.com','bil@example.com')"); await t.admin('update users set operator_role = null')
+  await t.admin('update tenants set can_add_numbers = false, max_numbers = null, plan_id = null where id = any($1)', [[co.id, other.id]]); await t.admin("delete from plans where name = 'Numbers'")
+  for (const w of ['ann', 'bob', 'eve']) await role(w, 'agent'); await app.close()
+}
+test('number purchase: admins search and buy only when allowed, the plan is checked before the carrier, carrier and insert failures go to the operator, searches are limited', async () => {
+  const carrier = new FakeCarrier(), app = shopApp(carrier); await role('ann', 'admin'); await role('bob', 'agent')
+  const ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com'), url = '/api/admin/numbers', find = (n: string) => t.admin('select tenant_id, carrier, department_id, local_pool, active from numbers where e164 = $1', [n])
+  const entries = (action: string) => t.admin('select user_id, detail from audit_log where tenant_id = $1 and action = $2 order by id', [co.id, action])
+  for (const r of [await ann.get(url + '/available?areaCode=305'), await ann.post(url + '/buy', { e164: '+13055550190' })]) { assert.equal(r.statusCode, 403); assert.match(r.json().message, /added by the system operator/) }
+  assert.deepEqual([carrier.searched, carrier.bought], [[], []], 'the carrier is not asked while the company may not add numbers')
+  await t.admin('update tenants set can_add_numbers = true where id = $1', [co.id])
+  for (const r of [await bob.get(url + '/available?areaCode=305'), await bob.post(url + '/buy', { e164: '+13055550190' })]) assert.equal(r.statusCode, 403, 'agents cannot')
+  for (const bad of ['abc', '055', '3051']) assert.equal((await ann.get(url + '/available?areaCode=' + bad)).statusCode, 400, bad)
+  assert.equal((await ann.post(url + '/buy', { e164: '3055550190' })).statusCode, 400)
+  let r = await ann.get(url + '/available?areaCode=305'); assert.equal(r.statusCode, 200); const found = r.json()
+  assert.deepEqual(found.numbers[0], { e164: '+13055550190', city: 'Miami', state: 'FL' }); assert.equal(found.numbers.length, 3); assert.equal(found.monthlyCents, null, 'no plan, no price')
+  const [plan] = await t.admin("insert into plans (name, seat_cents, minutes_per_seat, overage_cents_per_min, number_cents, numbers_included) values ('Numbers', 2000, 1000, 2, 450, 5) returning id"); await t.admin('update tenants set plan_id = $2 where id = $1', [co.id, plan.id])
+  assert.equal((await ann.get(url + '/available?areaCode=305')).json().monthlyCents, 0, 'within the included numbers')
+  await t.admin('update plans set numbers_included = 0 where id = $1', [plan.id]); assert.equal((await ann.get(url + '/available?areaCode=305')).json().monthlyCents, 450, 'the plan’s number price')
+  r = await ann.post(url + '/buy', { e164: '+13055550190' }); assert.equal(r.statusCode, 200); assert.deepEqual(carrier.bought, ['+13055550190'])
+  const [row] = await find('+13055550190'); assert.deepEqual([row.tenant_id, row.carrier, row.local_pool, row.active], [co.id, 'bulkvs', false, true]); assert.ok(row.department_id, 'it rings a department')
+  assert.ok((await ann.get('/api/admin')).json().numbers.some((n: any) => n.e164 === '+13055550190'), 'it is among the company’s numbers')
+  assert.deepEqual((await entries('number_bought')).map(e => [e.user_id, e.detail.number]), [[co.users[0], '+13055550190']])
+  r = await ann.post(url + '/buy', { e164: '+13055550190' }); assert.equal(r.statusCode, 409); assert.equal(carrier.bought.length, 1, 'not bought twice')
+  const active = (await t.admin('select count(*)::int n from numbers where tenant_id = $1 and active', [co.id]))[0].n
+  await t.admin('update tenants set max_numbers = $2 where id = $1', [co.id, active]); r = await ann.post(url + '/buy', { e164: '+13055550191' }); assert.equal(r.statusCode, 403); assert.equal(r.json().code, 'plan-limit'); assert.equal(carrier.bought.length, 1, 'the plan is checked before anything is bought')
+  await t.admin('update tenants set max_numbers = null where id = $1', [co.id])
+  carrier.refusing = true; r = await ann.post(url + '/buy', { e164: '+13055550191' }); assert.equal(r.statusCode, 409); assert.equal(r.json().code, 'carrier-refused'); assert.match(r.json().message, /not available to Purchase/); assert.equal((await find('+13055550191')).length, 0)
+  carrier.failing = true; r = await ann.post(url + '/buy', { e164: '+13055550191' }); assert.equal(r.statusCode, 502); assert.equal(r.json().code, 'carrier'); assert.match(r.json().message, /may have been bought/); assert.equal((await find('+13055550191')).length, 0)
+  assert.deepEqual((await entries('number_purchase_unknown')).map(e => [e.detail.number, e.detail.by, e.detail.user]), [['+13055550191', 'carrier', co.users[0]]])
+  // Another company holds the number on our side: the carrier sold it, our insert fails.
+  await t.admin("insert into numbers (e164, tenant_id, carrier) values ('+13055550192', $1, 'bulkvs')", [other.id])
+  r = await ann.post(url + '/buy', { e164: '+13055550192' }); assert.equal(r.statusCode, 502); assert.equal(r.json().code, 'not-added'); assert.match(r.json().message, /operator has been told/); assert.ok(carrier.bought.includes('+13055550192'))
+  assert.deepEqual((await find('+13055550192')).map(x => x.tenant_id), [other.id], 'nothing moved'); assert.equal((await entries('number_paid_not_added'))[0].detail.number, '+13055550192')
+  await t.admin("insert into users (tenant_id, email, name, role, password_hash, operator_role) select tenant_id, 'own@example.com', 'own', 'agent', password_hash, 'owner' from users where email = 'eve@example.com'"); const own = await client(app, 'own@example.com') // signed in before the second step, so no code is asked
+  await t.admin("insert into user_totp (user_id, secret, confirmed) select id, 'x', true from users where operator_role is not null on conflict (user_id) do update set confirmed = true"); const journal = (await own.get('/api/owner/journal')).json()
+  assert.deepEqual(journal.filter((j: any) => j.action === 'number_paid_not_added' || j.action === 'number_purchase_unknown').map((j: any) => [j.company, j.action, j.operator, j.detail.number]), [['A', 'number_paid_not_added', 'Number purchase', '+13055550192'], ['A', 'number_purchase_unknown', 'Number purchase', '+13055550191']])
+  // Searches: 3 so far for this company. The operator's count for it too.
+  for (let i = 3; i < SEARCHES_PER_HOUR; i++) assert.equal((await ann.get(url + '/available?areaCode=305')).statusCode, 200)
+  r = await ann.get(url + '/available?areaCode=305'); assert.equal(r.statusCode, 429); assert.equal(r.json().code, 'too-many'); assert.equal(carrier.searched.length, SEARCHES_PER_HOUR)
+  assert.equal((await own.get(`/api/owner/companies/${co.id}/numbers/available?areaCode=305`)).statusCode, 429); assert.equal((await own.get(`/api/owner/companies/${other.id}/numbers/available?areaCode=305`)).statusCode, 200, 'each company has its own count')
+  await shopDone(app)
+})
+test('number purchase by the operator: owner and support for any open company, billing and company admins refused, plan first, journaled; without a carrier 503', async () => {
+  const carrier = new FakeCarrier(), app = shopApp(carrier); await role('ann', 'admin')
+  for (const [e, r] of [['own@example.com', 'owner'], ['bil@example.com', 'billing']]) await t.admin("insert into users (tenant_id, email, name, role, password_hash, operator_role) select tenant_id, $1, $1, 'agent', password_hash, $2 from users where email = 'eve@example.com'", [e, r])
+  await t.admin("update users set operator_role = 'support' where email = 'bob@example.com'")
+  const own = await client(app, 'own@example.com'), sup = await client(app, 'bob@example.com'), bil = await client(app, 'bil@example.com'), ann = await client(app, 'ann@example.com'), c = `/api/owner/companies/${other.id}/numbers`
+  await t.admin("insert into user_totp (user_id, secret, confirmed) select id, 'x', true from users where operator_role is not null on conflict (user_id) do update set confirmed = true")
+  for (const x of [bil, ann]) for (const r of [await x.get(c + '/available?areaCode=305'), await x.post(c + '/buy', { e164: '+13055550190' })]) assert.equal(r.statusCode, 403)
+  assert.deepEqual([carrier.searched, carrier.bought], [[], []])
+  let r = await sup.get(c + '/available?areaCode=305'); assert.equal(r.statusCode, 200); assert.equal(r.json().numbers.length, 3, 'whether or not the company may add numbers itself')
+  await t.admin('update tenants set max_numbers = 1 where id = $1', [other.id]); r = await sup.post(c + '/buy', { e164: '+13055550190' }); assert.equal(r.statusCode, 403); assert.equal(r.json().code, 'plan-limit'); assert.deepEqual(carrier.bought, [])
+  await t.admin('update tenants set max_numbers = null where id = $1', [other.id])
+  r = await sup.post(c + '/buy', { e164: '+13055550190' }); assert.equal(r.statusCode, 200); assert.deepEqual(carrier.bought, ['+13055550190'])
+  assert.ok((await own.get(`/api/owner/companies/${other.id}`)).json().numbers.some((n: any) => n.e164 === '+13055550190' && n.carrier === 'bulkvs'), 'the company has it')
+  const j = (await own.get('/api/owner/journal')).json().filter((x: any) => x.detail?.number === '+13055550190'); assert.deepEqual(j.map((x: any) => [x.company, x.action, x.operator]).sort(), [['B', 'number_added', 'bob@example.com'], ['B', 'number_bought', 'bob@example.com']])
+  assert.equal((await own.post(`/api/owner/companies/${randomUUID()}/numbers/buy`, { e164: '+13055550191' })).statusCode, 404)
+  await t.admin("update tenants set closed_at = now(), delete_after = now() + interval '60 days' where id = $1", [other.id]); r = await own.post(c + '/buy', { e164: '+13055550191' }); assert.equal(r.statusCode, 409); assert.match(r.json().message, /closed/); assert.equal(carrier.bought.length, 1)
+  await t.admin('update tenants set closed_at = null, delete_after = null where id = $1', [other.id]); await shopDone(app)
+  const off = shopApp(null); await role('ann', 'admin'); await t.admin('update tenants set can_add_numbers = true where id = $1', [co.id]); const a2 = await client(off, 'ann@example.com')
+  for (const r of [await a2.get('/api/admin/numbers/available?areaCode=305'), await a2.post('/api/admin/numbers/buy', { e164: '+13055550190' })]) { assert.equal(r.statusCode, 503); assert.equal(r.json().code, 'carrier-off') }
+  await shopDone(off)
+})
+test('BulkVS adapter against the pretend BulkVS: exchanges then numbers, Basic sign-in, orders with the trunk group, refusals; off without credentials', async () => {
+  const { fakeBulkvs } = await import('../../deploy/dev/carrier/bulkvs.mjs' as string), srv = fakeBulkvs({ user: 'u', key: 'k' }); await new Promise<void>(ok => srv.listen(0, '127.0.0.1', ok))
+  const api = `http://127.0.0.1:${(srv.address() as net.AddressInfo).port}/api/v1.0`, c = bulkvs({ url: api, user: 'u', key: 'k', trunkGroup: 'Main' })
+  const found = await c.searchNumbers({ areaCode: '305', limit: 5 }); assert.equal(found.length, 5); assert.deepEqual(found[0], { e164: '+13055550100', city: 'Miami', state: 'FL' })
+  assert.equal((await c.searchNumbers({ areaCode: '212' })).length, 20, 'limit 20 by default'); assert.deepEqual(await c.searchNumbers({ areaCode: '999' }), [], 'nothing for sale there')
+  assert.deepEqual(await c.buyNumber('+13055550100'), { ok: true }); assert.deepEqual(((await (await fetch(api + '/_test/orders')).json()) as any[]).map((o: any) => [o.TN, o.trunkGroup]), [['13055550100', 'Main']])
+  assert.equal((await c.searchNumbers({ areaCode: '305', limit: 1 }))[0].e164, '+13055550101', 'sold numbers are gone')
+  await assert.rejects(c.buyNumber('+13055550100'), (e: unknown) => e instanceof CarrierRefused && /not available/.test((e as Error).message))
+  await assert.rejects(bulkvs({ url: api, user: 'u', key: 'wrong' }).searchNumbers({ areaCode: '305' }), /401/)
+  await assert.rejects(bulkvs({ url: api, user: 'u', key: 'wrong' }).buyNumber('+13055550102'), CarrierRefused)
+  assert.equal(carrierFromEnv({}), null); assert.equal(carrierFromEnv({ BULKVS_API_USER: 'u' }), null); assert.ok(carrierFromEnv({ BULKVS_API_USER: 'u', BULKVS_API_KEY: 'k' }))
+  await new Promise(ok => srv.close(ok))
 })

@@ -9,6 +9,7 @@ import { housekeeping } from './housekeeping.ts'
 import { mailer } from './mail.ts'
 import { missedNotices } from './notices.ts'
 import { paymentsFromEnv } from './billing/payments.ts'
+import { carrierFromEnv } from './carrier.ts'
 import { sendReports } from './reports.ts'
 import { billingClock } from './billing/clock.ts'
 import { Capture } from './capture.ts'
@@ -35,7 +36,7 @@ if (!process.env.MAIL_URL) console.warn('WARNING: MAIL_URL is empty, so no mail 
 const mail = mailer(process.env.MAIL_URL || 'log', process.env.MAIL_FROM || `Switchyard <no-reply@${domain}>`)
 const capture = new Capture(db, esl, { log: process.env.FS_LOG || undefined })
 calls.on('leg closed', (leg, e) => void capture.closed(leg, e))
-const web = build(db, calls, logins, { capture, origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, mail, operatorMail: process.env.OPERATOR_MAIL || undefined })
+const web = build(db, calls, logins, { capture, origin: 'https://' + domain, sipDomain: domain, turnHost: domain, turnSecret: env('TURN_SECRET'), recordingsDir, speak, vault, pay, carrier: carrierFromEnv(), mail, operatorMail: process.env.OPERATOR_MAIL || undefined })
 calls.on('ended', missedNotices(db, mail, 'https://' + domain))
 const dir = buildDirectory(logins, env('DIRECTORY_SECRET'), () => calls.status(), (tenantId, callId) => calls.emit('saved', tenantId, callId), (tenantId, contactId) => calls.emit('contact', tenantId, contactId), (user, asked) => deskDirectory(db, vault, domain, user, asked))
 const inbound = inboundServer(c => void calls.incoming(c).catch(e => console.error('incoming call:', e.message)))
