@@ -1,4 +1,6 @@
 import { readFileSync } from 'node:fs'
+import type { Carrier } from './carrier.ts'
+import { releaseNumbers } from './carrierWork.ts'
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { hashPassword, sha256, token } from './auth.ts'
 import { requireCapacity } from './billing/caps.ts'
@@ -33,7 +35,7 @@ export const operatorIs = (...roles: OperatorRole[]) => async (req: FastifyReque
 }
 
 /** The desk of whoever runs this service: companies, their ceilings and numbers. It shows figures only. The database checks the right once more. */
-export function ownerRoutes(root: FastifyInstance, db: Db, mail: Mailer, origin: string, hooks: { paused(tenantId: string): void; reload(tenantId: string): void; system(): Promise<{ name: string; ok: boolean; text: string }[]>; live(): number }) {
+export function ownerRoutes(root: FastifyInstance, db: Db, mail: Mailer, origin: string, hooks: { paused(tenantId: string): void; reload(tenantId: string): void; system(): Promise<{ name: string; ok: boolean; text: string }[]>; live(): number; /** Null when BulkVS is not set up: numbers are given back by hand. */ carrier?: Carrier | null }) {
   root.register(async app => {
     app.addHook('preHandler', operatorOnly)
     const companies = { preHandler: operatorIs('owner', 'support') }
@@ -78,7 +80,12 @@ export function ownerRoutes(root: FastifyInstance, db: Db, mail: Mailer, origin:
     app.post<{ Params: { id: string }; Body: { number: string; carrier: string; pool: boolean } }>('/api/owner/companies/:id/numbers', { ...companies, schema: { params: idParams, body: body({ number: str(30), carrier: { enum: ['bulkvs', 'telnyx'] }, pool: bool }) } }, async req => {
       const n = normalize(req.body.number); if (!n || destination(n) !== 'ok') throw no('Enter a 10-digit US number.', 400); await db.tenant(req.params.id, q => requireCapacity(q, 'numbers')); await db.system('select desk_number($1,$2,$3,$4,$5)', [me(req), req.params.id, n, req.body.carrier, req.body.pool]).catch(taken); hooks.reload(req.params.id); return { ok: true }
     })
-    app.delete<{ Params: { id: string; e164: string } }>('/api/owner/companies/:id/numbers/:e164', { ...companies, schema: { params: { type: 'object', properties: { id: uuid, e164: { type: 'string', pattern: '^\\+1[2-9][0-9]{9}$' } } } } }, async req => { if (!(await db.system('select desk_drop_number($1,$2,$3) ok', [me(req), req.params.id, req.params.e164]))[0].ok) throw no('Number not found.', 404); hooks.reload(req.params.id); return { ok: true } })
+    app.delete<{ Params: { id: string; e164: string } }>('/api/owner/companies/:id/numbers/:e164', { ...companies, schema: { params: { type: 'object', properties: { id: uuid, e164: { type: 'string', pattern: '^\\+1[2-9][0-9]{9}$' } } } } }, async req => {
+      if (!(await db.system('select desk_drop_number($1,$2,$3) ok', [me(req), req.params.id, req.params.e164]))[0].ok) throw no('Number not found.', 404); hooks.reload(req.params.id)
+      // A BulkVS number is given back to the carrier now; when that fails it stays queued and is tried every hour, and the journal says why. Others, and without the API, by hand.
+      const r = (await releaseNumbers(db, hooks.carrier ?? null, req.params.e164))[0]?.outcome
+      return { ok: true, released: r === 'released' || r === 'gone' ? 'yes' : r ? 'later' : 'by hand' }
+    })
 
     // Staff, for owners only. A person joins by the email of an account they already have, and sets up the second step before the desk opens.
     const staff = { preHandler: operatorIs('owner') }, roleOf = { enum: OPERATOR_ROLES }

@@ -1,6 +1,6 @@
 import type { FastifyInstance, FastifyReply } from 'fastify'
 import { requireCapacity } from './billing/caps.ts'
-import { CarrierRefused, type Carrier } from './carrier.ts'
+import { CarrierRefused, type Available, type Carrier } from './carrier.ts'
 import type { Person } from './crm.ts'
 import type { Db, Query } from './db.ts'
 import { operatorIs } from './owner.ts'
@@ -27,7 +27,7 @@ export function numberShopRoutes(root: FastifyInstance, db: Db, carrier: Carrier
   /** What one more number costs a month: nothing while the plan's included numbers are not used up; null without a plan. */
   const price = async (q: Query) => {
     const p = (await q('select plan from billing_mine()'))[0]?.plan as { number_cents: number; numbers_included: number } | null, active = (await q('select count(*)::int n from numbers where active'))[0].n as number
-    return { monthlyCents: p ? (active < p.numbers_included ? 0 : p.number_cents) : null, included: p?.numbers_included ?? 0, active }
+    return { monthlyCents: p ? (active < p.numbers_included ? 0 : p.number_cents) : null, included: p?.numbers_included ?? 0, active, numberCents: p?.number_cents ?? null }
   }
   const search = async (tenant: string, areaCode: string, allowed: (q: Query) => Promise<void>) => {
     const c = need(); if (badArea(areaCode)) throw new Answer(400, 'request', 'This is not a local area code. Enter the area code of a city.')
@@ -36,10 +36,14 @@ export function numberShopRoutes(root: FastifyInstance, db: Db, carrier: Carrier
     const now = Date.now(), recent = (searches.get(tenant) ?? []).filter(t => t > now - 3600_000)
     if (recent.length >= SEARCHES_PER_HOUR) throw new Answer(429, 'too-many', 'Too many searches for this company. Try again in an hour.')
     recent.push(now); searches.set(tenant, recent)
-    const numbers = (await c.searchNumbers({ areaCode, limit: 20 }).catch(e => { console.error('number search:', e.message); throw new Answer(502, 'carrier', 'The carrier did not answer. Try again in a minute.') })).filter(n => localNumber(n.e164))
+    // Never a number that costs us more than the company pays for it: a one-time charge, or a monthly one above the plan's number price. Without a plan there is no price to compare,
+    // so only the one-time charge counts; the operator buys those for companies billed outside plans. The prices themselves are not shown: they are our costs.
+    const { numberCents, ...priced } = info, cheap = (n: Available) => n.nrc <= 0 && (numberCents === null || n.mrc * 100 <= numberCents + 1e-6)
+    const numbers = (await c.searchNumbers({ areaCode, limit: 20 }).catch(e => { console.error('number search:', e.message); throw new Answer(502, 'carrier', 'The carrier did not answer. Try again in a minute.') }))
+      .filter(n => localNumber(n.e164) && cheap(n)).map(n => ({ e164: n.e164, city: n.city, state: n.state }))
     const shown = offered.get(tenant) ?? new Map<string, number>(); for (const [k, until] of shown) if (until < now) shown.delete(k)
     for (const n of numbers) shown.set(n.e164, now + OFFER_MS); offered.set(tenant, shown)
-    return { ...info, numbers }
+    return { ...priced, numbers }
   }
   /** The company's log gets a fixed text; the carrier's own words go only to the operator's journal and the server log. */
   const loud = async (tenant: string, action: string, detail: { number: string; error: string } & Record<string, string>) => {

@@ -5,6 +5,8 @@ import { crc32, deflateRawSync } from 'node:zlib'
 import type { FastifyInstance } from 'fastify'
 import { sha256, token } from './auth.ts'
 import { CLOSED, type Payments } from './billing/payments.ts'
+import type { Carrier } from './carrier.ts'
+import { releaseNumbers } from './carrierWork.ts'
 import type { Person } from './crm.ts'
 import type { Db, Query, Row } from './db.ts'
 import type { Mailer } from './mail.ts'
@@ -165,7 +167,7 @@ async function removeFiles(o: PurgeConfig, tenantId: string, sounds: string[], t
   if (left.length) throw Object.assign(new Error(`${left.length} files could not be removed`), { left })
 }
 
-export interface PurgeConfig { recordingsDir: string; /** Where spoken texts and sounds are kept (VOICES_DIR). */ voicesDir?: string; /** To cancel a subscription Stripe did not cancel at closing. */ pay?: Payments | null }
+export interface PurgeConfig { recordingsDir: string; /** Where spoken texts and sounds are kept (VOICES_DIR). */ voicesDir?: string; /** To cancel a subscription Stripe did not cancel at closing. */ pay?: Payments | null; /** To give a deleted company's numbers back; without it they are given back by hand. */ carrier?: Carrier | null }
 /** Once a day, by the database clock: cancels what Stripe still bills for closed companies, deletes companies closed more than 60 days ago (rows in one transaction each, then files),
  * and removes data archives whose 7 days are over or that were never finished. Running it again changes nothing. What it cannot do goes to the operator journal. */
 export async function purgeClosed(db: Db, o: PurgeConfig): Promise<{ deleted: string[]; expired: number }> {
@@ -194,5 +196,7 @@ export async function purgeClosed(db: Db, o: PurgeConfig): Promise<{ deleted: st
     if (e) console.error('files of a deleted company:', r.id, e.message)
     if (r.last && (!e || await note(r.id, 'company_files_left', { files: e.left?.map(f => path.relative(root, f)) ?? [], reason: e.message }))) await db.system('select purge_settled($1)', [r.id]).catch(x => console.error('deletion settled:', x.message))
   }
+  // A deleted company's BulkVS numbers were queued as its rows went; they go back to the carrier now. What fails is tried again every hour and stays in the journal.
+  await releaseNumbers(db, o.carrier ?? null).catch(e => console.error('number release:', e.message))
   return { deleted, expired }
 }

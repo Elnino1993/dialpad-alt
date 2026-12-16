@@ -8,6 +8,7 @@ import { billingClock } from './billing/clock.ts'
 import { paymentsFromEnv } from './billing/payments.ts'
 import { connect } from './db.ts'
 import { purgeClosed } from './leaving.ts'
+import { carrierFromEnv } from './carrier.ts'
 import { mailer } from './mail.ts'
 import { normalize } from './rules.ts'
 
@@ -91,7 +92,7 @@ async function reports() {
 /** The daily deletion job, once, with the service's settings (/etc/switchyard/env: RECORDINGS_DIR, VOICES_DIR, STRIPE_*): companies closed more than 60 days ago go, rows and files, and data archives older than 7 days. Running it twice deletes nothing more. */
 async function purge() {
   const need = (k: string) => process.env[k] || die(`${k} is not set`), recordingsDir = need('RECORDINGS_DIR'), voicesDir = need('VOICES_DIR'), db = connect(need('ADMIN_DATABASE_URL'))
-  try { console.log(JSON.stringify(await purgeClosed(db, { recordingsDir, voicesDir, pay: paymentsFromEnv() }))) } finally { await db.close() }
+  try { console.log(JSON.stringify(await purgeClosed(db, { recordingsDir, voicesDir, pay: paymentsFromEnv(), carrier: carrierFromEnv() }))) } finally { await db.close() }
 }
 const commands: Record<string, (a: string[]) => Promise<void>> = { migrate, 'add-company': addCompany, 'add-user': addUser, 'add-number': addNumber, limits, 'own-numbers': ownNumbers, 'reset-second-step': resetSecondStep, 'ai-limit': aiLimit, operator, 'billing-clock': clock, 'send-reports': reports, 'purge-closed': purge }
 try { const run = commands[cmd] ?? die('Commands: ' + Object.keys(commands).join(', ')); await c.connect(); await run(args) }
