@@ -103,13 +103,15 @@ export function numberShopRoutes(root: FastifyInstance, db: Db, carrier: Carrier
     // desk_company checks that this is staff with the second step before any money is spent; the hook above checked the role. Outside the company's transaction.
     app.addHook('preHandler', async (req, reply: FastifyReply) => { if (!(await db.system('select 1 from desk_company($1, null)', [req.user!.id]).then(() => true, () => false))) return reply.code(403).send({ code: 'role', message: 'Only the operator of this service can do this.' }) })
     const allowed = () => async (q: Query) => { const t = (await q('select closed_at from tenants'))[0]; if (!t) throw new Answer(404, 'request', 'Company not found.'); if (t.closed_at) throw new Answer(409, 'request', 'This company is closed. Reopen it first.') }
-    app.get<{ Params: { id: string }; Querystring: { areaCode: string } }>('/api/owner/companies/:id/numbers/available', { schema: { params, querystring: area } }, async (req, reply) => search(req.params.id, req.query.areaCode, allowed()).catch(answer(reply)))
+    // Support sees no money: no price.
+    app.get<{ Params: { id: string }; Querystring: { areaCode: string } }>('/api/owner/companies/:id/numbers/available', { schema: { params, querystring: area } }, async (req, reply) =>
+      search(req.params.id, req.query.areaCode, allowed()).then(r => req.user!.operatorRole === 'owner' ? r : { ...r, monthlyCents: null }).catch(answer(reply)))
     app.post<{ Params: { id: string }; Body: { e164: string } }>('/api/owner/companies/:id/numbers/buy', { schema: { params, body: one } }, async (req, reply) => {
       const by = me(req), tenant = req.params.id, n = req.body.e164
       return buy(tenant, n, {
         who: { operator: by }, allowed: allowed(),
-        // The operator's usual path: to the first department, in the journal. Then a note that it was bought; once the number is in, a lost note does not count as a failed purchase.
-        add: async () => { await db.system('select desk_number($1,$2,$3,$4,$5)', [by, tenant, n, 'bulkvs', false]); await db.tenant(tenant, q => q('insert into audit_log (tenant_id, action, detail) values ($1,$2,$3)', [tenant, 'number_bought', JSON.stringify({ number: n, carrier: 'bulkvs', by: 'service operator', operator: by })])).catch(e => console.error('number bought note:', e.message)) },
+        // The operator's usual path: to the first department, in the journal, with the note that it was bought in the same transaction, so the daily count never misses it.
+        add: () => db.tenant(tenant, async q => { await q('select desk_number($1,$2,$3,$4,$5)', [by, tenant, n, 'bulkvs', false]); await q('insert into audit_log (tenant_id, action, detail) values ($1,$2,$3)', [tenant, 'number_bought', JSON.stringify({ number: n, carrier: 'bulkvs', by: 'service operator', operator: by })]) }),
       }).catch(answer(reply))
     })
     // After a purchase with no clear answer: the operator has looked at the carrier, so the number may be bought again.

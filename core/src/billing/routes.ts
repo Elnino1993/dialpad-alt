@@ -97,7 +97,9 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
       for (const c of m.companies) c.expectedCents = c.subscribed ? (await db.tenant(c.id, async q => expectedBill(q, await mine(q)))).expected : 0
       return { from, to, months: m.months, companies: m.companies, invoices: m.invoices, expectedCents: m.companies.reduce((n, c) => n + c.expectedCents, 0), paidCents: m.companies.reduce((n, c) => n + c.paidCents, 0), refundedCents: m.companies.reduce((n, c) => n + c.refundedCents, 0), netCents: m.companies.reduce((n, c) => n + c.netCents, 0), owedCents: m.companies.reduce((n, c) => n + c.owedCents, 0) }
     })
-    const missing = { code: 'request', message: 'Company not found.' }, noPlan = { code: 'plan', message: 'This company is not on a plan.' }
+    const missing = { code: 'request', message: 'Company not found.' }, noPlan = { code: 'plan', message: 'This company is not on a plan.' }, shut = { code: 'closed', message: 'This company is closed. Reopen it first.' }
+    // Before Stripe is asked anything; the database refuses too.
+    const closed = async (by: string, id: string) => !!(await db.system('select 1 from desk_closed($1) where id = $2', [by, id])).length
 
     app.post<{ Params: { id: string }; Body: { planId: string | null } }>('/api/owner/companies/:id/plan', { schema: { params: idParams, body: body({ planId: { type: ['string', 'null'], format: 'uuid' } }) } }, async (req, reply) => {
       const by = me(req), id = req.params.id, c = await company(by, id); if (!c) return reply.code(404).send(missing)
@@ -111,6 +113,7 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
         }
         await db.system('select desk_drop_plan($1,$2)', [by, id]); o.reload(id); return { ok: true }
       }
+      if (await closed(by, id)) return reply.code(409).send(shut)
       const p = (await db.system('select * from desk_plans($1)', [by])).find(x => x.id === req.body.planId && !x.archived_at) as PlanRow | undefined
       if (!p) return reply.code(400).send({ code: 'plan', message: 'This plan does not exist or is archived.' })
       if (!p.stripe_seat_price || !p.stripe_number_price) return reply.code(409).send({ code: 'stripe', message: 'This plan is not in Stripe yet. Save it again first.' })
@@ -124,7 +127,7 @@ export function billingRoutes(root: FastifyInstance, db: Db, o: { origin: string
     })
     // The trial ends that many days from now. Without a subscription yet, Checkout gives it when the card is added.
     app.post<{ Params: { id: string }; Body: { days: number } }>('/api/owner/companies/:id/trial', { schema: { params: idParams, body: body({ days: { type: 'integer', minimum: 1, maximum: 365 } }) } }, async (req, reply) => {
-      const by = me(req), id = req.params.id, c = await company(by, id); if (!c) return reply.code(404).send(missing); if (!c.plan_id) return reply.code(409).send(noPlan)
+      const by = me(req), id = req.params.id, c = await company(by, id); if (!c) return reply.code(404).send(missing); if (!c.plan_id) return reply.code(409).send(noPlan); if (await closed(by, id)) return reply.code(409).send(shut)
       if (c.live) { if (!o.pay) return reply.code(503).send(off); try { await o.pay.trialUntil(c.subscription!, new Date(Date.now() + req.body.days * 86400_000)) } catch (e) { return stripeSays(reply, e) } }
       await db.system('select desk_trial($1,$2,$3,$4)', [by, id, req.body.days, !c.live]); return { ok: true }
     })

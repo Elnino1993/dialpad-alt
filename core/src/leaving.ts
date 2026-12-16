@@ -41,13 +41,19 @@ export function zip(files: { name: string; data: Buffer }[], at = new Date()): B
   return Buffer.concat([...out, cd, end])
 }
 
-/** Everything the company wrote down, as CSV files. Times are UTC. Recordings are listed with links that work as long as the archive does. */
+/** Everything the company wrote down, as CSV files: its customers' data, number moves (without the PIN), 911 addresses and text messaging registration. Times are UTC. Recordings are listed with links that work as long as the archive does. */
 export async function exportFiles(q: Query, recordingLink: (callId: string) => string) {
   const contacts = await q(`select c.name, c.phone, c.email, c.stage, c.source, c.city, c.state, u.name owner, c.notes, c.created_at from contacts c left join users u on u.id = c.owner_id order by c.created_at, c.id`)
   const calls = await q(`select k.started_at, k.direction, k.customer, k.line, u.name person, coalesce(extract(epoch from k.ended_at - k.answered_at)::int, 0) talk, k.status, k.outcome, k.note from calls k left join users u on u.id = k.user_id order by k.started_at, k.id`)
   const tasks = await q(`select t.title, t.due_at, t.done_at, o.name owner, c.name contact, c.phone, t.created_at from tasks t left join users o on o.id = t.owner_id left join contacts c on c.id = t.contact_id order by t.created_at, t.id`)
   const notes = await q(`select n.at, c.name contact, c.phone, u.name author, n.body from contact_notes n join contacts c on c.id = n.contact_id left join users u on u.id = n.user_id order by n.at, n.id`)
   const recordings = await q(`select r.call_id, k.started_at, k.direction, k.customer, u.name person, r.kind from recordings r join calls k on k.id = r.call_id left join users u on u.id = k.user_id order by k.started_at, r.call_id`)
+  const place = (c: string) => `concat_ws(', ', nullif(${c}->>'street', ''), nullif(${c}->>'unit', ''), nullif(${c}->>'city', ''), nullif(trim(concat_ws(' ', ${c}->>'state', ${c}->>'zip')), ''))`
+  // Number moves without the PIN or the bill; the 911 addresses; the text messaging registration.
+  const ports = await q(`select created_at, status, array_to_string(numbers, ' ') numbers, carrier, account_number, authorized_name, ${place('service_address')} address, loa_name, loa_signed_at, foc_date::text foc, reason, notes from port_requests order by created_at, id`)
+  const e911 = await q(`select label, line1, line2, city, state, zip, created_at from e911_addresses order by created_at, id`)
+  const brands = await q(`select legal_name, ein, entity_type, vertical, website, ${place('address')} address, contact_name, contact_email, contact_phone, status, reason, updated_at from tendlc_brands`)
+  const campaigns = await q(`select use_case, description, array_to_string(sample_messages, ' | ') samples, opt_in, array_to_string(opt_out_keywords, ' ') opt_out, help_message, array_to_string(numbers, ' ') numbers, status, reason, created_at from tendlc_campaigns order by created_at, id`)
   const row = (r: Row, keys: string[]) => keys.map(k => r[k])
   return [
     { name: 'contacts.csv', data: csv(['Name', 'Phone', 'Email', 'Stage', 'Source', 'City', 'State', 'Owner', 'Notes', 'Added'], contacts.map(r => row(r, ['name', 'phone', 'email', 'stage', 'source', 'city', 'state', 'owner', 'notes', 'created_at']))) },
@@ -55,6 +61,10 @@ export async function exportFiles(q: Query, recordingLink: (callId: string) => s
     { name: 'tasks.csv', data: csv(['Task', 'Due', 'Done', 'Owner', 'Contact', 'Phone', 'Created'], tasks.map(r => row(r, ['title', 'due_at', 'done_at', 'owner', 'contact', 'phone', 'created_at']))) },
     { name: 'notes.csv', data: csv(['Time', 'Contact', 'Phone', 'Written by', 'Note'], notes.map(r => row(r, ['at', 'contact', 'phone', 'author', 'body']))) },
     { name: 'recordings.csv', data: csv(['Time', 'Direction', 'Customer number', 'Person', 'Kind', 'Link'], recordings.map(r => [...row(r, ['started_at', 'direction', 'customer', 'person', 'kind']), recordingLink(r.call_id)])) },
+    { name: 'porting.csv', data: csv(['Created', 'Status', 'Numbers', 'Current carrier', 'Account number', 'Authorised name', 'Service address', 'Signed by', 'Signed', 'Move date', 'Reason', 'Notes'], ports.map(r => row(r, ['created_at', 'status', 'numbers', 'carrier', 'account_number', 'authorized_name', 'address', 'loa_name', 'loa_signed_at', 'foc', 'reason', 'notes']))) },
+    { name: 'e911-addresses.csv', data: csv(['Label', 'Address', 'Address line 2', 'City', 'State', 'ZIP', 'Added'], e911.map(r => row(r, ['label', 'line1', 'line2', 'city', 'state', 'zip', 'created_at']))) },
+    { name: 'text-brand.csv', data: csv(['Legal name', 'EIN', 'Type', 'Vertical', 'Website', 'Address', 'Contact', 'Contact email', 'Contact phone', 'Status', 'Reason', 'Changed'], brands.map(r => row(r, ['legal_name', 'ein', 'entity_type', 'vertical', 'website', 'address', 'contact_name', 'contact_email', 'contact_phone', 'status', 'reason', 'updated_at']))) },
+    { name: 'text-campaigns.csv', data: csv(['Use case', 'Description', 'Sample messages', 'Opt-in', 'Opt-out keywords', 'HELP reply', 'Numbers', 'Status', 'Reason', 'Created'], campaigns.map(r => row(r, ['use_case', 'description', 'samples', 'opt_in', 'opt_out', 'help_message', 'numbers', 'status', 'reason', 'created_at']))) },
   ]
 }
 
@@ -72,8 +82,9 @@ export function leavingRoutes(app: FastifyInstance, db: Db, cfg: LeavingConfig) 
       const { files, to } = await db.tenant(u.tenantId, async q => ({ files: await exportFiles(q, call => `${link}/recordings/${call}`), to: (await q('select u.email, u.name, (select name from tenants) company from users u where u.id = $1', [u.id]))[0] }))
       const data = zip(files); await mkdir(path.dirname(file), { recursive: true, mode: 0o700 }); await writeFile(file, data, { flag: 'wx', mode: 0o600 })
       const until = new Date(Date.now() + LINK_DAYS * DAY)
-      await db.tenant(u.tenantId, q => q("update data_exports set status = 'ready', file = $2, size = $3, token_hash = $4, expires_at = $5 where id = $1", [id, rel, data.length, sha256(t), until]))
-      if (to) await cfg.mail.send(to.email, `Your ${PRODUCT} data is ready`, `Hi ${to.name},\n\nThe data of ${to.company} is ready: contacts, calls, tasks and notes as CSV files in one .zip archive, and a list of recordings with a link to each.\n\nDownload it here:\n${link}\n\nThe link and the recording links work until ${day(until)}. Anyone with the link can download the data, so do not forward this mail.`)
+      // The daily job may have marked it failed meanwhile: then it stays so, and the file goes.
+      if (!(await db.tenant(u.tenantId, q => q("update data_exports set status = 'ready', file = $2, size = $3, token_hash = $4, expires_at = $5 where id = $1 and status = 'working' returning id", [id, rel, data.length, sha256(t), until]))).length) { await rm(file, { force: true }); return }
+      if (to) await cfg.mail.send(to.email, `Your ${PRODUCT} data is ready`, `Hi ${to.name},\n\nThe data of ${to.company} is ready: contacts, calls, tasks, notes, number moves, 911 addresses and text messaging registration as CSV files in one .zip archive, and a list of recordings with a link to each.\n\nDownload it here:\n${link}\n\nThe link and the recording links work until ${day(until)}. Anyone with the link can download the data, so do not forward this mail.`)
     } catch (e) { await db.tenant(u.tenantId, q => q("update data_exports set status = 'failed' where id = $1 and status = 'working'", [id])).catch(() => {}); throw e }
   })
 
@@ -123,11 +134,15 @@ export function leavingRoutes(app: FastifyInstance, db: Db, cfg: LeavingConfig) 
     if (o !== 'ok' && !(o === 'closed' && b.live)) throw no(...CLOSE[o])
     cfg.paused(id); await cfg.hangUp(id)
     const until = new Date((await db.system('select delete_after from desk_closed($1) where id = $2', [by, id]))[0].delete_after)
-    // Told once, at the closing itself, whatever Stripe answers; the subscription is cancelled now or by the daily job.
-    if (o === 'ok') tell(b.owner_email, `Your ${PRODUCT} company is closed`, `${b.name} is closed. Nobody can sign in, and calls no longer go through. ${b.live ? 'The subscription is cancelled and nothing more is charged.\n\n' : ''}All data of the company, recordings included, will be deleted on ${day(until)}. Until then it can be reopened: contact your phone service provider.`)
-    if (b.live) {
-      try { await cfg.pay!.cancelNow(b.subscription!, CLOSED) } catch (e) { console.error('closing, Stripe:', (e as Error).message); return reply.code(502).send({ code: 'stripe', message: 'The company is closed and its calls have stopped, but Stripe did not cancel the subscription. Close it again to try once more; otherwise the daily job tries, and the company is not deleted until Stripe has cancelled.' }) }
+    let cancelled = !b.live
+    if (b.live) try { await cfg.pay!.cancelNow(b.subscription!, CLOSED); cancelled = true } catch (e) { console.error('closing, Stripe:', (e as Error).message) }
+    // Told once, at the closing itself, whatever Stripe answers; the subscription is cancelled now or by the daily job. The numbers can still leave with the account number and the PIN.
+    if (o === 'ok') {
+      const a = (await db.tenant(id, q => q('select account_number, portout_pin is not null pin from tenants')))[0]
+      const away = `Your account number with us is ${a.account_number}. ${a.pin ? 'To keep your phone numbers, ask another carrier to move them before that date: give it this account number and the port-out PIN the owner set.' : 'No port-out PIN was set, so to keep your phone numbers, contact your phone service provider before that date.'}`
+      tell(b.owner_email, `Your ${PRODUCT} company is closed`, `${b.name} is closed. Nobody can sign in, and calls no longer go through. ${b.live ? (cancelled ? 'The subscription is cancelled and nothing more is charged.' : 'The subscription is being cancelled.') + '\n\n' : ''}All data of the company, recordings included, will be deleted on ${day(until)}. Until then it can be reopened: contact your phone service provider.\n\n${away}`)
     }
+    if (!cancelled) return reply.code(502).send({ code: 'stripe', message: 'The company is closed and its calls have stopped, but Stripe did not cancel the subscription. Close it again to try once more; otherwise the daily job tries, and the company is not deleted until Stripe has cancelled.' })
     await db.system('select desk_close_billing($1,$2)', [by, id])
     return { ok: true, deleteAfter: until }
   })
@@ -139,12 +154,12 @@ export function leavingRoutes(app: FastifyInstance, db: Db, cfg: LeavingConfig) 
   })
 }
 
-/** Removes what a company kept on disk: recordings, uploaded bills, data archives, the sounds made from its recordings and the speech of its texts no other company uses. Removing what is not there is no error; whatever is still there afterwards is an error. */
-async function removeFiles(db: Db, o: PurgeConfig, tenantId: string, sounds: string[], texts: string[]) {
+/** Removes what a company kept on disk: recordings, uploaded bills, data archives, the sounds made from its recordings and the speech of its texts (the database hands out only those no other company uses). Removing what is not there is no error; whatever is still there afterwards is an error. */
+async function removeFiles(o: PurgeConfig, tenantId: string, sounds: string[], texts: string[]) {
   const root = path.resolve(o.recordingsDir), files: string[] = [], defaults = new Set<string>(Object.values(DEFAULT_TEXT))
   for (const rel of [tenantId, `porting/${tenantId}`, `exports/${tenantId}`]) { const f = inside(root, rel); if (f) files.push(f) }
-  const spoken = texts.filter(x => !x.trim().startsWith('sound:') && !defaults.has(x)), used = new Set(spoken.length ? (await db.system('select * from texts_in_use($1) x', [spoken])).map(r => r.x as string) : [])
-  if (o.voicesDir) files.push(...sounds.map(s => path.join(o.voicesDir!, `sound-${s}.wav`)), ...spoken.filter(x => !used.has(x)).map(x => speechFile(o.voicesDir!, x)))
+  const spoken = texts.filter(x => !x.trim().startsWith('sound:') && !defaults.has(x))
+  if (o.voicesDir) files.push(...sounds.map(s => path.join(o.voicesDir!, `sound-${s}.wav`)), ...spoken.map(x => speechFile(o.voicesDir!, x)))
   const left: string[] = []
   for (const f of files) { await rm(f, { recursive: true, force: true }).catch(() => {}); if (await stat(f).then(() => true, () => false)) left.push(f) }
   if (left.length) throw Object.assign(new Error(`${left.length} files could not be removed`), { left })
@@ -154,7 +169,7 @@ export interface PurgeConfig { recordingsDir: string; /** Where spoken texts and
 /** Once a day, by the database clock: cancels what Stripe still bills for closed companies, deletes companies closed more than 60 days ago (rows in one transaction each, then files),
  * and removes data archives whose 7 days are over or that were never finished. Running it again changes nothing. What it cannot do goes to the operator journal. */
 export async function purgeClosed(db: Db, o: PurgeConfig): Promise<{ deleted: string[]; expired: number }> {
-  const deleted: string[] = [], root = path.resolve(o.recordingsDir), note = (id: string, action: string, detail: object) => db.system('select purge_journal($1,$2,$3)', [id, action, JSON.stringify(detail)]).catch(e => console.error('deletion journal:', e.message)); let expired = 0
+  const deleted: string[] = [], root = path.resolve(o.recordingsDir), note = (id: string, action: string, detail: object) => db.system('select purge_journal($1,$2,$3)', [id, action, JSON.stringify(detail)]).then(() => true, e => { console.error('deletion journal:', e.message); return false }); let expired = 0
   for (const x of await db.system('select * from exports_expired()')) {
     const f = x.file && inside(root, x.file)
     try { if (f) await rm(f, { force: true }); await db.tenant(x.tenant_id, q => q("update data_exports set status = 'expired', file = null where id = $1", [x.id])); expired++ } catch (e) { console.error('data export not removed:', x.id, (e as Error).message) }
@@ -171,12 +186,13 @@ export async function purgeClosed(db: Db, o: PurgeConfig): Promise<{ deleted: st
     try { r = (await db.system('select * from purge_company($1)', [id]))[0] } catch (e) { console.error('company not deleted:', id, (e as Error).message); await note(id, 'company_purge_refused', { reason: (e as Error).message }); continue }
     if (!r) continue
     deleted.push(r.name); console.log('company deleted 60 days after closing:', r.name, id)
-    await removeFiles(db, o, id, r.sounds ?? [], r.texts ?? []).catch(e => console.error('files of a deleted company:', id, e.message))
+    await removeFiles(o, id, r.sounds ?? [], r.texts ?? []).catch(e => console.error('files of a deleted company:', id, e.message))
   }
-  // Again for a week: a file that could not be removed yesterday goes today. On the last day what is left is reported.
-  for (const r of await db.system('select * from purge_recent()')) await removeFiles(db, o, r.id, r.sounds ?? [], r.texts ?? []).catch(async e => {
-    console.error('files of a deleted company:', r.id, e.message)
-    if (r.last) await note(r.id, 'company_files_left', { files: (e.left as string[] | undefined)?.map(f => path.relative(root, f)) ?? [], reason: e.message })
-  })
+  // Again for a week: a file that could not be removed yesterday goes today. The first run after day 6 is the last: what is left is reported once, and the company is settled.
+  for (const r of await db.system('select * from purge_recent()')) {
+    const e = await removeFiles(o, r.id, r.sounds ?? [], r.texts ?? []).then(() => null, (e: Error & { left?: string[] }) => e)
+    if (e) console.error('files of a deleted company:', r.id, e.message)
+    if (r.last && (!e || await note(r.id, 'company_files_left', { files: e.left?.map(f => path.relative(root, f)) ?? [], reason: e.message }))) await db.system('select purge_settled($1)', [r.id]).catch(x => console.error('deletion settled:', x.message))
+  }
   return { deleted, expired }
 }

@@ -71,7 +71,7 @@ export function webhookRoutes(app: FastifyInstance, db: Db, pay: Payments | null
       if (r !== 'duplicate') return settle(e, subscription)
       const u = await undo(subscription, invoice)
       if (UUID.test(tenant)) await db.system('select billing_refunded($1,$2,$3)', [tenant, null, JSON.stringify({ email, subscription, refunded: u === 'refunded' })])
-      tell(email, 'Your new Switchyard subscription was cancelled', `Your company already pays for Switchyard, or is not on a plan, so we cancelled the new subscription${undone(u)}\n\nTo change your card, open Billing in Switchyard.`)
+      tell(email, 'Your new Switchyard subscription was cancelled', `Your company already pays for Switchyard, is not on a plan, or is closed, so we cancelled the new subscription${undone(u)}\n\nTo change your card, open Billing in Switchyard.`)
     }
   }
 

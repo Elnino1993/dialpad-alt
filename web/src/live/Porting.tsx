@@ -90,7 +90,7 @@ export function LeavingPage() {
     <ErrorText>{err}</ErrorText></Page>
 }
 
-interface Queued { id: string; company: string; numbers: string[]; carrier: string; status: string; focDate: string | null; submittedAt: string | null; updatedAt: string }
+interface Queued { id: string; company: string; closed: boolean; numbers: string[]; carrier: string; status: string; focDate: string | null; submittedAt: string | null; updatedAt: string }
 type Filter = 'open' | 'submitted' | 'sent' | 'scheduled' | 'done' | 'rejected' | 'cancelled'
 /** For staff of the service (owner, support): the requests companies sent, and the check of another carrier's port-out request. */
 export function PortingQueue({ seg }: { seg: ReactNode }) {
@@ -99,7 +99,7 @@ export function PortingQueue({ seg }: { seg: ReactNode }) {
   return <Page wide title="Porting" intro="Number moves companies asked for. Open one to see the details, the bill and the signature, and to change its status. The company gets a mail at every change." actions={seg}>
     <div><Seg label="Show" value={filter} onChange={setFilter} options={[['open', 'Open'], ['submitted', 'Received'], ['sent', 'Sent'], ['scheduled', 'Date set'], ['done', 'Done'], ['rejected', 'Rejected'], ['cancelled', 'Cancelled']]} /></div>
     <ErrorText>{err}</ErrorText>
-    {l && <Table rows={l} empty="Nothing here" onRow={r => setOpen(r.id)} cols={[{ key: 'c', label: 'Company', sort: r => r.company }, { key: 'n', label: 'Numbers', render: r => numbersText(r.numbers) }, { key: 'f', label: 'From', sort: r => r.carrier }, { key: 's', label: 'Status', sort: r => r.status, render: r => <>{status(r.status)}{r.focDate && r.status === 'scheduled' ? ` ${date(r.focDate)}` : ''}</> }, { key: 'at', label: 'Received', sort: r => r.submittedAt ?? '', render: r => r.submittedAt ? dayTime(Date.parse(r.submittedAt)) : '–' }]} />}
+    {l && <Table rows={l} empty="Nothing here" onRow={r => setOpen(r.id)} cols={[{ key: 'c', label: 'Company', sort: r => r.company, render: r => <>{r.company}{r.closed && <> <Tag tone="mute">Closed</Tag></>}</> }, { key: 'n', label: 'Numbers', render: r => numbersText(r.numbers) }, { key: 'f', label: 'From', sort: r => r.carrier }, { key: 's', label: 'Status', sort: r => r.status, render: r => <>{status(r.status)}{r.focDate && r.status === 'scheduled' ? ` ${date(r.focDate)}` : ''}</> }, { key: 'at', label: 'Received', sort: r => r.submittedAt ?? '', render: r => r.submittedAt ? dayTime(Date.parse(r.submittedAt)) : '–' }]} />}
     <PortOutCheck />
     {open && <QueueItem id={open} onClose={() => { setOpen(undefined); void load() }} />}
   </Page>

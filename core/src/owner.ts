@@ -19,6 +19,8 @@ const e911Of = (r?: Row) => ({ acceptedAt: r?.ack_at && r.ack_version === E911_N
 /** Per kind of text: the version in force and who accepted which. Empty when nothing is published. */
 const termsOf = (rows: Row[]) => rows.map(r => ({ kind: r.kind, current: r.current_version, accepted: r.accepted_version, at: r.at, by: r.by_name, ip: r.ip }))
 const no = (message: string, statusCode = 409) => Object.assign(new Error(message), { statusCode })
+/** Amounts of money in an audit entry (refunds, discounts, disputes, a day's spend), as the operator journal hides them from support. */
+const withoutMoney = (d: Record<string, unknown> | null) => { if (!d) return d; const { cents, percent, spentToday, ...rest } = d; return rest }
 
 /** For every /api/owner/* route. The database checks the right once more. */
 export async function operatorOnly(req: FastifyRequest, reply: FastifyReply) { if (!req.user?.operator) return reply.code(403).send({ code: 'role', message: 'Only the operator of this service can do this.' }) }
@@ -51,9 +53,9 @@ export function ownerRoutes(root: FastifyInstance, db: Db, mail: Mailer, origin:
     // What the company's admin screens show, read-only, only while its owner has allowed support in. The database checks the role and the window, and writes the view to both journals.
     app.get<{ Params: { id: string } }>('/api/owner/companies/:id/support', { ...companies, schema: { params: idParams } }, async req => ({ until: (await db.system('select desk_support_until($1,$2) u', [me(req), req.params.id]))[0].u }))
     app.get<{ Params: { id: string } }>('/api/owner/companies/:id/settings', { ...companies, schema: { params: idParams } }, async req => {
-      if (!(await db.system('select desk_settings_access($1,$2) ok', [me(req), req.params.id]))[0].ok) throw no('The company has not allowed support to look at its settings, or the time is over.', 403)
-      const { dnc, blocked, ...d } = await db.tenant(req.params.id, readAdmin) // customers' numbers stay with the company; money only for an owner
-      return { ...d, company: { ...d.company, spentToday: req.user!.operatorRole === 'owner' ? d.company.spentToday : null }, dncCount: dnc.length, blockedCount: blocked.length }
+      if (!(await db.system('select desk_settings_access($1,$2) ok', [me(req), req.params.id]))[0].ok) throw no('The company has not allowed support to look at its settings, the time is over, or the company is closed.', 403)
+      const { dnc, blocked, ...d } = await db.tenant(req.params.id, readAdmin), money = req.user!.operatorRole === 'owner' // customers' numbers stay with the company; money only for an owner
+      return { ...d, company: { ...d.company, spentToday: money ? d.company.spentToday : null }, audit: money ? d.audit : d.audit.map(a => ({ ...a, detail: withoutMoney(a.detail) })), dncCount: dnc.length, blockedCount: blocked.length }
     })
     app.post<{ Body: { name: string; admin: string; email: string } }>('/api/owner/companies', { ...companies, schema: { body: body({ name: str(80), admin: str(120), email: { type: 'string', maxLength: 200, pattern: '^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$' } }) } }, async req => {
       const b = req.body, l = link(), r = (await db.system('select desk_add_company($1,$2,$3,$4,$5,$6,$7) id', [me(req), b.name.trim(), b.admin.trim(), b.email.trim(), await hashPassword(token()), l.hash, l.until]).catch(taken))[0]; sent('invitation mail', { email: b.email.trim(), name: b.admin.trim() }, b.name.trim(), l.t); return { id: r.id, invite: l.t, hours: HOURS }

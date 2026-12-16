@@ -79,7 +79,7 @@ function CampaignDialog({ d, c, brandSent, onClose }: { d: Data; c?: Campaign; b
   </Dialog>
 }
 
-interface Queued { kind: 'brand' | 'campaign'; id: string; tenantId: string; company: string; label: string; status: string; submittedAt: string | null; updatedAt: string }
+interface Queued { kind: 'brand' | 'campaign'; id: string; tenantId: string; company: string; closed: boolean; label: string; status: string; submittedAt: string | null; updatedAt: string }
 type Filter = 'open' | 'approved' | 'rejected'
 /** For staff of the service (owner, support): the registrations companies sent. */
 export function TextRegistrationQueue({ seg }: { seg: ReactNode }) {
@@ -88,7 +88,7 @@ export function TextRegistrationQueue({ seg }: { seg: ReactNode }) {
   return <Page wide title="10DLC" intro="Brands and campaigns companies sent for text messaging. Open a company to see everything, and approve or reject each form. The company gets a mail at every change." actions={seg}>
     <div><Seg label="Show" value={filter} onChange={setFilter} options={[['open', 'Waiting'], ['approved', 'Approved'], ['rejected', 'Rejected']]} /></div>
     <ErrorText>{err}</ErrorText>
-    {l && <Table rows={l} empty="Nothing here" onRow={r => setOpen(r.tenantId)} cols={[{ key: 'c', label: 'Company', sort: r => r.company }, { key: 'k', label: 'Form', render: r => r.kind === 'brand' ? 'Brand' : `Campaign: ${r.label}` }, { key: 's', label: 'Status', sort: r => r.status, render: r => status(r.status) }, { key: 'at', label: 'Sent', sort: r => r.submittedAt ?? '', render: r => r.submittedAt ? dayTime(Date.parse(r.submittedAt)) : '–' }]} />}
+    {l && <Table rows={l} empty="Nothing here" onRow={r => setOpen(r.tenantId)} cols={[{ key: 'c', label: 'Company', sort: r => r.company, render: r => <>{r.company}{r.closed && <> <Tag tone="mute">Closed</Tag></>}</> }, { key: 'k', label: 'Form', render: r => r.kind === 'brand' ? 'Brand' : `Campaign: ${r.label}` }, { key: 's', label: 'Status', sort: r => r.status, render: r => status(r.status) }, { key: 'at', label: 'Sent', sort: r => r.submittedAt ?? '', render: r => r.submittedAt ? dayTime(Date.parse(r.submittedAt)) : '–' }]} />}
     {open && <CompanyForms tenant={open} onClose={() => { setOpen(undefined); void load() }} />}
   </Page>
 }

@@ -174,8 +174,9 @@ export function portingRoutes(root: FastifyInstance, db: Db, cfg: PortingConfig)
 
   // Staff of the service: the queue. Owner and support; billing never. The database checks the role once more and writes the looks at PINs and bills to both journals.
   const staff = { preHandler: operatorIs('owner', 'support') }
-  root.get<{ Querystring: { status?: string } }>('/api/owner/porting', { ...staff, schema: { querystring: { type: 'object', additionalProperties: false, properties: { status: { enum: STATES.filter(s => s !== 'draft') } } } } }, async req =>
-    (await db.system('select * from desk_ports($1,$2)', [me(req).id, req.query.status ?? null])).map(r => ({ id: r.id, tenantId: r.tenant_id, company: r.company, numbers: r.numbers, carrier: r.carrier, status: r.status, focDate: r.foc_date, createdAt: r.created_at, updatedAt: r.updated_at, submittedAt: r.submitted_at })))
+  root.get<{ Querystring: { status?: string } }>('/api/owner/porting', { ...staff, schema: { querystring: { type: 'object', additionalProperties: false, properties: { status: { enum: STATES.filter(s => s !== 'draft') } } } } }, async req => {
+    const by = me(req).id, closed = new Set((await db.system('select id from desk_closed($1)', [by])).map(r => r.id)); return (await db.system('select * from desk_ports($1,$2)', [by, req.query.status ?? null])).map(r => ({ id: r.id, tenantId: r.tenant_id, company: r.company, closed: closed.has(r.tenant_id), numbers: r.numbers, carrier: r.carrier, status: r.status, focDate: r.foc_date, createdAt: r.created_at, updatedAt: r.updated_at, submittedAt: r.submitted_at }))
+  })
   root.get<{ Params: { id: string } }>('/api/owner/porting/:id', { ...staff, schema: { params: idParams } }, async req => {
     const r = (await db.system('select * from desk_port($1,$2)', [me(req).id, req.params.id]))[0]; if (!r) throw new Refused('Request not found.', 404)
     return { ...shape(r), tenantId: r.tenant_id, company: r.company, events: r.events }
@@ -187,24 +188,28 @@ export function portingRoutes(root: FastifyInstance, db: Db, cfg: PortingConfig)
   root.get<{ Params: { id: string } }>('/api/owner/porting/:id/bill', { ...staff, schema: { params: idParams } }, async (req, reply) => {
     const r = (await db.system('select * from desk_port_bill($1,$2)', [me(req).id, req.params.id]))[0]; return sendBill(reply, r?.bill_file, r?.bill_type)
   })
-  const OUTCOME: Record<string, [string, number]> = { missing: ['Request not found.', 404], final: ['This request is finished. Nothing more can change.', 409], date: ['Choose the date the numbers move.', 400], reason: ['Write why the request was rejected.', 400], same: ['Nothing new. Change the status or the date, or add a note.', 409] }
+  const OUTCOME: Record<string, [string, number]> = { missing: ['Request not found.', 404], final: ['This request is finished. Nothing more can change.', 409], date: ['Choose the date the numbers move.', 400], reason: ['Write why the request was rejected.', 400], same: ['Nothing new. Change the status or the date, or add a note.', 409], closed: ['This company is closed. Nothing more can change.', 409] }
   // Done: the moved numbers join the company the way the operator Numbers action adds them, with the plan's limit. A number already somewhere is reported, never taken over.
+  // The status and the numbers are one transaction, so a failure leaves the request as it was.
   root.post<{ Params: { id: string }; Body: { status: string; focDate?: string; reason?: string; note?: string; carrier?: 'bulkvs' | 'telnyx' } }>('/api/owner/porting/:id/status', { ...staff, schema: { params: idParams, body: body(['status'], { status: { enum: ['sent', 'scheduled', 'done', 'rejected', 'cancelled'] }, focDate: { type: 'string', format: 'date' }, reason: str(500), note: str(1000), carrier: { enum: ['bulkvs', 'telnyx'] } }) } }, async req => {
     const b = req.body, by = me(req).id; if (b.status === 'done' && !b.carrier) throw new Refused('Choose the carrier the numbers arrived at.', 400)
-    const o = (await db.system('select desk_port_status($1,$2,$3,$4,$5,$6) o', [by, req.params.id, b.status, b.focDate ?? null, b.reason ?? null, b.note ?? null]))[0].o
-    if (o.outcome !== 'ok') throw new Refused(...OUTCOME[o.outcome])
+    const r = (await db.system('select tenant_id from desk_port($1,$2)', [by, req.params.id]))[0]; if (!r) throw new Refused(...OUTCOME.missing)
     const added: string[] = [], skipped: { number: string; why: string }[] = []
-    if (b.status === 'done') {
-      for (const n of o.numbers as string[]) {
-        try { await db.tenant(o.tenant, q => requireCapacity(q, 'numbers')); await db.system('select desk_number($1,$2,$3,$4,false)', [by, o.tenant, n, b.carrier]); added.push(n) } catch (e) {
-          const x = e as Error & { code?: string; constraint?: string }
+    const o = await db.tenant(r.tenant_id, async q => {
+      const o = (await q('select desk_port_status($1,$2,$3,$4,$5,$6) o', [by, req.params.id, b.status, b.focDate ?? null, b.reason ?? null, b.note ?? null]))[0].o
+      if (o.outcome === 'ok' && b.status === 'done') for (const n of o.numbers as string[]) {
+        await q('savepoint number')
+        try { await requireCapacity(q, 'numbers'); await q('select desk_number($1,$2,$3,$4,false)', [by, o.tenant, n, b.carrier]); added.push(n) } catch (e) {
+          await q('rollback to savepoint number'); const x = e as Error & { code?: string }
           if (x instanceof PlanLimit) skipped.push({ number: n, why: x.message })
-          else if (x.code === '23505') skipped.push({ number: n, why: (await db.tenant(o.tenant, q => q('select 1 from numbers where e164 = $1', [n]))).length ? 'Already this company’s number.' : 'Belongs to another company. Not moved over.' })
+          else if (x.code === '23505') skipped.push({ number: n, why: (await q('select 1 from numbers where e164 = $1', [n])).length ? 'Already this company’s number.' : 'Belongs to another company. Not moved over.' })
           else throw e
         }
       }
-      if (added.length) cfg.reload(o.tenant)
-    }
+      return o
+    })
+    if (o.outcome !== 'ok') throw new Refused(...OUTCOME[o.outcome])
+    if (added.length) cfg.reload(o.tenant)
     tell(o.tenant, req.params.id); return { ok: true, added, skipped }
   })
   // Another carrier asks to take a company's numbers and names an account number and PIN. Staff check them here; the PIN itself is never shown. After 5 wrong PINs in an hour the company's numbers stay locked for the rest of it.

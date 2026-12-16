@@ -134,13 +134,14 @@ export function tendlcRoutes(root: FastifyInstance, db: Db, cfg: { mail: Mailer;
 
   // Staff of the service: the queue. Owner and support; billing never. The database checks the role once more and writes every answer to both journals.
   const staff = { preHandler: operatorIs('owner', 'support') }
-  root.get<{ Querystring: { status?: string } }>('/api/owner/tendlc', { ...staff, schema: { querystring: { type: 'object', additionalProperties: false, properties: { status: { enum: ['submitted', 'approved', 'rejected'] } } } } }, async req =>
-    (await db.system('select * from desk_tendlc($1,$2)', [me(req).id, req.query.status ?? null])).map(r => ({ kind: r.kind, id: r.id, tenantId: r.tenant_id, company: r.company, label: r.kind === 'campaign' ? USE_CASES[r.label] ?? r.label : r.label, status: r.status, submittedAt: r.submitted_at, updatedAt: r.updated_at })))
+  root.get<{ Querystring: { status?: string } }>('/api/owner/tendlc', { ...staff, schema: { querystring: { type: 'object', additionalProperties: false, properties: { status: { enum: ['submitted', 'approved', 'rejected'] } } } } }, async req => {
+    const by = me(req).id, closed = new Set((await db.system('select id from desk_closed($1)', [by])).map(r => r.id)); return (await db.system('select * from desk_tendlc($1,$2)', [by, req.query.status ?? null])).map(r => ({ kind: r.kind, id: r.id, tenantId: r.tenant_id, company: r.company, closed: closed.has(r.tenant_id), label: r.kind === 'campaign' ? USE_CASES[r.label] ?? r.label : r.label, status: r.status, submittedAt: r.submitted_at, updatedAt: r.updated_at }))
+  })
   root.get<{ Params: { id: string } }>('/api/owner/tendlc/:id', { ...staff, schema: { params: idParams } }, async req => {
     const r = (await db.system('select desk_tendlc_company($1,$2) c', [me(req).id, req.params.id]))[0].c; if (!r) throw new Refused('Company not found.', 404)
     return { tenantId: r.tenantId, company: r.company, brand: r.brand && staffBrand(r.brand), campaigns: (r.campaigns as Row[]).map(staffCampaign) }
   })
-  const OUTCOME: Record<string, [string, number]> = { missing: ['Nothing sent to answer.', 404], sent: ['This form is not waiting for an answer.', 409], reason: ['Write why it was rejected.', 400], brand: ['Approve the brand first.', 409] }
+  const OUTCOME: Record<string, [string, number]> = { missing: ['Nothing sent to answer.', 404], sent: ['This form is not waiting for an answer.', 409], reason: ['Write why it was rejected.', 400], brand: ['Approve the brand first.', 409], closed: ['This company is closed. Nothing more can change.', 409] }
   root.post<{ Params: { id: string }; Body: { kind: 'brand' | 'campaign'; campaignId?: string; status: string; reason?: string; note?: string } }>('/api/owner/tendlc/:id/status', { ...staff, schema: { params: idParams, body: body(['kind', 'status'], { kind: { enum: ['brand', 'campaign'] }, campaignId: uuid, status: { enum: ['approved', 'rejected'] }, reason: str(500), note: str(1000) }) } }, async req => {
     const b = req.body; if (b.kind === 'campaign' && !b.campaignId) throw bad('Say which campaign.')
     const o = (await db.system('select desk_tendlc_status($1,$2,$3,$4,$5,$6,$7) o', [me(req).id, req.params.id, b.kind, b.kind === 'campaign' ? b.campaignId : null, b.status, b.reason ?? null, b.note ?? null]))[0].o
