@@ -852,6 +852,25 @@ test('sound quality: each leg is kept on the call it ended in, as the customer, 
   await calls.hangup(a, x.id); await until(() => !esl.up.size)
   assert.deepEqual(await t.db.tenant(other.id, q => q('select * from call_quality')), [], 'another company sees none of it')
 })
+test('connection quality: the call view carries the verdict, the report counts the poor share, a limited supervisor sees only their people, an agent is refused', async () => {
+  const app = web(); await role('ann', 'admin'); await role('bob', 'supervisor'); await t.admin('delete from call_quality'); await t.admin('delete from department_members where user_id = $1 and department_id = $2', [co.users[1], co.dept])
+  const [a, b] = co.users, ann = await client(app, 'ann@example.com'), bob = await client(app, 'bob@example.com'), day = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date()), url = `/api/quality?from=${day}&to=${day}`
+  const leg = (id: string, side: string, mos: number | null, loss: number | null = null) => t.admin('insert into call_quality (tenant_id, call_id, side, mos, loss_pct) values ($1,$2,$3,$4,$5)', [co.id, id, side, mos, loss])
+  const mine = await ended(co, { user: a }), good = await ended(co, { user: a }), both = await ended(co, { user: b }), short = await ended(co, { user: a }), bare = await ended(co, { user: a }), noisy = await ended(co, { user: b })
+  await leg(mine, 'customer', 4.3); await leg(mine, 'agent', 3.1); await leg(good, 'customer', 4.3); await leg(good, 'agent', 4.2); await leg(both, 'customer', 3.0); await leg(both, 'agent', 3.2); await leg(noisy, 'customer', 3.8); await leg(noisy, 'agent', 4.1)
+  await leg(short, 'customer', 2.0); await t.admin("update calls set answered_at = ended_at - interval '5 seconds' where id = $1", [short])
+  const acts = async (c: typeof ann) => new Map<string, any>((await c.state()).activities.filter((x: any) => x.kind === 'call').map((x: any) => [x.id, x.quality]))
+  const q = await acts(ann); assert.deepEqual([q.get(mine).grade, q.get(mine).label, q.get(mine).fault, q.get(mine).faultLabel], ['poor', 'Poor', 'agent', 'Your connection']); assert.equal(q.get(both).faultLabel, 'Both sides'); assert.equal(q.get(good).label, 'Good'); assert.equal(q.get(good).fault, null); assert.equal(q.get(noisy).label, 'Some noise')
+  assert.equal(q.get(short).label, 'Too short to judge'); assert.equal(q.get(bare), null, 'nothing measured, nothing said'); assert.deepEqual(q.get(mine).sides.map((x: any) => [x.side, x.mos]), [['agent', 3.1], ['customer', 4.3]])
+  const r = (await ann.get(url)).json(); assert.equal(r.total.judged, 4); assert.equal(r.total.poor, 2); assert.equal(r.total.noise, 1); assert.equal(r.total.good, 1); assert.equal(r.total.poorShare, 50); assert.equal(r.total.agent, 1); assert.equal(r.total.both, 1)
+  assert.deepEqual(r.days.map((d: any) => [d.day, d.judged, d.poor]), [[day, 4, 2]]); assert.equal(r.people.length, 2); assert.equal(r.people.find((p: any) => p.id === a).poor, 1); assert.equal(r.people.find((p: any) => p.id === b).poorShare, 50)
+  assert.deepEqual(r.lines.map((l: any) => [l.line, l.judged, l.poorShare]), [[LINE, 4, 50]]); assert.deepEqual(r.worst.map((w: any) => w.id), [both, mine, noisy]); assert.equal(r.worst[0].faultLabel, 'Both sides'); assert.equal(r.thresholds.good, 4)
+  assert.equal((await ann.get('/api/quality?from=2026-02-30&to=2026-03-01')).statusCode, 400)
+  // A supervisor limited to their own department sees only their people, in the report and on the cards.
+  await t.admin('update users set team_only = true where id = $1', [b]); const own = (await bob.get(url)).json(); assert.equal(own.total.judged, 2); assert.deepEqual(own.people.map((p: any) => p.id), [b]); assert.deepEqual(own.worst.map((w: any) => w.id), [both, noisy]); assert.ok(!(await acts(bob)).has(mine))
+  await role('bob', 'agent'); const refused = await bob.get(url); assert.equal(refused.statusCode, 403)
+  await t.admin('update users set team_only = false'); await t.admin('insert into department_members values ($1,$2,$3) on conflict do nothing', [co.id, co.dept, b]); await t.admin('delete from call_quality'); await role('ann', 'agent'); await app.close()
+})
 test('desk phones: added by MAC, each maker gets its own file, only through the company key, never another company’s phone', async () => {
   const app = web(); await role('ann', 'admin'); await role('eve', 'admin'); const ann = await client(app, 'ann@example.com'), eve = await client(app, 'eve@example.com'), get = (u: string) => app.inject({ url: u })
   for (const bad of ['12:34', 'zz:zz:zz:zz:zz:zz', '00:00:00:00:00:00']) assert.equal((await ann.post('/api/admin/devices', { mac: bad, model: 'yealink' })).statusCode, 400, bad)
