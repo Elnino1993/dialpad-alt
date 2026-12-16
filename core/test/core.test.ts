@@ -2717,10 +2717,11 @@ test('hints: words match case-insensitively, as whole words and phrases, whateve
 })
 const hintPeople = async (ctx: { after: (fn: () => unknown) => void }) => {
   const hash = (await t.admin("select password_hash from users where email = 'ann@example.com'"))[0].password_hash, care = (await t.admin("insert into departments (tenant_id, name) values ($1,'Care') returning id", [co.id]))[0].id as string
-  const person = async (name: string, role: string, dept: string) => { const id = (await t.admin("insert into users (tenant_id, email, name, password_hash, role) values ($1,$2,$3,$4,$5) on conflict (lower(email)) do update set active = true, role = excluded.role returning id", [co.id, name + '@example.com', name, hash, role]))[0].id as string; await t.admin('delete from department_members where user_id = $1', [id]); await t.admin('insert into department_members values ($1,$2,$3)', [co.id, dept, id]); return id }
-  const ids = { care, sue: await person('sue', 'supervisor', co.dept), sid: await person('sid', 'supervisor', care), ada: await person('ada', 'admin', care) }
+  const person = async (name: string, role: string, dept: string | null, teamOnly = false) => { const id = (await t.admin("insert into users (tenant_id, email, name, password_hash, role, team_only) values ($1,$2,$3,$4,$5,$6) on conflict (lower(email)) do update set active = true, role = excluded.role, team_only = excluded.team_only returning id", [co.id, name + '@example.com', name, hash, role, teamOnly]))[0].id as string; await t.admin('delete from department_members where user_id = $1', [id]); if (dept) await t.admin('insert into department_members values ($1,$2,$3)', [co.id, dept, id]); return id }
+  // sue and sid see only their own departments; sam sees the whole company without being in a department.
+  const ids = { care, sue: await person('sue', 'supervisor', co.dept, true), sid: await person('sid', 'supervisor', care, true), sam: await person('sam', 'supervisor', null), ada: await person('ada', 'admin', care) }
   await role('eve', 'admin')
-  ctx.after(async () => { await t.admin('delete from hint_cards'); await t.admin('update users set active = false where id = any($1)', [[ids.sue, ids.sid, ids.ada]]); await t.admin('delete from department_members where department_id = $1', [care]); await t.admin('delete from departments where id = $1', [care]); await role('eve', 'agent') })
+  ctx.after(async () => { await t.admin('delete from hint_cards'); await t.admin('update users set active = false, team_only = false where id = any($1)', [[ids.sue, ids.sid, ids.sam, ids.ada]]); await t.admin('delete from department_members where department_id = $1', [care]); await t.admin('delete from departments where id = $1', [care]); await role('eve', 'agent') })
   return ids
 }
 test('hints: admins keep every card, supervisors only those of their own departments, agents none; limits hold and changes are audited', async ctx => {
@@ -2730,8 +2731,9 @@ test('hints: admins keep every card, supervisors only those of their own departm
   assert.equal((await ann.get('/api/hints')).statusCode, 403); assert.equal((await ann.post('/api/hints', card({ deptId: co.dept }))).statusCode, 403, 'not even for her own department')
   const all = (await ada.post('/api/hints', card())).json().id; assert.ok(all)
   assert.deepEqual((await t.admin("select user_id, detail from audit_log where tenant_id = $1 and action = 'hint_card_changed' order by id desc limit 1", [co.id]))[0].detail, { name: 'Dates', kind: 'hint' })
-  const theirs = (await ada.post('/api/hints', card({ kind: 'alarm', name: 'Refunds', phrases: ['refund'], text: '', deptId: care }))).json().id
-  for (const bad of [card({ phrases: Array.from({ length: 31 }, (_, i) => 'word' + i) }), card({ phrases: ['a'] }), card({ phrases: ['x'.repeat(61)] }), card({ phrases: [] }), card({ text: 'x'.repeat(201) }), card({ text: ' ' }), card({ phrases: ['?!'] }), card({ kind: 'note' }), card({ name: '' })])
+  const theirs = (await ada.post('/api/hints', card({ kind: 'alarm', name: 'Refunds', phrases: ['refund'], text: 'Not shown anywhere.', deptId: care }))).json().id
+  assert.equal((await t.admin('select text from hint_cards where id = $1', [theirs]))[0].text, '', 'an alarm keeps no text')
+  for (const bad of [card({ phrases: Array.from({ length: 31 }, (_, i) => 'word' + i) }), card({ phrases: ['a'] }), card({ phrases: ['x'.repeat(61)] }), card({ phrases: [] }), card({ text: 'x'.repeat(201) }), card({ text: ' ' }), card({ phrases: ['?!'] }), card({ phrases: ['a!'] }), card({ kind: 'note' }), card({ name: '' })])
     assert.equal((await ada.post('/api/hints', bad)).statusCode, 400, JSON.stringify(bad).slice(0, 80))
   assert.equal((await ada.post('/api/hints', card({ phrases: ['moving date', 'Moving  date!'] }))).statusCode, 400, 'the same words twice')
   // A supervisor of Sales: Sales cards only.
@@ -2748,25 +2750,26 @@ test('hints: admins keep every card, supervisors only those of their own departm
   await t.admin("insert into hint_cards (tenant_id, kind, name, phrases, text) select $1, 'hint', 'n' || i, '{word}', 'x' from generate_series(1, 98) i", [co.id])
   const full = await ada.post('/api/hints', card()); assert.equal(full.statusCode, 409); assert.match(full.json().message, /100/)
 })
-test('hints: a customer’s words bring the agent a hint once per call, and an alarm to the supervisors of the agent’s department and the admins, once, with a line in the audit log', async ctx => {
-  const said: string[] = ['Okay.', 'Call your lawyer.', 'We set the moving date. There is a piano, and I want a refund.', 'My lawyer says the moving date is wrong.', 'Lawyer! Cancel my order.']
+test('hints: a customer’s words bring the agent a hint once per call, and an alarm to the supervisors of the agent’s department, those of the whole company and the admins, once, with a line in the audit log', async ctx => {
+  const said: string[] = ['Okay.', 'Call your lawyer.', 'My card is 4111 1111 1111 1111, thanks.', 'We set the moving date. There is a piano, and I want a refund.', 'My lawyer says the moving date is wrong.', 'Lawyer! Cancel my order.']
   const { h } = await liveText(ctx, { workers: 1 }, () => said.shift() ?? 'Okay.'); ctx.after(() => t.admin('update tenants set live_text = false')); await t.admin('update tenants set live_text = true')
-  const { care, sid } = await hintPeople(ctx); await role('ann', 'supervisor'); ctx.after(() => role('ann', 'agent')) // a supervisor on her own call is not told about herself
-  const s = await watchers(ctx, ['ann', 'bob', 'sue', 'sid', 'ada', 'eve'], h)
+  const { care, sam } = await hintPeople(ctx); await role('ann', 'supervisor'); ctx.after(() => role('ann', 'agent')) // a supervisor on her own call is not told about herself
+  const s = await watchers(ctx, ['ann', 'bob', 'sue', 'sid', 'sam', 'ada', 'eve'], h)
   const add = (kind: string, name: string, phrases: string[], text: string, dept: string | null, tenant = co.id) => t.admin('insert into hint_cards (tenant_id, kind, name, phrases, text, department_id) values ($1,$2,$3,$4,$5,$6) returning id', [tenant, kind, name, phrases, text, dept]).then(r => r[0].id as string)
   const dates = await add('hint', 'Dates', ['moving date'], 'Ask for the address too.', null); await add('hint', 'Pianos', ['piano'], 'We move pianos.', care); const legal = await add('alarm', 'Legal', ['lawyer', 'cancel my order'], '', co.dept)
-  await add('alarm', 'Refunds', ['refund'], '', care); await add('alarm', 'Theirs', ['lawyer'], '', null, other.id)
-  const x = await talking(); await until(() => esl.streams.has(x.cust)); await listen(sid, co.users[0]) // listening shows the lines, not the hints
+  await add('alarm', 'Refunds', ['refund'], '', care); await add('alarm', 'Theirs', ['lawyer'], '', null, other.id); await add('hint', 'Card digits', ['1111 1111'], 'Never shown.', null)
+  const x = await talking(); await until(() => esl.streams.has(x.cust)); await listen(sam, co.users[0]) // listening shows the lines, not the hints
   const ws = (await fakeAudioSender(esl.streams.get(x.cust)!.url, stereoWav(new Int16Array(0), speechPcm([[1, true], [1, false]]))))!
-  await until(() => s.ann.of('live').length === 1 && s.sid.of('live').length === 1, 'the agent’s own words'); assert.equal(s.ann.of('live')[0].who, 'agent')
+  await until(() => s.ann.of('live').length === 1 && s.sam.of('live').length === 1, 'the agent’s own words'); assert.equal(s.ann.of('live')[0].who, 'agent')
   const customer = stereoWav(speechPcm([[1, true], [1, false]]), new Int16Array(0)).subarray(44), more = async (n: number) => { ws.send(customer); await until(() => s.ann.of('live').length === n, 'line ' + n) }
   ws.send(stereoWav(new Int16Array(0), speechPcm([[1, true], [1, false]])).subarray(44)); await until(() => s.ann.of('live').length === 2); await wait(100); assert.deepEqual(s.sue.of('live-alarm'), [], 'the agent’s words raise nothing')
-  await more(3); await until(() => s.ann.of('live-hint').length === 1); assert.deepEqual(s.ann.of('live-hint'), [{ callId: x.id, cardId: dates, text: 'Ask for the address too.' }], 'only cards of her departments and the whole company')
-  await more(4); await until(() => s.sue.of('live-alarm').length === 1 && s.ada.of('live-alarm').length === 1)
-  const alarm = { callId: x.id, agentId: co.users[0], agentName: 'ann', phrase: 'lawyer', cardName: 'Legal' }; assert.deepEqual(s.sue.of('live-alarm'), [alarm]); assert.deepEqual(s.ada.of('live-alarm'), [alarm])
-  await more(5); await wait(150)
+  await more(3); await wait(150); assert.deepEqual(s.ann.of('live-hint'), [], 'digits of a card number are hidden before the cards are checked'); assert.match(s.ann.of('live')[2].text, /\[number removed\]/)
+  await more(4); await until(() => s.ann.of('live-hint').length === 1); assert.deepEqual(s.ann.of('live-hint'), [{ callId: x.id, cardId: dates, text: 'Ask for the address too.' }], 'only cards of her departments and the whole company')
+  await more(5); await until(() => s.sue.of('live-alarm').length === 1 && s.ada.of('live-alarm').length === 1 && s.sam.of('live-alarm').length === 1)
+  const alarm = { callId: x.id, agentId: co.users[0], agentName: 'ann', phrase: 'lawyer', cardName: 'Legal' }; assert.deepEqual(s.sue.of('live-alarm'), [alarm]); assert.deepEqual(s.ada.of('live-alarm'), [alarm]); assert.deepEqual(s.sam.of('live-alarm'), [alarm], 'a supervisor of the whole company')
+  await more(6); await wait(150)
   assert.equal(s.ann.of('live-hint').length, 1, 'the same hint once per call'); assert.equal(s.sue.of('live-alarm').length, 1, 'the same alarm once per call'); assert.equal(s.ada.of('live-alarm').length, 1)
-  for (const n of ['ann', 'bob', 'sid', 'eve']) assert.deepEqual(s[n].of('live-alarm'), [], n + ' gets no alarm'); for (const n of ['bob', 'sue', 'sid', 'ada', 'eve']) assert.deepEqual(s[n].of('live-hint'), [], n + ' gets no hint')
+  for (const n of ['ann', 'bob', 'sid', 'eve']) assert.deepEqual(s[n].of('live-alarm'), [], n + ' gets no alarm'); for (const n of ['bob', 'sue', 'sid', 'sam', 'ada', 'eve']) assert.deepEqual(s[n].of('live-hint'), [], n + ' gets no hint')
   const logged = await t.admin("select tenant_id, user_id, detail from audit_log where action = 'live_alarm'"); assert.deepEqual(logged, [{ tenant_id: co.id, user_id: null, detail: { call: x.id, id: co.users[0], name: 'Legal', phrase: 'lawyer' } }], 'card and words only, no text of the call')
-  assert.ok(legal); calls.stopMonitor(sid); await calls.hangup(co.users[0], x.id); await closeAll(); await t.admin("delete from audit_log where action = 'live_alarm'")
+  assert.ok(legal); calls.stopMonitor(sam); await calls.hangup(co.users[0], x.id); await closeAll(); await t.admin("delete from audit_log where action = 'live_alarm'")
 })
