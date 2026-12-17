@@ -3,8 +3,9 @@
   <context name="browser"><extension name="refuse"><condition><action application="hangup" data="CALL_REJECTED"/></condition></extension></context>
   <!-- A desk phone dialled: the call service checks the same rules as in the app. Without it, nothing is dialled. -->
   <context name="phones">
-    <extension name="dial"><condition field="destination_number" expression="^[0-9*#+]{2,20}$">
-      <action application="set" data="hangup_after_bridge=true"/><action application="set" data="continue_on_fail=true"/>
+    <!-- A lamp key dials the colleague's presence id: the call service calls them, or with star star, while it blinks, picks their call up. -->
+    <extension name="dial"><condition field="destination_number" expression="^([0-9*#+]{2,20}|(\*\*)?b[0-9a-f]{20})$">
+      <action application="set" data="hangup_after_bridge=true"/><action application="set" data="continue_on_fail=true"/><action application="set" data="presence_privacy=true"/>
       <action application="socket" data="127.0.0.1:8084 async full"/>
       <action application="hangup" data="TEMPORARY_FAILURE"/>
     </condition></extension>

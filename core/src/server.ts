@@ -226,7 +226,7 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
   /** A paused or closed company: everyone's phone and screens go, and so does live text on its calls. */
   const stopCompany = (t: string) => { for (const [id, u] of who) if (u.tenantId === t) kick(id); void calls.stopLiveText(t).catch(e => console.error('live text:', e.message)) }
   adminRoutes(app, db, { speak: cfg.speak, system: () => checks(watchEnv()), reload, reconnect: drop, kick, removed: id => calls.leaveRooms(id) }, mail, cfg.origin); resetRoutes(app, db, mail, cfg.origin, kick)
-  usageRoutes(app, db); reportRoutes(app, db); qualityRoutes(app, db, (t, id) => calls.resend(t, id)); reportScheduleRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id) }); ownerRoutes(app, db, mail, cfg.origin, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: stopCompany, carrier: cfg.carrier ?? null })
+  usageRoutes(app, db); reportRoutes(app, db); qualityRoutes(app, db, (t, id) => calls.resend(t, id)); reportScheduleRoutes(app, db); deviceRoutes(app, db, { vault: cfg.vault, domain: cfg.sipDomain, origin: cfg.origin, registered: id => calls.deskOnline(id), dropped: id => void calls.deskChanged(id), token: calls.lamps && ((t, u) => calls.lamps!.token(t, u)) }); ownerRoutes(app, db, mail, cfg.origin, { reload, system: () => checks(watchEnv()), live: () => calls.liveCount(), paused: stopCompany, carrier: cfg.carrier ?? null })
   e911Routes(app, db, reload, cfg.carrier ?? null); termsRoutes(app, db, reload); publicDocumentRoutes(app, db)
   portingRoutes(app, db, { vault: cfg.vault, mail, origin: cfg.origin, recordingsDir: cfg.recordingsDir, reload, carrier: cfg.carrier ?? null })
   tendlcRoutes(app, db, { mail, origin: cfg.origin, carrier: cfg.carrier ?? null }); numberShopRoutes(app, db, cfg.carrier ?? null, reload); carrierOrderRoutes(app, db)
@@ -284,10 +284,17 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
 }
 
 /** Answers FreeSWITCH and the watcher only. Listens on loopback and is never routed by the public web server. */
-export function buildDirectory(logins: SipLogins, secret: string, status?: () => Promise<Status>, transcribed?: (tenantId: string, callId: string) => void, contact?: (tenantId: string, contactId: string) => void, /** Logins of desk phones. */ desk?: (user: string, domain: string) => Promise<string | null>) {
+export function buildDirectory(logins: SipLogins, secret: string, status?: () => Promise<Status>, transcribed?: (tenantId: string, callId: string) => void, contact?: (tenantId: string, contactId: string) => void, /** Logins of desk phones. watching: the ids a SUBSCRIBE asks for. */ desk?: (user: string, domain: string, watching?: string[]) => Promise<string | null>) {
   const app = Fastify({ bodyLimit: 65_536 }), want = 'Basic ' + Buffer.from('freeswitch:' + secret).toString('base64')
   app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, b, done) => done(null, Object.fromEntries(new URLSearchParams(b as string))))
-  app.post<{ Body: Record<string, string> }>('/directory', async (req, reply) => { if (!same(req.headers.authorization ?? '', want)) return reply.code(401).send(); const u = req.body.user ?? ''; return reply.type('text/xml').send(u.startsWith('d') && desk ? await desk(u, req.body.domain ?? '') ?? NOT_FOUND : logins.directory(u, req.body.domain ?? '')) })
+  app.post<{ Body: Record<string, string> }>('/directory', async (req, reply) => {
+    if (!same(req.headers.authorization ?? '', want)) return reply.code(401).send(); const b = req.body, u = b.user ?? ''
+    // With presence on the phones profile, FreeSWITCH lets any signed-in phone watch any id. Who may watch what is decided here, when it asks us to check the SUBSCRIBE's password:
+    // a phone watches its own login or a lamp id of its company, a browser only itself. Anything else fails its sign-in.
+    const watching = (b.sip_auth_method ?? '').toUpperCase() === 'SUBSCRIBE' ? [b.sip_to_user ?? '', ...(b.sip_request_user !== undefined ? [b.sip_request_user] : [])] : undefined
+    if (u.startsWith('d') && desk) return reply.type('text/xml').send(await desk(u, b.domain ?? '', watching) ?? NOT_FOUND)
+    return reply.type('text/xml').send(watching?.some(x => x !== u) ? NOT_FOUND : logins.directory(u, b.domain ?? ''))
+  })
   app.post<{ Body: { tenantId: string; callId: string } }>('/transcribed', async (req, reply) => { if (!same(req.headers.authorization ?? '', want)) return reply.code(401).send(); transcribed?.(req.body.tenantId, req.body.callId); return { ok: true } })
   app.post<{ Body: { tenantId: string; contactId: string } }>('/contact', async (req, reply) => { if (!same(req.headers.authorization ?? '', want)) return reply.code(401).send(); contact?.(req.body.tenantId, req.body.contactId); return { ok: true } })
   app.get('/status', async () => status ? status() : {})

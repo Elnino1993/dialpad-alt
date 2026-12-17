@@ -15,8 +15,9 @@ import { parseLeg, saveLeg, type Side } from './quality.ts'
 import type { Status } from './watch.ts'
 import type { LiveAudio } from './live/audio.ts'
 import { checkPin } from './rooms.ts'
+import { blfToken, isBlfToken, Lamps, type Lamp, type LampStates } from './blf.ts'
 
-export interface Config { sipDomain: string; soundsDir: string; recordingsDir: string; maxCallSeconds: number; speak: Speak; menuWait?: number; digitWait?: number; queueTick?: number; /** When a parked customer rings back. */ parkBack?: number; /** Shorter calls are not rated. */ surveyAfter?: number; /** How long a caller on the rooms line may take for a room code or a PIN. */ roomWait?: number; /** The most people in one room (ROOMS_MAX_MEMBERS). */ roomMax?: number }
+export interface Config { sipDomain: string; soundsDir: string; recordingsDir: string; maxCallSeconds: number; speak: Speak; menuWait?: number; digitWait?: number; queueTick?: number; /** When a parked customer rings back. */ parkBack?: number; /** Shorter calls are not rated. */ surveyAfter?: number; /** How long a caller on the rooms line may take for a room code or a PIN. */ roomWait?: number; /** The most people in one room (ROOMS_MAX_MEMBERS). */ roomMax?: number; /** DIRECTORY_SECRET: makes the presence ids of the lamps on desk phones. Without it no lamp is lit. */ blfSecret?: string; /** At most how often a phone watching an unknown id makes the lamps read everyone's ids again, in ms. */ lampReload?: number }
 export type LiveState = 'connecting' | 'queued' | 'ringing' | 'notice' | 'active' | 'voicemail' | 'parked'
 interface Live {
   id: string; tenantId: string; dir: 'in' | 'out'; customer: string; line: string; carrier: string; state: LiveState; startedAt: number; answeredAt?: number
@@ -116,14 +117,20 @@ export class Calls extends EventEmitter {
   private esl: Esl
   private cfg: Config
   private audio?: Pick<LiveAudio, 'open' | 'pause' | 'end'>
+  readonly lamps?: Lamps
+  private unhook: (() => void)[] = []
+  /** Stops listening to FreeSWITCH and stops the lamps. Calls in progress are left as they are. */
+  stop() { for (const f of this.unhook.splice(0)) f(); this.lamps?.stop() }
 
   constructor(db: Db, esl: Esl, cfg: Config) {
     super()
     this.db = db; this.esl = esl; this.cfg = cfg
-    esl.on('event', (e: Headers) => { if (e['Event-Name'] === 'CHANNEL_HANGUP_COMPLETE') { this.measure(e); this.onHangup(e['Unique-ID'], e['Hangup-Cause'] ?? ''); this.closedLeg(e['Unique-ID']); for (const m of this.monitors.values()) if (m.uuid === e['Unique-ID']) this.endMonitor(m); for (const i of this.intercoms.values()) if (i.a === e['Unique-ID'] || (i.b === e['Unique-ID'] && i.answeredAt)) this.endIntercom(i) } })
-    esl.on('up', () => { void this.reconcile().catch(e => console.error('reconcile:', e.message)); void this.loadDesks() })
-    esl.on('event', (e: Headers) => { if (e['Event-Name'] === 'CUSTOM' && e['Event-Subclass'] === 'conference::maintenance') this.roomTalk(e) })
-    esl.on('event', (e: Headers) => { if (e['Event-Name'] !== 'CUSTOM' || e['profile-name'] !== 'phones') return; const id = deviceOf(e['from-user'] ?? e['user'] ?? ''); if (id) void this.deskEvent(id, e['Event-Subclass'] === 'sofia::register').catch(err => console.error('desk phone:', err.message)) })
+    if (cfg.blfSecret) this.lamps = new Lamps(this, esl, db, { secret: cfg.blfSecret, domain: cfg.sipDomain, reload: cfg.lampReload }, () => this.lampStates())
+    const on = (name: string, fn: (...a: any[]) => void) => { esl.on(name, fn); this.unhook.push(() => esl.off(name, fn)) }
+    on('event', (e: Headers) => { if (e['Event-Name'] === 'CHANNEL_HANGUP_COMPLETE') { this.measure(e); this.onHangup(e['Unique-ID'], e['Hangup-Cause'] ?? ''); this.closedLeg(e['Unique-ID']); for (const m of this.monitors.values()) if (m.uuid === e['Unique-ID']) this.endMonitor(m); for (const i of this.intercoms.values()) if (i.a === e['Unique-ID'] || (i.b === e['Unique-ID'] && i.answeredAt)) this.endIntercom(i) } })
+    on('up', () => { void this.reconcile().catch(e => console.error('reconcile:', e.message)); void this.loadDesks() })
+    on('event', (e: Headers) => { if (e['Event-Name'] === 'CUSTOM' && e['Event-Subclass'] === 'conference::maintenance') this.roomTalk(e) })
+    on('event', (e: Headers) => { if (e['Event-Name'] !== 'CUSTOM' || e['profile-name'] !== 'phones') return; const id = deviceOf(e['from-user'] ?? e['user'] ?? ''); if (id) void this.deskEvent(id, e['Event-Subclass'] === 'sofia::register').catch(err => console.error('desk phone:', err.message)) })
   }
 
   setLiveAudio(a: Pick<LiveAudio, 'open' | 'pause' | 'end'>) { this.audio = a }
@@ -168,10 +175,27 @@ export class Calls extends EventEmitter {
   /** Who is at work, even if they are finishing a call. Nobody should wait for people who went home. */
   setPresent(fn: (userId: string) => boolean) { this.present = fn }
   waiting(tenantId: string): WaitingView[] { return this.queue.filter(w => w.c.tenantId === tenantId && !w.ringing).map(w => ({ id: w.c.id, deptId: w.dept, customer: w.c.customer, since: w.since, later: !!w.later })) }
-  private ofUser(userId: string) { for (const c of this.live.values()) if (c.userId === userId || c.appUser === userId || c.legs.has(userId) || c.mobile?.userId === userId || c.third?.userId === userId || c.room?.members.some(m => m.userId === userId)) return c; return undefined }
+  private involves(c: Live, userId: string) { return c.userId === userId || c.appUser === userId || c.legs.has(userId) || c.mobile?.userId === userId || c.third?.userId === userId || !!c.room?.members.some(m => m.userId === userId) }
+  private ofUser(userId: string) { for (const c of this.live.values()) if (this.involves(c, userId)) return c; return undefined }
   private intercomOf(userId: string) { for (const i of this.intercoms.values()) if (i.from === userId || i.to === userId) return i; return undefined }
   busy(userId: string) { return !!this.ofUser(userId) || this.monitors.has(userId) || !!this.intercomOf(userId) }
   current(userId: string): CallView | null { const i = this.intercomOf(userId); if (i) return this.intercomView(i, userId); const c = this.ofUser(userId); return c && (c.userId === userId || c.legs.has(userId) || c.third?.userId === userId || c.room?.members.some(m => m.userId === userId)) ? this.view(c, userId) : null }
+
+  /** Everyone whose lamp is lit: ringing where they could take the call from a lamp key (desk phone or browser), or on a call on any device. Everyone else is free; a call that rings only their mobile is not shown. */
+  lampStates(): LampStates {
+    const out: LampStates = new Map(), rank = { idle: 0, ringing: 1, busy: 2 }
+    const put = (userId: string | undefined, tenantId: string, lamp: Lamp) => { if (userId && rank[lamp] > rank[out.get(userId)?.lamp ?? 'idle']) out.set(userId, { tenantId, lamp }) }
+    for (const c of this.live.values()) {
+      if (c.over) continue
+      put(c.userId, c.tenantId, 'busy'); put(c.appUser, c.tenantId, 'busy')
+      if (!c.userId) for (const u of c.legs.keys()) put(u, c.tenantId, 'ringing')
+      put(c.third?.userId, c.tenantId, c.third?.state === 'ringing' ? 'ringing' : 'busy')
+      for (const m of c.room?.members ?? []) put(m.userId, c.tenantId, m.state === 'ringing' ? 'ringing' : 'busy')
+    }
+    for (const i of this.intercoms.values()) { put(i.from, i.tenantId, 'busy'); put(i.to, i.tenantId, i.answeredAt ? 'busy' : 'ringing') }
+    for (const m of this.monitors.values()) put(m.userId, m.tenantId, 'busy')
+    return out
+  }
 
   private view(c: Live, userId: string, status?: string): CallView {
     const room = c.room?.members.map(m => ({ key: m.key, userId: m.userId, phone: m.phone, name: m.name, state: m.state, muted: m.muted })), guest = c.room?.members.find(m => m.userId === userId)
@@ -247,7 +271,7 @@ export class Calls extends EventEmitter {
     })
   }
   private originate(c: { id: string; customer: string; dir: string; offer?: boolean }, uuid: string, to: string, timeout: number, app: string, extra: Record<string, string | number | boolean>) {
-    const vars = { origination_uuid: uuid, originate_timeout: timeout, ignore_early_media: true, origination_caller_id_number: c.customer, origination_caller_id_name: c.customer, 'sip_h_X-Switchyard-Call': c.id, 'sip_h_X-Switchyard-Answer': c.dir === 'out' && !c.offer ? 'auto' : 'ask', media_timeout: 20000, media_hold_timeout: 1800000, hangup_after_bridge: true, ...extra }
+    const vars = { origination_uuid: uuid, originate_timeout: timeout, ignore_early_media: true, presence_privacy: true, origination_caller_id_number: c.customer, origination_caller_id_name: c.customer, 'sip_h_X-Switchyard-Call': c.id, 'sip_h_X-Switchyard-Answer': c.dir === 'out' && !c.offer ? 'auto' : 'ask', media_timeout: 20000, media_hold_timeout: 1800000, hangup_after_bridge: true, ...extra }
     return this.esl.bgapi(`originate {${Object.entries(vars).map(([k, v]) => `${k}=${v}`).join(',')}}${to} ${app}`)
   }
   private async runOutgoing(c: Live) {
@@ -261,7 +285,7 @@ export class Calls extends EventEmitter {
     if (c.over) return; c.state = 'ringing'; this.tell(c)
     if (!GATEWAYS.has(c.carrier)) return this.end(c, 'failed', 'NO_CARRIER')
     void this.quiet(`uuid_broadcast ${c.agentUuid} ${RINGBACK} aleg`)
-    const vars = `origination_uuid=${c.customerUuid},originate_timeout=45,ignore_early_media=true,origination_caller_id_number=${c.line.slice(1)},origination_caller_id_name=${c.line.slice(1)},media_timeout=120000,hangup_after_bridge=true`
+    const vars = `origination_uuid=${c.customerUuid},originate_timeout=45,ignore_early_media=true,presence_privacy=true,origination_caller_id_number=${c.line.slice(1)},origination_caller_id_name=${c.line.slice(1)},media_timeout=120000,hangup_after_bridge=true`
     const b = await this.esl.bgapi(`originate {${vars}}sofia/gateway/${c.carrier}/${c.customer.slice(1)} &park()`)
     if (c.over) return void await this.kill(c.customerUuid)
     if (!b.startsWith('+OK')) {
@@ -480,6 +504,7 @@ export class Calls extends EventEmitter {
     c.userId = userId; c.agentUuid = uuid; c.legs.clear(); c.mobile = undefined
     for (const [x, leg] of losers) { void this.kill(leg, 'LOSE_RACE'); if (x !== userId) this.tell(c, [x], 'answered-elsewhere') }
     if (mobile && mobile.uuid !== uuid) void this.kill(mobile.uuid, 'LOSE_RACE')
+    this.emit('lamps')
   }
 
   // ---------- conference rooms: callers on the rooms line type the room code and the PIN
@@ -691,17 +716,46 @@ export class Calls extends EventEmitter {
   private async fromDesk(i: InboundCall) {
     const id = deviceOf(i.user ?? ''), d = id ? (await this.db.system('select * from device_login($1)', [id]))[0] : undefined
     if (!d?.user_id) return void await this.kill(i.uuid, 'CALL_REJECTED')
-    const user = { id: d.user_id as string, tenantId: d.tenant_id as string }, input = i.to.replace(/[^\d+*#]/g, '')
+    const user = { id: d.user_id as string, tenantId: d.tenant_id as string }, input = i.to.replace(/[^\d+*#]/g, ''), pick = /^\*\*(\d{3,5}|b[0-9a-f]{20})$/.exec(i.to.trim())
     const refuse = async (text: string) => { await this.quiet(`uuid_answer ${i.uuid}`); await this.play(i.uuid, await this.cfg.speak(text)); await this.kill(i.uuid) }
     try {
       if (isEmergency(input)) return await refuse('This phone cannot reach nine one one. Use a mobile phone now.')
-      if (/^\d{3,5}$/.test(input)) {
-        const to = (await this.db.tenant(user.tenantId, q => q('select id from users where extension = $1 and active', [input])))[0]?.id
+      if (pick) { const no = await this.deskPickup(user, pick[1], i.uuid); return no ? await refuse(no) : undefined }
+      // A lamp key pressed while the colleague is free dials their lamp id: the same as their extension, within the company only.
+      const lamp = isBlfToken(i.to.trim()) ? await this.lampPerson(user.tenantId, i.to.trim()) : undefined
+      if (lamp !== undefined && !lamp?.extension) return await refuse('There is no one with this extension.')
+      if (lamp || /^\d{3,5}$/.test(input)) {
+        const to = lamp ? lamp.id : (await this.db.tenant(user.tenantId, q => q('select id from users where extension = $1 and active', [input])))[0]?.id
         if (!to) return await refuse('There is no one with this extension.')
         await this.quiet(`uuid_answer ${i.uuid}`); this.deskLegs.add(i.uuid); await this.callColleague(user, to, i.uuid); return
       }
       await this.quiet(`uuid_answer ${i.uuid}`); await this.dial(user, input, {}, i.uuid)
     } catch (e) { if (e instanceof CallError) return refuse(e.refusal.message + (e.refusal.code === 'hours' ? ' To call anyway, use the app and give a reason.' : '')); console.error('desk phone call:', (e as Error).message); await this.kill(i.uuid) }
+  }
+
+  /** The active person of this company whose lamp id this is; null when there is none. */
+  private async lampPerson(tenantId: string, key: string): Promise<{ id: string; extension: string | null } | null> {
+    if (!this.cfg.blfSecret) return null
+    const r = (await this.db.tenant(tenantId, q => q('select id, extension from users where active'))).find(u => blfToken(this.cfg.blfSecret!, tenantId, u.id as string) === key)
+    return r ? { id: r.id as string, extension: r.extension as string | null } : null
+  }
+  /** A lamp key pressed while it blinks, or star star and the extension: takes the call that rings for this colleague onto this desk phone.
+   * Only a customer call that rings for them right now, only in the caller's own company. Returns what to say when there is nothing to take. */
+  private async deskPickup(user: { id: string; tenantId: string }, key: string, leg: string): Promise<string | null> {
+    const to = isBlfToken(key)
+      ? (await this.lampPerson(user.tenantId, key))?.id
+      : (await this.db.tenant(user.tenantId, q => q('select id from users where extension = $1 and active', [key])))[0]?.id as string | undefined
+    if (!to) return 'There is no one with this extension.'
+    const ringing = () => [...this.live.values()].find(c => c.tenantId === user.tenantId && !c.over && !c.userId && !c.appUser && c.legs.has(to))
+    // Busy with something else: the same call ringing for this person too does not count.
+    const busy = (c: Live) => [...this.live.values()].some(x => x !== c && !x.over && this.involves(x, user.id)) || this.monitors.has(user.id) || !!this.intercomOf(user.id)
+    const first = to === user.id ? undefined : ringing(); if (!first) return 'There is no call to pick up.'
+    if (busy(first)) return 'Finish the current call first.'
+    await this.quiet(`uuid_answer ${leg}`)
+    const c = ringing(); if (!c || busy(c)) return 'Someone has just taken this call.' // things may have changed while the phone was answered
+    this.deskLegs.add(leg); this.byLeg.set(leg, c.id); void this.log(c, 'picked_up', { by: user.id, for: to })
+    this.claim(c, user.id, leg) // the colleague's phone stops ringing; whoever rang them goes on to connect the call, as when they answer
+    return null
   }
 
   // ---------- a person's own number
@@ -736,10 +790,10 @@ export class Calls extends EventEmitter {
     // An incoming call keeps reaching the person during a billing hold, as on the browser.
     const ok = await this.db.tenant(c.tenantId, async q => (await q(`select calling_enabled and suspended_at is null and (select coalesce(sum(cost_estimate), 0) from calls where started_at > now() - interval '24 hours' and not room_line) < max_spend_per_day and (select count(*) from calls where ended_at is null and not room_line) <= max_calls ok from tenants`))[0].ok)
     if (!ok || c.over || c.userId) { if (!ok) void this.log(c, 'mobile_refused'); return false }
-    const uuid = randomUUID(), m = c.mobile = { userId: p.id, uuid }, done = () => { void this.kill(uuid); if (c.mobile === m) c.mobile = undefined; return false }
+    const uuid = randomUUID(), m = c.mobile = { userId: p.id, uuid }, done = () => { void this.kill(uuid); if (c.mobile === m) { c.mobile = undefined; this.emit('lamps') } return false }
     c.state = 'ringing'; if (!c.legs.size) void this.quiet(`uuid_broadcast ${c.customerUuid} ${RINGBACK} aleg`)
-    void this.log(c, 'mobile', { user: p.id })
-    const r = await this.esl.bgapi(`originate {origination_uuid=${uuid},originate_timeout=${Math.max(p.ring, 20)},ignore_early_media=true,origination_caller_id_number=${c.line.slice(1)},origination_caller_id_name=${c.line.slice(1)},media_timeout=120000,hangup_after_bridge=true}sofia/gateway/${c.carrier}/${to.slice(1)} &park()`).catch(() => '-ERR')
+    void this.log(c, 'mobile', { user: p.id }); this.emit('lamps')
+    const r = await this.esl.bgapi(`originate {origination_uuid=${uuid},originate_timeout=${Math.max(p.ring, 20)},ignore_early_media=true,presence_privacy=true,origination_caller_id_number=${c.line.slice(1)},origination_caller_id_name=${c.line.slice(1)},media_timeout=120000,hangup_after_bridge=true}sofia/gateway/${c.carrier}/${to.slice(1)} &park()`).catch(() => '-ERR')
     if (!r.startsWith('+OK')) return done()
     c.mobileAt ??= Date.now()
     if (c.over || c.userId || c.mobile !== m) return done()
@@ -987,7 +1041,7 @@ export class Calls extends EventEmitter {
     const uuid = randomUUID(), m: Member = { key: uuid.slice(0, 8), uuid, userId: to.phone ? undefined : to.userId, phone, name, state: 'ringing', muted: false }; room.members.push(m); this.byLeg.set(uuid, c.id); this.tell(c); void this.log(c, 'added_to_group', { to: m.userId ?? m.phone })
     void (async () => {
       const r = m.userId ? await this.agentLeg({ id: c.id, customer: c.customer, dir: 'in' }, uuid, m.userId, 25, `&conference(${room.name}@sy)`)
-        : await this.esl.bgapi(`originate {origination_uuid=${uuid},originate_timeout=40,ignore_early_media=true,origination_caller_id_number=${c.line.slice(1)},origination_caller_id_name=${c.line.slice(1)},media_timeout=120000}sofia/gateway/${c.carrier}/${m.phone!.slice(1)} &park()`)
+        : await this.esl.bgapi(`originate {origination_uuid=${uuid},originate_timeout=40,ignore_early_media=true,presence_privacy=true,origination_caller_id_number=${c.line.slice(1)},origination_caller_id_name=${c.line.slice(1)},media_timeout=120000}sofia/gateway/${c.carrier}/${m.phone!.slice(1)} &park()`)
       if (r.startsWith('+OK')) m.uuid = this.adopt(uuid, r)
       if (c.over || !room.members.includes(m)) return void await this.kill(m.uuid)
       if (!r.startsWith('+OK')) { this.unleg(uuid); room.members = room.members.filter(x => x !== m); c.news = `${m.name} did not answer.`; this.tell(c); c.news = undefined; return }
@@ -1013,7 +1067,7 @@ export class Calls extends EventEmitter {
 
   private async reach(c: Live, k: Third) {
     const r = k.userId ? await this.agentLeg({ id: c.id, customer: c.customer, dir: 'in' }, k.uuid, k.userId, 25)
-      : await this.esl.bgapi(`originate {origination_uuid=${k.uuid},originate_timeout=40,ignore_early_media=true,origination_caller_id_number=${c.line.slice(1)},origination_caller_id_name=${c.line.slice(1)},media_timeout=120000}sofia/gateway/${c.carrier}/${k.phone!.slice(1)} &park()`)
+      : await this.esl.bgapi(`originate {origination_uuid=${k.uuid},originate_timeout=40,ignore_early_media=true,presence_privacy=true,origination_caller_id_number=${c.line.slice(1)},origination_caller_id_name=${c.line.slice(1)},media_timeout=120000}sofia/gateway/${c.carrier}/${k.phone!.slice(1)} &park()`)
     if (r.startsWith('+OK')) k.uuid = this.adopt(k.uuid, r)
     if (c.over || c.third !== k) return void await this.kill(k.uuid)
     if (!r.startsWith('+OK')) return this.backToCustomer(c, k, `${k.name} did not answer.`)

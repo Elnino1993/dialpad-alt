@@ -7,4 +7,6 @@
   <X-PRE-PROCESS cmd="set" data="ice_verify_message_integrity=true"/>
   <X-PRE-PROCESS cmd="set" data="rtp_dtls_client_cert_verify_mode=fingerprint"/>
   <X-PRE-PROCESS cmd="set" data="hold_music=silence"/>
+  <!-- Lamp keys: presence events of every call hide who is calling. Channels read a variable they lack from these globals; calls set it on their own too. -->
+  <X-PRE-PROCESS cmd="set" data="presence_privacy=true"/>
 </include>

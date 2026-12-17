@@ -19,9 +19,12 @@
       <param name="context" value="phones"/><param name="dialplan" value="XML"/>
       <param name="auth-calls" value="true"/><param name="auth-messages" value="true"/><param name="auth-subscriptions" value="true"/><param name="auth-all-packets" value="false"/><param name="accept-blind-reg" value="false"/><param name="accept-blind-auth" value="false"/><param name="log-auth-failures" value="true"/><param name="enable-chat" value="false"/><param name="enable-chat-api-proto" value="false"/><param name="nonce-ttl" value="60"/><param name="challenge-realm" value="auto_from"/>
       <param name="force-register-domain" value="$${domain_name}"/><param name="force-register-db-domain" value="$${domain_name}"/><param name="multiple-registrations" value="false"/>
-      <param name="enable-chat" value="false"/><param name="user-agent-string" value="Switchyard"/><param name="manage-presence" value="false"/><param name="disable-transfer" value="true"/><param name="disable-hold" value="false"/>
+      <param name="enable-chat" value="false"/><param name="user-agent-string" value="Switchyard"/><param name="disable-transfer" value="true"/><param name="disable-hold" value="false"/>
       <param name="aggressive-nat-detection" value="true"/><param name="NDLB-force-rport" value="true"/><param name="rtp-secure-media" value="optional"/>
       <param name="inbound-codec-prefs" value="G722,PCMU,OPUS"/><param name="outbound-codec-prefs" value="G722,PCMU,OPUS"/><param name="rtp-timer-name" value="soft"/>
+      <!-- Lamp keys (BLF): phones subscribe to colleagues' presence ids and FreeSWITCH sends the dialog NOTIFYs; the call service publishes every state with PRESENCE_IN.
+           Privacy keeps callers' numbers out of what phones see of their own calls. Only this profile manages presence. -->
+      <param name="manage-presence" value="true"/><param name="presence-hosts" value="$${domain_name}"/><param name="presence-privacy" value="true"/><param name="send-presence-on-register" value="false"/>
     </settings></profile>
     <!-- Carriers. The firewall and this list both allow only carrier addresses. -->
     <profile name="carrier">
