@@ -721,8 +721,11 @@ export class Calls extends EventEmitter {
     try {
       if (isEmergency(input)) return await refuse('This phone cannot reach nine one one. Use a mobile phone now.')
       if (pick) { const no = await this.deskPickup(user, pick[1], i.uuid); return no ? await refuse(no) : undefined }
-      if (/^\d{3,5}$/.test(input)) {
-        const to = (await this.db.tenant(user.tenantId, q => q('select id from users where extension = $1 and active', [input])))[0]?.id
+      // A lamp key pressed while the colleague is free dials their lamp id: the same as their extension, within the company only.
+      const lamp = isBlfToken(i.to.trim()) ? await this.lampPerson(user.tenantId, i.to.trim()) : undefined
+      if (lamp !== undefined && !lamp?.extension) return await refuse('There is no one with this extension.')
+      if (lamp || /^\d{3,5}$/.test(input)) {
+        const to = lamp ? lamp.id : (await this.db.tenant(user.tenantId, q => q('select id from users where extension = $1 and active', [input])))[0]?.id
         if (!to) return await refuse('There is no one with this extension.')
         await this.quiet(`uuid_answer ${i.uuid}`); this.deskLegs.add(i.uuid); await this.callColleague(user, to, i.uuid); return
       }
@@ -730,11 +733,17 @@ export class Calls extends EventEmitter {
     } catch (e) { if (e instanceof CallError) return refuse(e.refusal.message + (e.refusal.code === 'hours' ? ' To call anyway, use the app and give a reason.' : '')); console.error('desk phone call:', (e as Error).message); await this.kill(i.uuid) }
   }
 
+  /** The active person of this company whose lamp id this is; null when there is none. */
+  private async lampPerson(tenantId: string, key: string): Promise<{ id: string; extension: string | null } | null> {
+    if (!this.cfg.blfSecret) return null
+    const r = (await this.db.tenant(tenantId, q => q('select id, extension from users where active'))).find(u => blfToken(this.cfg.blfSecret!, tenantId, u.id as string) === key)
+    return r ? { id: r.id as string, extension: r.extension as string | null } : null
+  }
   /** A lamp key pressed while it blinks, or star star and the extension: takes the call that rings for this colleague onto this desk phone.
    * Only a customer call that rings for them right now, only in the caller's own company. Returns what to say when there is nothing to take. */
   private async deskPickup(user: { id: string; tenantId: string }, key: string, leg: string): Promise<string | null> {
     const to = isBlfToken(key)
-      ? (this.cfg.blfSecret ? (await this.db.tenant(user.tenantId, q => q('select id from users where active'))).map(r => r.id as string).find(u => blfToken(this.cfg.blfSecret!, user.tenantId, u) === key) : undefined)
+      ? (await this.lampPerson(user.tenantId, key))?.id
       : (await this.db.tenant(user.tenantId, q => q('select id from users where extension = $1 and active', [key])))[0]?.id as string | undefined
     if (!to) return 'There is no one with this extension.'
     const ringing = () => [...this.live.values()].find(c => c.tenantId === user.tenantId && !c.over && !c.userId && !c.appUser && c.legs.has(to))

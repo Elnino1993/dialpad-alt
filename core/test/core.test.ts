@@ -1281,6 +1281,60 @@ test('desk phones: added by MAC, each maker gets its own file, only through the 
   await ann.post(`/api/admin/devices/${y}/password`, {}); assert.notEqual((await ann.get(`/api/admin/devices/${y}/login`)).json().password, pw); assert.equal((await eve.del('/api/admin/devices/' + y)).statusCode, 404); for (const id of [y, p, g]) assert.equal((await ann.del('/api/admin/devices/' + id)).statusCode, 200); assert.equal((await get(url + '805ec0aabb01.cfg')).statusCode, 404)
   await role('ann', 'agent'); await role('eve', 'agent'); await app.close()
 })
+test('lamp keys: each maker gets keys for active colleagues of the same company, at most 10, never the phone’s own person; admins choose them', async () => {
+  const app = web(); await role('ann', 'admin'); await role('eve', 'admin'); const [a, b] = co.users, eve = other.users[0]
+  const ann = await client(app, 'ann@example.com'), eveC = await client(app, 'eve@example.com'), bobC = await client(app, 'bob@example.com'), get = async (u: string) => (await app.inject({ url: u })).body
+  const add = async (name: string, active = true, dept = co.dept) => { const id = (await t.admin("insert into users (tenant_id, email, name, password_hash, active) values ($1,$2,$3,'x',$4) returning id", [co.id, `lampkey-${name.replace(/\W/g, '').toLowerCase()}@example.com`, name, active]))[0].id as string; await t.admin('insert into department_members values ($1,$2,$3)', [co.id, dept, id]); return id }
+  try {
+    const gone = await add('Lamp 00 gone', false), odd = await add('Lamp 01 <x>\nlinekey.20.type = 16'); for (let i = 2; i <= 11; i++) await add(`Lamp ${String(i).padStart(2, '0')}`)
+    const tok = (id: string, tenant = co.id) => blfToken(BLF, tenant, id)
+    // The default: active people of ann's departments but ann, by name, the first 10.
+    const want = (await t.admin('select distinct u.id, u.name from users u join department_members m on m.user_id = u.id join department_members mine on mine.department_id = m.department_id and mine.user_id = $1 where u.active and u.id <> $1 order by u.name, u.id limit 10', [a])).map(r => tok(r.id as string))
+    assert.equal(want.length, 10); assert.ok(want.includes(tok(odd)))
+    const dev = async (mac: string, model: string) => (await ann.post('/api/admin/devices', { mac, model, userId: a })).json().id as string
+    const y = await dev('805ec0aabc01', 'yealink'), p = await dev('64167faabc02', 'poly'), g = await dev('c074adabbc03', 'grandstream'), o = await dev('805ec0aabc04', 'other'), url = new URL((await ann.get('/api/admin/devices')).json().url).pathname
+    const yealink = () => get(url + '805ec0aabc01.cfg'), poly = () => get(url + '64167faabc02-switchyard.cfg'), gs = () => get(url + 'cfgc074adabbc03.xml')
+    const yTokens = (f: string) => [...f.matchAll(/^linekey\.(\d+)\.value = (b[0-9a-f]{20})$/gm)].map(m => [Number(m[1]), m[2]] as const)
+    let yf = await yealink(); assert.deepEqual(yTokens(yf), want.map((x, i) => [i + 2, x]), 'keys 2 to 11, in order'); assert.match(yf, /^linekey\.2\.type = 16$/m); assert.match(yf, /^linekey\.2\.extension = \*\*$/m); assert.match(yf, /^account\.1\.direct_pickup_code = \*\*$/m)
+    assert.ok(!/^linekey\.20/m.test(yf), 'a name cannot add settings'); assert.match(yf, /^linekey\.\d+\.label = Lamp 01 <x> linekey\.20\.type = 16$/m)
+    const pf = await poly(); assert.deepEqual([...pf.matchAll(/attendant\.resourceList\.(\d+)\.address="(b[0-9a-f]{20})@phone\.test"/g)].map(m => [Number(m[1]), m[2]]), want.map((x, i) => [i + 1, x])); assert.ok(pf.includes('call.directedCallPickupMethod="legacy"') && pf.includes('call.directedCallPickupString="**"') && pf.includes('attendant.uri=""'))
+    assert.ok(pf.includes('Lamp 01 &#60;x&#62; linekey.20.type = 16'), 'labels are escaped');
+    const gf = await gs(); assert.ok(gf.includes('<P1365>11</P1365>') && gf.includes('<P1366>0</P1366>') && gf.includes(`<P1468>${want[0]}</P1468>`) && gf.includes(`<P23819>${want[9]}</P23819>`) && gf.includes('<P1347>**</P1347>') && gf.includes('<P6752>1</P6752>')); assert.ok(gf.includes('&#60;x&#62;') && !gf.includes('\nlinekey'))
+    for (const f of [yf, pf, gf]) { assert.ok(!f.includes(tok(a)), 'never the phone’s own person'); assert.ok(!f.includes(tok(gone)), 'nobody who left'); assert.ok(!f.includes(tok(eve, other.id)) && !f.includes(tok(eve)), 'nobody of another company'); assert.equal((f.match(/\bb[0-9a-f]{20}\b/g) ?? []).length, 10, 'at most 10') }
+    // Admins only, and only their own company's phones.
+    assert.equal((await bobC.get(`/api/admin/devices/${y}/lamps`)).statusCode, 403); assert.equal((await bobC.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [] })).statusCode, 403)
+    assert.equal((await eveC.get(`/api/admin/devices/${y}/lamps`)).statusCode, 404); assert.equal((await eveC.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [] })).statusCode, 404)
+    const l = (await ann.get(`/api/admin/devices/${y}/lamps`)).json(); assert.equal(l.chosen, false); assert.deepEqual(l.lamps.map((x: any) => x.token), want); assert.equal(l.server, 'phone.test')
+    assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [eve] })).statusCode, 404, 'another company’s person'); assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [gone] })).statusCode, 404, 'someone who left')
+    assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [a] })).statusCode, 400, 'its own person'); assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [...Array(11)].map(() => randomUUID()) })).statusCode, 400, 'at most 10')
+    assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [b, b] })).statusCode, 400, 'each once'); assert.equal((await ann.get(`/api/admin/devices/${y}/lamps`)).json().chosen, false, 'a refused change changes nothing')
+    // Chosen: in that order; a free key goes back to a line key.
+    assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [odd, b] })).statusCode, 200); yf = await yealink(); assert.deepEqual(yTokens(yf), [[2, tok(odd)], [3, tok(b)]]); assert.match(yf, /^linekey\.4\.type = 15$/m); assert.match(yf, /^linekey\.11\.value = $/m)
+    assert.ok((await poly()).includes(`attendant.resourceList.1.address="${want[0]}@phone.test"`), 'each phone has its own list')
+    assert.deepEqual((await ann.get(`/api/admin/devices/${y}/lamps`)).json().userIds, [odd, b]); assert.ok((await ann.get('/api/admin')).json().audit.some((x: any) => x.action === 'device_lamps_changed'))
+    // Someone who leaves drops out at the next fetch; nothing to delete by hand.
+    await t.admin('update users set active = false where id = $1', [odd]); assert.deepEqual(yTokens(await yealink()), [[2, tok(b)]]); await t.admin('update users set active = true where id = $1', [odd])
+    // Chosen and empty: no lamps. Back to the departments.
+    await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [] }); yf = await yealink(); assert.equal(yTokens(yf).length, 0); assert.ok(!/type = 16/.test(yf))
+    await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: false, userIds: [b] }); assert.deepEqual(yTokens(await yealink()).map(x => x[1]), want); assert.deepEqual((await ann.get(`/api/admin/devices/${y}/lamps`)).json().userIds, [])
+    // A phone set up by hand gets no file; its admin sees the ids to type in.
+    assert.equal((await app.inject({ url: url + '805ec0aabc04.cfg' })).statusCode, 404); assert.deepEqual((await ann.get(`/api/admin/devices/${o}/lamps`)).json().lamps.map((x: any) => x.token), want)
+    // A phone without a person shows nobody by default.
+    await ann.patch(`/api/admin/devices/${g}`, { userId: null }); assert.equal(((await gs()).match(/\bb[0-9a-f]{20}\b/g) ?? []).length, 0); assert.ok((await gs()).includes('<P1365>0</P1365>'))
+    void p
+  } finally { await t.admin("delete from users where email like 'lampkey-%'"); await t.admin('delete from devices'); await role('ann', 'agent'); await role('eve', 'agent'); await app.close() }
+})
+test('lamps: a lamp key pressed while the colleague is free calls their extension, only within the company', async () => {
+  const [a, b] = co.users, eve = other.users[0], dev = (await t.admin("insert into devices (tenant_id, mac, model, user_id, secret) values ($1,'805ec0aabc21','yealink',$2,'x') returning id", [co.id, a]))[0].id as string, login = 'd' + dev.replace(/-/g, '')
+  esl.fire('CUSTOM', '', { 'Event-Subclass': 'sofia::register', 'profile-name': 'phones', 'from-user': login }); await until(() => calls.hasDesk(a))
+  const desk = (to: string) => { const uuid = randomUUID(); esl.up.add(uuid); return { uuid, done: calls.incoming({ uuid, to, from: login, user: login, profile: 'phones' }) } }
+  try {
+    let d = desk(blfToken(BLF, co.id, b)); await d.done; assert.ok(heard(d.uuid).some(h => /no_one_with_this_extension/.test(h)), 'no extension: nothing useful')
+    await t.admin("update users set extension = '205' where id = $1", [b]); await t.admin("update users set extension = '205' where id = $1", [eve])
+    for (const k of [blfToken(BLF, other.id, eve), blfToken(BLF, co.id, eve), blfToken('another secret', co.id, b)]) { d = desk(k); await d.done; assert.ok(heard(d.uuid).some(h => /no_one_with_this_extension/.test(h)), k) }
+    d = desk(blfToken(BLF, co.id, b)); await d.done; await until(() => esl.leg('browser/' + sipUser(b))); assert.equal(cur(b)!.intercom, true); assert.ok(!esl.leg('browser/' + sipUser(eve)), 'never the other company'); esl.drop(d.uuid); await until(() => !calls.busy(b))
+  } finally { esl.fire('CUSTOM', '', { 'Event-Subclass': 'sofia::unregister', 'profile-name': 'phones', 'from-user': login }); await until(() => !calls.hasDesk(a)); await t.admin('update users set extension = null'); await t.admin('delete from devices'); await closeAll() }
+})
 test('desk phones ring instead of the browser, dial customers and extensions, and say what is refused', async () => {
   const [a, b] = co.users, dev = (await t.admin("insert into devices (tenant_id, mac, model, user_id, secret) values ($1,'805ec0aabb11','yealink',$2,'x') returning id", [co.id, a]))[0].id as string, login = 'd' + dev.replace(/-/g, ''), reg = (up: boolean) => esl.fire('CUSTOM', '', { 'Event-Subclass': up ? 'sofia::register' : 'sofia::unregister', 'profile-name': 'phones', 'from-user': login })
   reg(true); await until(() => calls.hasDesk(a)); online.delete(a); calls.setOnline(u => online.has(u) || calls.hasDesk(u)); const x = await ring(); await until(() => esl.leg('sofia/phones/' + login)); assert.ok(!esl.leg('browser/' + sipUser(a)), 'the desk phone, not the browser'); const leg = await esl.answer('sofia/phones/' + login); await x.done; assert.equal(cur()!.onDesk, true); esl.drop(x.uuid); await until(() => !esl.up.size)
