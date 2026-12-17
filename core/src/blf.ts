@@ -26,15 +26,22 @@ export class Lamps {
   private shown = new Map<string, { tenantId: string; lamp: Lamp | 'stale' }>()
   private tokens = new Map<string, { tenantId: string; userId: string }>()
   private queued = false
+  /** When everyone's ids were last read from the database: a probe for an unknown id reads them again, at most every RELOAD ms. */
+  private loadedAt = -Infinity
+  private reload: number
+  private timer: NodeJS.Timeout
+  private unhook: (() => void)[] = []
   private esl: Esl; private db: Db; private secret: string; private domain: string; private states: () => LampStates
-  constructor(calls: EventEmitter, esl: Esl, db: Db, cfg: { secret: string; domain: string }, states: () => LampStates) {
-    this.esl = esl; this.db = db; this.secret = cfg.secret; this.domain = cfg.domain; this.states = states
-    for (const name of ['call', 'room', 'presence', 'monitor', 'parked', 'queue', 'lamps']) calls.on(name, () => this.soon())
-    esl.on('up', () => void this.all().catch(e => console.error('lamps:', e.message)))
+  constructor(calls: EventEmitter, esl: Esl, db: Db, cfg: { secret: string; domain: string; reload?: number }, states: () => LampStates) {
+    this.esl = esl; this.db = db; this.secret = cfg.secret; this.domain = cfg.domain; this.states = states; this.reload = cfg.reload ?? 10_000
+    const on = (from: EventEmitter, name: string, fn: (...a: any[]) => void) => { from.on(name, fn); this.unhook.push(() => from.off(name, fn)) }
+    for (const name of ['call', 'room', 'presence', 'monitor', 'parked', 'queue', 'lamps']) on(calls, name, () => this.soon())
+    on(esl, 'up', () => void this.all().catch(e => console.error('lamps:', e.message)))
     // A phone that starts watching gets the state at once, not only at the next change.
-    esl.on('event', (e: Headers) => { if (e['Event-Name'] === 'PRESENCE_PROBE') this.probe(e['to'] ?? '') })
-    setInterval(() => this.soon(), 30_000).unref() // a missed change still ends up right
+    on(esl, 'event', (e: Headers) => { if (e['Event-Name'] === 'PRESENCE_PROBE') void this.probe(e['to'] ?? '').catch(err => console.error('lamps:', err.message)) })
+    this.timer = setInterval(() => this.soon(), 30_000); this.timer.unref() // a missed change still ends up right
   }
+  stop() { clearInterval(this.timer); for (const f of this.unhook.splice(0)) f() }
   token(tenantId: string, userId: string) { const t = blfToken(this.secret, tenantId, userId); this.tokens.set(t, { tenantId, userId }); return t }
   /** Many changes in one go are sent once, after the call state has settled. */
   soon() { if (this.queued) return; this.queued = true; setImmediate(() => { this.queued = false; this.update() }) }
@@ -46,15 +53,23 @@ export class Lamps {
   }
   /** Everyone of every company, so lamps left lit by a previous run of the core go off. */
   async all() {
-    const people: { tenantId: string; userId: string }[] = []
-    for (const t of await this.db.system('select * from tenant_ids() id')) for (const u of await this.db.tenant(t.id, q => q('select id from users where active'))) people.push({ tenantId: t.id, userId: u.id })
+    const people = await this.people()
     if (!this.esl.ready) return
     const now = this.states(); this.shown.clear()
     for (const p of people) if (!now.has(p.userId)) this.send(p.userId, p.tenantId, 'idle')
     for (const [u, s] of now) this.send(u, s.tenantId, s.lamp)
   }
-  private probe(to: string) {
-    const who = this.tokens.get(to.split('@')[0]); if (!who || !this.esl.ready) return // another company's id or a made-up one: FreeSWITCH alone answers, with nothing
+  /** Every active person of every company; their ids become known to probes. */
+  private async people() {
+    this.loadedAt = Date.now(); const people: { tenantId: string; userId: string }[] = []
+    for (const t of await this.db.system('select * from tenant_ids() id')) for (const u of await this.db.tenant(t.id, q => q('select id from users where active'))) { people.push({ tenantId: t.id, userId: u.id }); this.token(t.id, u.id) }
+    return people
+  }
+  private async probe(to: string) {
+    const id = to.split('@')[0]; if (!isBlfToken(id)) return
+    // Someone who joined since the last connect is not known yet: read everyone again, but not for every made-up id a phone tries.
+    if (!this.tokens.has(id) && Date.now() - this.loadedAt >= this.reload) await this.people()
+    const who = this.tokens.get(id); if (!who || !this.esl.ready) return // another company's id or a made-up one: FreeSWITCH alone answers, with nothing
     const lamp = this.states().get(who.userId)?.lamp ?? 'idle'; this.send(who.userId, who.tenantId, lamp)
   }
   private send(userId: string, tenantId: string, lamp: Lamp) {

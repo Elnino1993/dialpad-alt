@@ -61,7 +61,7 @@ after(() => t.close())
 beforeEach(async () => {
   await t.admin('update calls set ended_at = now() where ended_at is null'); await t.admin("update calls set started_at = started_at - interval '2 days'"); await t.admin('delete from dnc_entries')
   await t.admin('update tenants set max_calls = least(5, calls_ceiling), max_spend_per_day = least(10, spend_ceiling), max_calls_per_minute = 10')
-  esl = new FakeEsl(); calls = new Calls(t.db, esl, { sipDomain: 'phone.test', soundsDir: '/s', recordingsDir: '/r', maxCallSeconds: 7200, speak: fakeSpeak, menuWait: 40, queueTick: 5, blfSecret: BLF }); seen = []; online = new Set(co.users)
+  calls?.stop(); esl = new FakeEsl(); calls = new Calls(t.db, esl, { sipDomain: 'phone.test', soundsDir: '/s', recordingsDir: '/r', maxCallSeconds: 7200, speak: fakeSpeak, menuWait: 40, queueTick: 5, blfSecret: BLF }); seen = []; online = new Set(co.users)
   calls.setOnline(u => online.has(u)); calls.on('call', (u, c) => seen.push([u, c]))
 })
 
@@ -1328,12 +1328,15 @@ test('lamps: blink while a call rings in the browser, light for who answers, go 
   esl.drop(x.uuid); await lampsSay(b, 'terminated'); void bob; await closeAll()
   // Calling out lights the lamp from the first moment, on any device.
   const c = await calls.dial(me(), CUSTOMER, why); await lampsSay(a, 'confirmed'); await esl.answer('browser'); const cust = await esl.answer('gateway'); await until(() => cur()?.state === 'active'); assert.equal(lampOf(a), 'confirmed'); esl.drop(cust); await until(async () => (await row(c.id)).ended_at); await lampsSay(a, 'terminated'); await closeAll()
-  noCustomerInLamps(CUSTOMER)
+  noCustomerInLamps(CUSTOMER); const made = esl.sent.filter(x => x.startsWith('originate')); assert.ok(made.some(x => x.includes('gateway')) && made.some(x => x.includes('browser')))
+  for (const x of made) assert.match(x, /[{,]presence_privacy=true[,}]/, 'presence of every leg hides the caller')
 })
-test('lamps: a mobile that rings blinks, answering on it lights the lamp', async () => {
+test('lamps: a call that rings only the mobile leaves the lamp off, answering on the mobile lights it', async () => {
   await t.admin("insert into numbers (e164, tenant_id, carrier, user_id) values ($1,$2,'bulkvs',$3) on conflict do nothing", [MINE, co.id, co.users[0]]); await person(`mobile = '${MOBILE}', mobile_mode = 'missed'`); online.delete(co.users[0])
-  const to = `gateway/bulkvs/${MOBILE.slice(1)}`, x = ringMine(), m = await esl.answer(to); await lampsSay(co.users[0], 'early'); dtmf(m, '1'); await x.done; await lampsSay(co.users[0], 'confirmed')
+  const to = `gateway/bulkvs/${MOBILE.slice(1)}`, x = ringMine(), m = await esl.answer(to); await until(() => heard(m).includes('mobile')); await wait(30); assert.notEqual(lampOf(co.users[0]), 'early', 'nobody could take it from a lamp key')
+  dtmf(m, '1'); await x.done; await lampsSay(co.users[0], 'confirmed')
   esl.drop(m); await lampsSay(co.users[0], 'terminated'); await closeAll(); noCustomerInLamps(MOBILE, '+13055550187')
+  for (const c of esl.sent.filter(c => c.startsWith('originate'))) assert.match(c, /[{,]presence_privacy=true[,}]/)
   await person("mobile = null, mobile_mode = 'off'"); await t.admin('delete from numbers where e164 = $1', [MINE]); online.add(co.users[0])
 })
 test('lamps: every lamp is sent again when FreeSWITCH connects, and a phone that starts watching gets the state at once', async () => {
@@ -1368,6 +1371,50 @@ test('lamps: star star and an extension on a desk phone picks up a call ringing 
   const y = await ring(); await until(() => esl.leg(sipUser(b))); d = desk(`**${blfToken(BLF, co.id, b)}`); await d.done; await y.done; await until(() => cur()?.state === 'active'); assert.ok(esl.sent.includes(`uuid_bridge ${y.uuid} ${d.uuid}`)); esl.drop(y.uuid); await closeAll()
   noCustomerInLamps(CUSTOMER)
   esl.fire('CUSTOM', '', { 'Event-Subclass': 'sofia::unregister', 'profile-name': 'phones', 'from-user': login }); await until(() => !calls.hasDesk(a)); await t.admin('update users set extension = null'); await t.admin('delete from devices'); online = new Set(co.users); calls.setOnline(u => online.has(u))
+})
+
+test('lamps: a phone may watch only its own login and lamp ids of its own company; browsers only themselves', async () => {
+  const [a, b] = co.users, eve = other.users[0], l = new SipLogins('phone.test'), v = new Vault('k'), mk = async (tenant: string, mac: string, user: string | null) => { const id = (await t.admin("insert into devices (tenant_id, mac, model, user_id, secret) values ($1,$2,'yealink',$3,$4) returning id", [tenant, mac, user, v.seal(Buffer.from('pw'))]))[0].id as string; return 'd' + id.replace(/-/g, '') }
+  const mine = await mk(co.id, '805ec0aabb21', a), theirs = await mk(other.id, '805ec0aabb22', eve)
+  const app = buildDirectory(l, 'sec', undefined, undefined, undefined, (user, asked, watching) => deskDirectory(t.db, v, 'phone.test', user, asked, watching && { secret: BLF, ids: watching }))
+  const ask = (user: string, extra: Record<string, string> = {}) => app.inject({ method: 'POST', url: '/directory', payload: new URLSearchParams({ user, domain: 'phone.test', ...extra }).toString(), headers: { 'content-type': 'application/x-www-form-urlencoded', authorization: 'Basic ' + Buffer.from('freeswitch:sec').toString('base64') } })
+  const sub = (user: string, to: string, request = to) => ask(user, { sip_auth_method: 'SUBSCRIBE', sip_to_user: to, sip_request_user: request }), ok = async (r: Promise<{ body: string }>, why: string) => assert.match((await r).body, /a1-hash/, why), no = async (r: Promise<{ body: string }>, why: string) => assert.match((await r).body, /not found/, why)
+  await ok(ask(mine), 'signing in'); await ok(ask(mine, { sip_auth_method: 'INVITE', sip_to_user: '3055550123' }), 'calls are not limited here'); await ok(sub(mine, blfToken(BLF, co.id, b)), 'a colleague’s lamp'); await ok(sub(mine, blfToken(BLF, co.id, a)), 'its own person’s lamp'); await ok(sub(mine, mine), 'its own login')
+  await no(sub(mine, blfToken(BLF, other.id, eve)), 'another company’s lamp'); await no(sub(mine, 'b' + '0'.repeat(20)), 'a made-up id'); await no(sub(mine, blfToken('guess', co.id, b)), 'an id from another secret'); await no(sub(mine, sipUser(b)), 'a browser login'); await no(sub(mine, theirs), 'another phone'); await no(sub(mine, blfToken(BLF, co.id, b), sipUser(b)), 'the request URI counts too'); await no(sub(mine, ''), 'nothing named')
+  await ok(sub(theirs, blfToken(BLF, other.id, eve)), 'company B watches its own'); await no(sub(theirs, blfToken(BLF, co.id, b)), 'never company A')
+  const u = sipUser(a); l.issue(u); await ok(ask(u, { sip_auth_method: 'REGISTER', sip_to_user: u }), 'a browser signs in'); await ok(sub(u, u), 'and may watch itself'); await no(sub(u, sipUser(b)), 'never another browser'); await no(sub(u, blfToken(BLF, co.id, b)), 'browsers have no lamp keys'); await no(ask(u, { sip_auth_method: 'subscribe', sip_to_user: mine }), 'whatever the case of the method')
+  await app.close(); await t.admin('delete from devices')
+})
+test('lamps: a phone watching someone who joined since the last connect gets their state; ids are read again at most so often; stop ends it all', async () => {
+  const e = new FakeEsl(), c = new Calls(t.db, e, { sipDomain: 'phone.test', soundsDir: '/s', recordingsDir: '/r', maxCallSeconds: 7200, speak: fakeSpeak, blfSecret: BLF, lampReload: 300 })
+  const add = async (n: string) => (await t.admin("insert into users (tenant_id, email, name, password_hash) values ($1,$2,$3,'x') returning id", [co.id, n + '@example.com', n]))[0].id as string
+  const probe = (u: string) => e.fire('PRESENCE_PROBE', '', { to: `${blfToken(BLF, co.id, u)}@phone.test` }), told = (u: string) => e.events.filter(x => x.headers.from === `${blfToken(BLF, co.id, u)}@phone.test`).length
+  try {
+    const cy = await add('lamp-cy'); probe(cy); await until(() => told(cy) === 1, 'read from the database and answered'); assert.equal(e.events.at(-1)!.headers['answer-state'], 'terminated')
+    const dy = await add('lamp-dy'); probe(dy); await wait(50); assert.equal(told(dy), 0, 'not read again right away'); for (let i = 0; i < 5; i++) e.fire('PRESENCE_PROBE', '', { to: `b${String(i).repeat(20)}@phone.test` }); await wait(50); assert.equal(e.events.length, 1, 'made-up ids get nothing')
+    await wait(300); probe(dy); await until(() => told(dy) === 1, 'read again after a while')
+    c.stop(); const n = e.events.length; e.emit('up'); probe(cy); c.emit('lamps'); await wait(50); assert.equal(e.events.length, n, 'stopped')
+  } finally { c.stop(); await t.admin("delete from users where email in ('lamp-cy@example.com','lamp-dy@example.com')") }
+})
+test('lamps: picking up from a desk phone works for a call to a person’s own number; a call ringing only the mobile and a colleague’s call are not taken', async () => {
+  const [a, b] = co.users, dev = (await t.admin("insert into devices (tenant_id, mac, model, user_id, secret) values ($1,'805ec0aabb23','yealink',$2,'x') returning id", [co.id, b]))[0].id as string, login = 'd' + dev.replace(/-/g, '')
+  esl.fire('CUSTOM', '', { 'Event-Subclass': 'sofia::register', 'profile-name': 'phones', 'from-user': login }); await until(() => calls.hasDesk(b))
+  await t.admin("insert into numbers (e164, tenant_id, carrier, user_id) values ($1,$2,'bulkvs',$3) on conflict do nothing", [MINE, co.id, a]); await t.admin("update users set extension = '204' where id = $1", [a]); online = new Set([a]); calls.setOnline(u => online.has(u))
+  const desk = (to: string) => { const uuid = randomUUID(); esl.up.add(uuid); return { uuid, done: calls.incoming({ uuid, to, from: login, user: login, profile: 'phones' }) } }
+  // Ann's own number rings her browser; bob takes it on his desk phone.
+  let x = ringMine(); await until(() => esl.leg(sipUser(a))); let d = desk('**204'); await d.done; await x.done; await until(() => cur(b)?.state === 'active'); assert.ok(esl.sent.includes(`uuid_bridge ${x.uuid} ${d.uuid}`)); assert.ok(!esl.leg(sipUser(a)), 'ann stops ringing'); assert.equal(cur(b)!.onDesk, true)
+  esl.drop(x.uuid); await until(async () => (await lastIn()).ended_at); assert.equal((await lastIn()).user_id, b); await closeAll()
+  // Ringing only on her mobile: nothing to take from a desk phone, and the mobile keeps ringing.
+  await person(`mobile = '${MOBILE}', mobile_mode = 'missed'`); online.delete(a); const to = `gateway/bulkvs/${MOBILE.slice(1)}`; x = ringMine(); await until(() => esl.leg(to))
+  d = desk('**204'); await d.done; assert.ok(heard(d.uuid).some(h => /no_call_to_pick_up/.test(h))); assert.ok(esl.leg(to), 'the mobile still rings'); esl.drop(x.uuid); await x.done; await closeAll(); await person("mobile = null, mobile_mode = 'off'")
+  // Ann calls a colleague: not a customer call, so bob cannot take it.
+  const cy = (await t.admin("insert into users (tenant_id, email, name, password_hash, extension) values ($1,'lamp-ey@example.com','Ey','x','207') returning id", [co.id]))[0].id as string
+  try {
+    online = new Set([a, cy]); await calls.callColleague({ id: a, tenantId: co.id }, cy); await esl.answer('browser/' + sipUser(a)); await until(() => esl.leg(sipUser(cy))); await lampsSay(cy, 'early')
+    d = desk('**207'); await d.done; assert.ok(heard(d.uuid).some(h => /no_call_to_pick_up/.test(h))); assert.ok(esl.leg(sipUser(cy)), 'cy still rings')
+    await closeAll(); for (const u of [...esl.pending.keys()]) esl.pending.get(u)!.ok('-ERR NO_ANSWER'); await until(() => !calls.busy(a))
+  } finally { await t.admin("delete from users where email = 'lamp-ey@example.com'") }
+  esl.fire('CUSTOM', '', { 'Event-Subclass': 'sofia::unregister', 'profile-name': 'phones', 'from-user': login }); await until(() => !calls.hasDesk(b)); await t.admin('update users set extension = null'); await t.admin('delete from devices'); await t.admin('delete from numbers where e164 = $1', [MINE]); online = new Set(co.users); calls.setOnline(u => online.has(u))
 })
 
 test('wrong desk phone passwords: thirty from one address in ten minutes, and it is blocked once; offices with a working phone and local networks never', () => {

@@ -4,6 +4,7 @@ import { sha256, token } from './auth.ts'
 import type { Person } from './crm.ts'
 import type { Db } from './db.ts'
 import type { Vault } from './totp.ts'
+import { blfToken, isBlfToken } from './blf.ts'
 
 /** The SIP login of a desk phone: "d" and its id without dashes. Browsers use "u" and the person's id. */
 export const deskUser = (deviceId: string) => 'd' + deviceId.replace(/-/g, '')
@@ -63,9 +64,16 @@ export function watchPhoneLogins(esl: { on(e: 'event', f: (x: Record<string, str
   })
 }
 /** FreeSWITCH asks for a desk phone's login: the right answer only for a phone of an active company. */
-export async function deskDirectory(db: Db, vault: Vault, domain: string, user: string, asked: string) {
+/** watching: for a SUBSCRIBE, the ids it asks for. Only the phone's own login or lamp ids of people of its own company pass (secret: DIRECTORY_SECRET). */
+export async function deskDirectory(db: Db, vault: Vault, domain: string, user: string, asked: string, watch?: { secret: string; ids: string[] }) {
   const id = deviceOf(user), d = id && asked === domain ? (await db.system('select * from device_login($1)', [id]))[0] : undefined
   if (!d) return null
+  if (watch) {
+    const others = watch.ids.filter(x => x !== user)
+    if (others.some(x => !isBlfToken(x)) || watch.ids.length === 0) return null
+    const mine = others.length ? new Set((await db.tenant(d.tenant_id, q => q('select id from users where active'))).map(r => blfToken(watch.secret, d.tenant_id, r.id))) : new Set<string>()
+    if (others.some(x => !mine.has(x))) return null
+  }
   return `<document type="freeswitch/xml"><section name="directory"><domain name="${domain}"><user id="${user}"><params><param name="a1-hash" value="${a1(user, domain, vault.open(d.secret).toString())}"/></params><variables><variable name="user_context" value="phones"/></variables></user></domain></section></document>`
 }
 export function deviceRoutes(app: FastifyInstance, db: Db, cfg: { vault: Vault; domain: string; origin: string; registered(deviceId: string): boolean; dropped(deviceId: string): void }) {

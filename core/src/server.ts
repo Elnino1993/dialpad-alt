@@ -284,10 +284,17 @@ export function build(db: Db, calls: Calls, logins: SipLogins, cfg: WebConfig) {
 }
 
 /** Answers FreeSWITCH and the watcher only. Listens on loopback and is never routed by the public web server. */
-export function buildDirectory(logins: SipLogins, secret: string, status?: () => Promise<Status>, transcribed?: (tenantId: string, callId: string) => void, contact?: (tenantId: string, contactId: string) => void, /** Logins of desk phones. */ desk?: (user: string, domain: string) => Promise<string | null>) {
+export function buildDirectory(logins: SipLogins, secret: string, status?: () => Promise<Status>, transcribed?: (tenantId: string, callId: string) => void, contact?: (tenantId: string, contactId: string) => void, /** Logins of desk phones. watching: the ids a SUBSCRIBE asks for. */ desk?: (user: string, domain: string, watching?: string[]) => Promise<string | null>) {
   const app = Fastify({ bodyLimit: 65_536 }), want = 'Basic ' + Buffer.from('freeswitch:' + secret).toString('base64')
   app.addContentTypeParser('application/x-www-form-urlencoded', { parseAs: 'string' }, (_req, b, done) => done(null, Object.fromEntries(new URLSearchParams(b as string))))
-  app.post<{ Body: Record<string, string> }>('/directory', async (req, reply) => { if (!same(req.headers.authorization ?? '', want)) return reply.code(401).send(); const u = req.body.user ?? ''; return reply.type('text/xml').send(u.startsWith('d') && desk ? await desk(u, req.body.domain ?? '') ?? NOT_FOUND : logins.directory(u, req.body.domain ?? '')) })
+  app.post<{ Body: Record<string, string> }>('/directory', async (req, reply) => {
+    if (!same(req.headers.authorization ?? '', want)) return reply.code(401).send(); const b = req.body, u = b.user ?? ''
+    // With presence on the phones profile, FreeSWITCH lets any signed-in phone watch any id. Who may watch what is decided here, when it asks us to check the SUBSCRIBE's password:
+    // a phone watches its own login or a lamp id of its company, a browser only itself. Anything else fails its sign-in.
+    const watching = (b.sip_auth_method ?? '').toUpperCase() === 'SUBSCRIBE' ? [b.sip_to_user ?? '', ...(b.sip_request_user !== undefined ? [b.sip_request_user] : [])] : undefined
+    if (u.startsWith('d') && desk) return reply.type('text/xml').send(await desk(u, b.domain ?? '', watching) ?? NOT_FOUND)
+    return reply.type('text/xml').send(watching?.some(x => x !== u) ? NOT_FOUND : logins.directory(u, b.domain ?? ''))
+  })
   app.post<{ Body: { tenantId: string; callId: string } }>('/transcribed', async (req, reply) => { if (!same(req.headers.authorization ?? '', want)) return reply.code(401).send(); transcribed?.(req.body.tenantId, req.body.callId); return { ok: true } })
   app.post<{ Body: { tenantId: string; contactId: string } }>('/contact', async (req, reply) => { if (!same(req.headers.authorization ?? '', want)) return reply.code(401).send(); contact?.(req.body.tenantId, req.body.contactId); return { ok: true } })
   app.get('/status', async () => status ? status() : {})
