@@ -1295,33 +1295,40 @@ test('lamp keys: each maker gets keys for active colleagues of the same company,
     const y = await dev('805ec0aabc01', 'yealink'), p = await dev('64167faabc02', 'poly'), g = await dev('c074adabbc03', 'grandstream'), o = await dev('805ec0aabc04', 'other'), url = new URL((await ann.get('/api/admin/devices')).json().url).pathname
     const yealink = () => get(url + '805ec0aabc01.cfg'), poly = () => get(url + '64167faabc02-switchyard.cfg'), gs = () => get(url + 'cfgc074adabbc03.xml')
     const yTokens = (f: string) => [...f.matchAll(/^linekey\.(\d+)\.value = (b[0-9a-f]{20})$/gm)].map(m => [Number(m[1]), m[2]] as const)
+    // A phone nobody turned lamps on for keeps the keys set on it.
+    for (const f of [await yealink(), await poly(), await gs()]) { assert.ok(!/linekey|attendant|P1365|P1347|directedCallPickup/.test(f), 'untouched'); assert.equal((f.match(/\bb[0-9a-f]{20}\b/g) ?? []).length, 0) }
+    for (const id of [y, p, g]) assert.equal((await ann.put(`/api/admin/devices/${id}/lamps`, { mode: 'departments', userIds: [] })).statusCode, 200)
     let yf = await yealink(); assert.deepEqual(yTokens(yf), want.map((x, i) => [i + 2, x]), 'keys 2 to 11, in order'); assert.match(yf, /^linekey\.2\.type = 16$/m); assert.match(yf, /^linekey\.2\.extension = \*\*$/m); assert.match(yf, /^account\.1\.direct_pickup_code = \*\*$/m)
     assert.ok(!/^linekey\.20/m.test(yf), 'a name cannot add settings'); assert.match(yf, /^linekey\.\d+\.label = Lamp 01 <x> linekey\.20\.type = 16$/m)
-    const pf = await poly(); assert.deepEqual([...pf.matchAll(/attendant\.resourceList\.(\d+)\.address="(b[0-9a-f]{20})@phone\.test"/g)].map(m => [Number(m[1]), m[2]]), want.map((x, i) => [i + 1, x])); assert.ok(pf.includes('call.directedCallPickupMethod="legacy"') && pf.includes('call.directedCallPickupString="**"') && pf.includes('attendant.uri=""'))
+    const pf = await poly(); assert.deepEqual([...pf.matchAll(/attendant\.resourceList\.(\d+)\.address="(b[0-9a-f]{20})@phone\.test"/g)].map(m => [Number(m[1]), m[2]]), want.map((x, i) => [i + 1, x])); assert.ok(pf.includes('call.directedCallPickupMethod="legacy"') && pf.includes('call.directedCallPickupString="**"') && pf.includes('feature.directedCallPickup.enabled="1"') && pf.includes('attendant.uri=""'))
     assert.ok(pf.includes('Lamp 01 &#60;x&#62; linekey.20.type = 16'), 'labels are escaped');
     const gf = await gs(); assert.ok(gf.includes('<P1365>11</P1365>') && gf.includes('<P1366>0</P1366>') && gf.includes(`<P1468>${want[0]}</P1468>`) && gf.includes(`<P23819>${want[9]}</P23819>`) && gf.includes('<P1347>**</P1347>') && gf.includes('<P6752>1</P6752>')); assert.ok(gf.includes('&#60;x&#62;') && !gf.includes('\nlinekey'))
     for (const f of [yf, pf, gf]) { assert.ok(!f.includes(tok(a)), 'never the phone’s own person'); assert.ok(!f.includes(tok(gone)), 'nobody who left'); assert.ok(!f.includes(tok(eve, other.id)) && !f.includes(tok(eve)), 'nobody of another company'); assert.equal((f.match(/\bb[0-9a-f]{20}\b/g) ?? []).length, 10, 'at most 10') }
     // Admins only, and only their own company's phones.
-    assert.equal((await bobC.get(`/api/admin/devices/${y}/lamps`)).statusCode, 403); assert.equal((await bobC.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [] })).statusCode, 403)
-    assert.equal((await eveC.get(`/api/admin/devices/${y}/lamps`)).statusCode, 404); assert.equal((await eveC.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [] })).statusCode, 404)
-    const l = (await ann.get(`/api/admin/devices/${y}/lamps`)).json(); assert.equal(l.chosen, false); assert.deepEqual(l.lamps.map((x: any) => x.token), want); assert.equal(l.server, 'phone.test')
-    assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [eve] })).statusCode, 404, 'another company’s person'); assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [gone] })).statusCode, 404, 'someone who left')
-    assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [a] })).statusCode, 400, 'its own person'); assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [...Array(11)].map(() => randomUUID()) })).statusCode, 400, 'at most 10')
-    assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [b, b] })).statusCode, 400, 'each once'); assert.equal((await ann.get(`/api/admin/devices/${y}/lamps`)).json().chosen, false, 'a refused change changes nothing')
+    assert.equal((await bobC.get(`/api/admin/devices/${y}/lamps`)).statusCode, 403); assert.equal((await bobC.put(`/api/admin/devices/${y}/lamps`, { mode: 'chosen', userIds: [] })).statusCode, 403)
+    assert.equal((await eveC.get(`/api/admin/devices/${y}/lamps`)).statusCode, 404); assert.equal((await eveC.put(`/api/admin/devices/${y}/lamps`, { mode: 'chosen', userIds: [] })).statusCode, 404)
+    const l = (await ann.get(`/api/admin/devices/${y}/lamps`)).json(); assert.equal(l.mode, 'departments'); assert.deepEqual(l.lamps.map((x: any) => x.token), want); assert.equal(l.server, 'phone.test')
+    assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { mode: 'chosen', userIds: [eve] })).statusCode, 404, 'another company’s person'); assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { mode: 'chosen', userIds: [gone] })).statusCode, 404, 'someone who left')
+    assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { mode: 'chosen', userIds: [a] })).statusCode, 400, 'its own person'); assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { mode: 'chosen', userIds: [...Array(11)].map(() => randomUUID()) })).statusCode, 400, 'at most 10')
+    assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { mode: 'chosen', userIds: [b, b] })).statusCode, 400, 'each once'); assert.equal((await ann.get(`/api/admin/devices/${y}/lamps`)).json().mode, 'departments', 'a refused change changes nothing')
     // Chosen: in that order; a free key goes back to a line key.
-    assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [odd, b] })).statusCode, 200); yf = await yealink(); assert.deepEqual(yTokens(yf), [[2, tok(odd)], [3, tok(b)]]); assert.match(yf, /^linekey\.4\.type = 15$/m); assert.match(yf, /^linekey\.11\.value = $/m)
+    assert.equal((await ann.put(`/api/admin/devices/${y}/lamps`, { mode: 'chosen', userIds: [odd, b] })).statusCode, 200); yf = await yealink(); assert.deepEqual(yTokens(yf), [[2, tok(odd)], [3, tok(b)]]); assert.match(yf, /^linekey\.4\.type = 15$/m); assert.match(yf, /^linekey\.11\.value = $/m)
     assert.ok((await poly()).includes(`attendant.resourceList.1.address="${want[0]}@phone.test"`), 'each phone has its own list')
     assert.deepEqual((await ann.get(`/api/admin/devices/${y}/lamps`)).json().userIds, [odd, b]); assert.ok((await ann.get('/api/admin')).json().audit.some((x: any) => x.action === 'device_lamps_changed'))
     // Someone who leaves drops out at the next fetch; nothing to delete by hand.
     await t.admin('update users set active = false where id = $1', [odd]); assert.deepEqual(yTokens(await yealink()), [[2, tok(b)]]); await t.admin('update users set active = true where id = $1', [odd])
     // Chosen and empty: no lamps. Back to the departments.
-    await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: true, userIds: [] }); yf = await yealink(); assert.equal(yTokens(yf).length, 0); assert.ok(!/type = 16/.test(yf))
-    await ann.put(`/api/admin/devices/${y}/lamps`, { chosen: false, userIds: [b] }); assert.deepEqual(yTokens(await yealink()).map(x => x[1]), want); assert.deepEqual((await ann.get(`/api/admin/devices/${y}/lamps`)).json().userIds, [])
+    await ann.put(`/api/admin/devices/${y}/lamps`, { mode: 'chosen', userIds: [] }); yf = await yealink(); assert.equal(yTokens(yf).length, 0); assert.ok(!/type = 16/.test(yf))
+    // Off: the next file frees keys 2–11 once, then the phone's keys are its own again.
+    await ann.put(`/api/admin/devices/${y}/lamps`, { mode: 'chosen', userIds: [b] }); await ann.put(`/api/admin/devices/${y}/lamps`, { mode: 'off', userIds: [] }); assert.equal((await ann.get(`/api/admin/devices/${y}/lamps`)).json().mode, 'off')
+    yf = await yealink(); assert.match(yf, /^linekey\.2\.type = 15$/m); assert.match(yf, /^linekey\.11\.value = $/m); assert.equal(yTokens(yf).length, 0); assert.ok(!/linekey/.test(await yealink()), 'then left alone')
+    await ann.put(`/api/admin/devices/${y}/lamps`, { mode: 'off', userIds: [] }); assert.ok(!/linekey/.test(await yealink()), 'off twice frees nothing more')
+    await ann.put(`/api/admin/devices/${p}/lamps`, { mode: 'off', userIds: [] }); await get(url + '64167faabc02.cfg'); const pOff = await poly(); assert.ok(pOff.includes('attendant.resourceList.1.address=""') && pOff.includes('feature.directedCallPickup.enabled="0"'), 'Poly’s master file does not use up the freeing'); assert.ok(!/attendant/.test(await poly()))
+    await ann.put(`/api/admin/devices/${y}/lamps`, { mode: 'departments', userIds: [b] }); assert.deepEqual(yTokens(await yealink()).map(x => x[1]), want); assert.deepEqual((await ann.get(`/api/admin/devices/${y}/lamps`)).json().userIds, [])
     // A phone set up by hand gets no file; its admin sees the ids to type in.
     assert.equal((await app.inject({ url: url + '805ec0aabc04.cfg' })).statusCode, 404); assert.deepEqual((await ann.get(`/api/admin/devices/${o}/lamps`)).json().lamps.map((x: any) => x.token), want)
     // A phone without a person shows nobody by default.
     await ann.patch(`/api/admin/devices/${g}`, { userId: null }); assert.equal(((await gs()).match(/\bb[0-9a-f]{20}\b/g) ?? []).length, 0); assert.ok((await gs()).includes('<P1365>0</P1365>'))
-    void p
   } finally { await t.admin("delete from users where email like 'lampkey-%'"); await t.admin('delete from devices'); await role('ann', 'agent'); await role('eve', 'agent'); await app.close() }
 })
 test('lamps: a lamp key pressed while the colleague is free calls their extension, only within the company', async () => {
@@ -1333,7 +1340,11 @@ test('lamps: a lamp key pressed while the colleague is free calls their extensio
     await t.admin("update users set extension = '205' where id = $1", [b]); await t.admin("update users set extension = '205' where id = $1", [eve])
     for (const k of [blfToken(BLF, other.id, eve), blfToken(BLF, co.id, eve), blfToken('another secret', co.id, b)]) { d = desk(k); await d.done; assert.ok(heard(d.uuid).some(h => /no_one_with_this_extension/.test(h)), k) }
     d = desk(blfToken(BLF, co.id, b)); await d.done; await until(() => esl.leg('browser/' + sipUser(b))); assert.equal(cur(b)!.intercom, true); assert.ok(!esl.leg('browser/' + sipUser(eve)), 'never the other company'); esl.drop(d.uuid); await until(() => !calls.busy(b))
-  } finally { esl.fire('CUSTOM', '', { 'Event-Subclass': 'sofia::unregister', 'profile-name': 'phones', 'from-user': login }); await until(() => !calls.hasDesk(a)); await t.admin('update users set extension = null'); await t.admin('delete from devices'); await closeAll() }
+    // Someone who leaves: their id, though known to the lamps, no longer calls, picks up or is answered for.
+    calls.lamps!.token(co.id, b); await t.admin('update users set active = false where id = $1', [b])
+    for (const k of [blfToken(BLF, co.id, b), `**${blfToken(BLF, co.id, b)}`]) { d = desk(k); await d.done; assert.ok(heard(d.uuid).some(h => /no_one_with_this_extension/.test(h)), k) }
+    const sent = esl.events.length; esl.fire('PRESENCE_PROBE', '', { to: `${blfToken(BLF, co.id, b)}@phone.test` }); await wait(50); assert.equal(esl.events.length, sent, 'no state for someone who left')
+  } finally { esl.fire('CUSTOM', '', { 'Event-Subclass': 'sofia::unregister', 'profile-name': 'phones', 'from-user': login }); await until(() => !calls.hasDesk(a)); await t.admin('update users set extension = null, active = true where tenant_id = $1 and id = $2', [co.id, b]); await t.admin('update users set extension = null'); await t.admin('delete from devices'); await closeAll() }
 })
 test('desk phones ring instead of the browser, dial customers and extensions, and say what is refused', async () => {
   const [a, b] = co.users, dev = (await t.admin("insert into devices (tenant_id, mac, model, user_id, secret) values ($1,'805ec0aabb11','yealink',$2,'x') returning id", [co.id, a]))[0].id as string, login = 'd' + dev.replace(/-/g, ''), reg = (up: boolean) => esl.fire('CUSTOM', '', { 'Event-Subclass': up ? 'sofia::register' : 'sofia::unregister', 'profile-name': 'phones', 'from-user': login })

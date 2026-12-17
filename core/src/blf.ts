@@ -70,6 +70,8 @@ export class Lamps {
     // Someone who joined since the last connect is not known yet: read everyone again, but not for every made-up id a phone tries.
     if (!this.tokens.has(id) && Date.now() - this.loadedAt >= this.reload) await this.people()
     const who = this.tokens.get(id); if (!who || !this.esl.ready) return // another company's id or a made-up one: FreeSWITCH alone answers, with nothing
+    // Someone who has left since their id was learned: forgotten, and nothing more is said about them.
+    if (!(await this.db.tenant(who.tenantId, q => q('select 1 from users where id = $1 and active', [who.userId]))).length) return void this.tokens.delete(id)
     const lamp = this.states().get(who.userId)?.lamp ?? 'idle'; this.send(who.userId, who.tenantId, lamp)
   }
   private send(userId: string, tenantId: string, lamp: Lamp) {

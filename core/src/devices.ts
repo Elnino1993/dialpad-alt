@@ -19,8 +19,10 @@ const line = (s: string) => s.replace(/[\r\n]/g, ' ').trim()
 const OFFSET: Record<string, string> = { 'America/New_York': '-5', 'America/Chicago': '-6', 'America/Denver': '-7', 'America/Phoenix': '-7', 'America/Los_Angeles': '-8', 'America/Anchorage': '-9', 'Pacific/Honolulu': '-10' }
 
 export interface Lamp { token: string; label: string }
-export interface Phone { id: string; model: Model; label: string; password: string; tz: string; /** false: voice is encrypted when the phone can do it, not required. */ srtp?: boolean; /** Colleagues on lamp keys, in order, at most 10. Undefined: the file leaves the keys alone. */ lamps?: Lamp[] }
-export const LAMPS = 10
+export interface Phone { id: string; model: Model; label: string; password: string; tz: string; /** false: voice is encrypted when the phone can do it, not required. */ srtp?: boolean; /** Colleagues on lamp keys, in order, at most 10; empty frees keys 2–11. Undefined: the file leaves the keys alone (lamps off). */ lamps?: Lamp[] }
+export const LAMPS = 10, LAMP_MODES = ['off', 'departments', 'chosen'] as const
+/** The file of each maker that carries the keys (Poly's master file does not). */
+export const lampFile = (model: string, file: string) => ({ yealink: /^[0-9a-f]{12}\.cfg$/, poly: /^[0-9a-f]{12}-switchyard\.cfg$/, grandstream: /^cfg[0-9a-f]{12}(\.xml)?$/ } as Record<string, RegExp>)[model]?.test(file.toLowerCase()) ?? false
 /** Star star: pressing a lamp key while the colleague's phone rings dials it before the lamp's id, and the core picks the call up. */
 const PICKUP = '**'
 /** Grandstream key n (1 is the phone's own line): mode, account, description, value. Firmware 1.0.9 and later numbers keys 1–6 and 7 on apart. */
@@ -40,6 +42,7 @@ export function settingsFile(p: Phone, domain: string, file: string): { body: st
       // Transfers and conferences run in the app, so the phone's own buttons would only confuse the call.
       'transfer.dsskey_deal_type = 0', 'features.conference.with_previous_call = 0', 'static.security.trust_certificates = 1', `local_time.time_zone = ${OFFSET[p.tz] ?? '-5'}`, 'local_time.summer_time = 2', 'local_time.ntp_server1 = pool.ntp.org',
       // Lamp keys from key 2 on (type 16 is BLF); a free key goes back to a line key (15). The phone dials the pickup code and the value to take a ringing call.
+      // The per-key pickup code is written under both names on purpose: the web page calls it Extension, templates of some firmware pickup_value; a phone ignores the one it does not know.
       ...(p.lamps ? [`features.pickup.direct_pickup_code = ${PICKUP}`, `account.1.direct_pickup_code = ${PICKUP}`, 'account.1.dialoginfo_callpickup = 0', ...slots(p).flatMap((l, i) => [`linekey.${i + 2}.type = ${l ? 16 : 15}`, `linekey.${i + 2}.line = 1`, `linekey.${i + 2}.value = ${l ? l.token : ''}`, `linekey.${i + 2}.label = ${l?.label ?? ''}`, `linekey.${i + 2}.extension = ${l ? PICKUP : ''}`, `linekey.${i + 2}.pickup_value = ${l ? PICKUP : ''}`])] : []), ''].join('\n') }
   }
   if (p.model === 'poly') {
@@ -56,7 +59,7 @@ export function settingsFile(p: Phone, domain: string, file: string): { body: st
   return { type: 'application/xml', body: `<?xml version="1.0" encoding="UTF-8"?>\n<gs_provision version="1">\n<config version="1">\n${values.map(([k, v]) => `<${k}>${xml(v)}</${k}>`).join('\n')}\n</config>\n</gs_provision>\n` }
 }
 /** Poly: each lamp watches token@domain (attendant.uri empty, so the list is used); a ringing one is picked up by dialling the star code and the id (legacy method). */
-const poly = (p: Phone, domain: string) => ` attendant.uri="" attendant.reg="1" call.directedCallPickupMethod="legacy" call.directedCallPickupString="${PICKUP}"` + slots(p).map((l, i) => ` attendant.resourceList.${i + 1}.address="${l ? xml(`${l.token}@${domain}`) : ''}" attendant.resourceList.${i + 1}.label="${l ? xml(l.label) : ''}" attendant.resourceList.${i + 1}.type="normal"`).join('')
+const poly = (p: Phone, domain: string) => ` attendant.uri="" attendant.reg="1" feature.directedCallPickup.enabled="${p.lamps!.length ? 1 : 0}" call.directedCallPickupMethod="legacy" call.directedCallPickupString="${PICKUP}"` + slots(p).map((l, i) => ` attendant.resourceList.${i + 1}.address="${l ? xml(`${l.token}@${domain}`) : ''}" attendant.resourceList.${i + 1}.label="${l ? xml(l.label) : ''}" attendant.resourceList.${i + 1}.type="normal"`).join('')
 /** What FreeSWITCH needs to check a desk phone's password without being told the password itself. */
 export const a1 = (user: string, domain: string, password: string) => createHash('md5').update(`${user}:${domain}:${password}`).digest('hex')
 
@@ -95,13 +98,14 @@ export function deviceRoutes(app: FastifyInstance, db: Db, cfg: { vault: Vault; 
   /** Phones of all makers ask for their file over HTTPS. Wrong keys and unknown phones get the same answer, so nothing can be learned by trying. */
   const asked = new Map<string, { n: number; until: number }>()
   /** The colleagues a phone shows now, with their lamp ids; tokens are null when lamps are off. */
-  const lampsOf = async (deviceId: string) => (await db.system('select * from device_lamps($1)', [deviceId])).map(r => ({ userId: r.user_id as string, name: r.name as string, extension: r.extension as string | null, token: cfg.token?.(r.tenant_id as string, r.user_id as string) ?? null }))
+  const lampsOf = async (deviceId: string, tenantId?: string) => (await db.system('select * from device_lamps($1,$2)', [deviceId, tenantId ?? null])).map(r => ({ userId: r.user_id as string, name: r.name as string, extension: r.extension as string | null, token: cfg.token?.(r.tenant_id as string, r.user_id as string) ?? null }))
   app.get<{ Params: { key: string; file: string } }>('/prov/:key/:file', { schema: { params: { type: 'object', properties: { key: { type: 'string', pattern: '^[\\w-]{20,100}$' }, file: { type: 'string', maxLength: 40, pattern: '^[\\w.-]+$' } } } } }, async (req, reply) => {
     const now = Date.now(), a = asked.get(req.ip); if (asked.size > 50_000) asked.clear(); const n = a && a.until > now ? a.n + 1 : 1; asked.set(req.ip, { n, until: a && a.until > now ? a.until : now + 3600_000 })
     if (n > 300) return reply.code(429).header('cache-control', 'no-store').send('')
     const m = /[0-9a-f]{12}/i.exec(req.params.file)?.[0]?.toLowerCase(), common = /^0{12}\.cfg$/.test(req.params.file)
     const rows = m && !common ? await db.system('select * from device_prov($1,$2)', [sha256(req.params.key), m]) : common ? [{ model: 'poly' }] : []
-    const d = rows[0], lamps = d && !common && d.model !== 'other' && cfg.token ? await lampsOf(d.id) : undefined
+    const d = rows[0], mode = d && !common && cfg.token && lampFile(d.model, req.params.file) ? (await db.system('select device_lamps_fetch($1) m', [d.id]))[0].m as string : 'off'
+    const lamps = mode === 'clear' ? [] : mode === 'off' ? undefined : await lampsOf(d.id)
     const file = d && (common ? settingsFile({ id: '00000000-0000-0000-0000-000000000000', model: 'poly', label: '', password: '', tz: '' }, cfg.domain, req.params.file) : settingsFile({ id: d.id, model: d.model, label: [d.person, d.extension && `ext. ${d.extension}`].filter(Boolean).join(', ') || d.name || 'Desk phone', password: cfg.vault.open(d.secret).toString(), tz: d.tz, srtp: d.srtp, lamps: lamps?.map(l => ({ token: l.token!, label: l.name })) }, cfg.domain, req.params.file))
     if (!file) return reply.code(404).header('cache-control', 'no-store').send('')
     return reply.header('cache-control', 'no-store').type(file.type).send(file.body)
@@ -130,21 +134,22 @@ export function deviceRoutes(app: FastifyInstance, db: Db, cfg: { vault: Vault; 
         await person(q, b.userId); const r = (await q('update devices set name = coalesce($2, name), user_id = case when $3 then $4::uuid else user_id end, model = coalesce($5, model) where id = $1 returning id', [req.params.id, b.name?.trim() ?? null, b.userId !== undefined, b.userId ?? null, b.model ?? null]))[0]; if (!r) throw no('Phone not found.', 404); await audit(q, u, 'device_changed', { id: req.params.id })
       }); if (b.userId !== undefined) cfg.dropped(req.params.id); return { ok: true }
     })
-    /** Lamp keys: who the phone shows. chosen false: colleagues from its person's departments. The phone gets the change the next time it fetches its settings. */
+    /** Lamp keys: off (keys 2–11 are left as set on the phone), from the departments of the phone's person, or chosen. The phone gets the change the next time it fetches its settings. */
     part.get<{ Params: { id: string } }>('/api/admin/devices/:id/lamps', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } } } }, async req => {
-      const u = me(req), d = (await db.tenant(u.tenantId, q => q('select model, lamps_chosen from devices where id = $1', [req.params.id])))[0]; if (!d) throw no('Phone not found.', 404)
+      const u = me(req), d = (await db.tenant(u.tenantId, q => q('select model, lamps from devices where id = $1', [req.params.id])))[0]; if (!d) throw no('Phone not found.', 404)
       const chosen = await db.tenant(u.tenantId, q => q('select l.user_id "userId" from device_lamps l join users u on u.id = l.user_id and u.active where l.device_id = $1 order by l.position', [req.params.id]))
-      return { chosen: d.lamps_chosen, userIds: chosen.map(r => r.userId), server: cfg.domain, lamps: await lampsOf(req.params.id) }
+      return { mode: d.lamps === 'clear' ? 'off' : d.lamps, userIds: chosen.map(r => r.userId), server: cfg.domain, lamps: await lampsOf(req.params.id, u.tenantId) }
     })
-    part.put<{ Params: { id: string }; Body: { chosen: boolean; userIds: string[] } }>('/api/admin/devices/:id/lamps', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } }, body: { type: 'object', additionalProperties: false, required: ['chosen', 'userIds'], properties: { chosen: { type: 'boolean' }, userIds: { type: 'array', maxItems: LAMPS, uniqueItems: true, items: { type: 'string', format: 'uuid' } } } } } }, async req => {
-      const u = me(req), b = req.body, ids = b.chosen ? b.userIds : []
+    part.put<{ Params: { id: string }; Body: { mode: typeof LAMP_MODES[number]; userIds: string[] } }>('/api/admin/devices/:id/lamps', { schema: { params: { type: 'object', properties: { id: { type: 'string', format: 'uuid' } } }, body: { type: 'object', additionalProperties: false, required: ['mode', 'userIds'], properties: { mode: { enum: LAMP_MODES }, userIds: { type: 'array', maxItems: LAMPS, uniqueItems: true, items: { type: 'string', format: 'uuid' } } } } } }, async req => {
+      const u = me(req), b = req.body, ids = b.mode === 'chosen' ? b.userIds : []
       await db.tenant(u.tenantId, async q => {
-        const d = (await q('update devices set lamps_chosen = $2 where id = $1 returning user_id', [req.params.id, b.chosen]))[0]; if (!d) throw no('Phone not found.', 404)
+        // Turned off: the next file frees the keys we wrote, once; a phone that never had lamps stays untouched.
+        const d = (await q("update devices set lamps = case when $2 <> 'off' then $2 when lamps in ('departments','chosen') then 'clear' else lamps end where id = $1 returning user_id", [req.params.id, b.mode]))[0]; if (!d) throw no('Phone not found.', 404)
         if (ids.includes(d.user_id as string)) throw no('The phone’s own person needs no lamp on it.', 400)
         if (ids.length && (await q('select count(*)::int n from users where id = any($1::uuid[]) and active', [ids]))[0].n !== ids.length) throw no('This person no longer works here.', 404)
         await q('delete from device_lamps where device_id = $1', [req.params.id])
         for (const [i, id] of ids.entries()) await q('insert into device_lamps (tenant_id, device_id, position, user_id) values ($1,$2,$3,$4)', [u.tenantId, req.params.id, i + 1, id])
-        await audit(q, u, 'device_lamps_changed', { id: req.params.id, chosen: b.chosen, count: ids.length })
+        await audit(q, u, 'device_lamps_changed', { id: req.params.id, mode: b.mode, count: ids.length })
       }); return { ok: true }
     })
     /** A new password: the phone signs out and gets it the next time it fetches its settings, at the latest after a restart. */
